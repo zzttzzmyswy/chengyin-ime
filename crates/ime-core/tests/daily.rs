@@ -298,6 +298,31 @@ fn distant_partial_syllables_do_not_crowd_an_exact_place_name_off_the_first_page
 }
 
 #[test]
+fn exhausted_prefix_lookup_cannot_offer_a_different_reading_for_the_whole_suffix() {
+    let d =
+        Arc::new(Dictionary::from_binary(include_bytes!("../../../data/daily.mswydict")).unwrap());
+    let mut s = Session::new(d);
+    input(&mut s, "weixin");
+    press(&mut s, Key::Select(0));
+    assert!(s.learn_commit());
+    input(&mut s, "huanshuriqi");
+    let prefix = first_page_segment(&s, "还书", 7);
+    press(&mut s, Key::Select(prefix));
+    assert_eq!(s.preedit(), "还书riqi");
+    assert_eq!(s.candidate(0).unwrap().text, "日期");
+    while s.has_next_page() {
+        assert!(!page_words(&s).iter().any(|word| word == "日子"));
+        press(&mut s, Key::PageDown);
+    }
+    assert!(!page_words(&s).iter().any(|word| word == "日子"));
+    while s.page() > 0 {
+        press(&mut s, Key::PageUp);
+    }
+    press(&mut s, Key::Select(0));
+    assert_eq!(s.commit(), "还书日期");
+}
+
+#[test]
 fn nearby_keyboard_corrections_leave_the_exact_tongma_segment_selectable() {
     let d =
         Arc::new(Dictionary::from_binary(include_bytes!("../../../data/daily.mswydict")).unwrap());
