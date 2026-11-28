@@ -90,6 +90,8 @@ jobs:
         if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
         shell: powershell
         run: |
+          python scripts/test_windows_pending_deletions.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $packageName = python scripts/version.py --print package-name --toolchain msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/test_windows_installed_host.py --package "build/packages/$packageName" --build-dir build/windows-msvc

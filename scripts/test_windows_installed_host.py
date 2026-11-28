@@ -45,7 +45,22 @@ exit $result
                    env={**os.environ, "CHENGYIN_TEST_HOST": str(host), "CHENGYIN_TEST_DLL": str(dll)})
 
 
-def pending_deletions() -> list[Path]:
+def deletion_paths(raw: bytes, report: bool = False) -> list[Path]:
+    entries = raw.decode("utf-16-le").split("\0")
+    paths = []
+    for source, destination in zip(entries[::2], entries[1::2]):
+        if report and "cheng" in source.casefold():
+            print(f"  {source!r} -> {destination!r}", flush=True)
+        if source and not destination:
+            # Server 2022 prefixes the NT namespace with "*1". Unknown
+            # prefixes stay literal and cannot match an absolute payload path.
+            if source.startswith("*1\\??\\"):
+                source = source[2:]
+            paths.append(Path(source.removeprefix("\\??\\").removeprefix("\\\\?\\")))
+    return paths
+
+
+def pending_deletions(report: bool = False) -> list[Path]:
     """Read source/destination pairs without dropping the empty deletion destinations."""
     import winreg
     from ctypes import wintypes
@@ -69,14 +84,21 @@ def pending_deletions() -> list[Path]:
             result = query(int(manager), name, None, None, buffer, ctypes.byref(size))
             if result:
                 raise ctypes.WinError(result)
-            entries = buffer.raw[:size.value].decode("utf-16-le").split("\0")
-            print(f"Windows {name}: {size.value} bytes, {len(entries) // 2} pairs", flush=True)
-            for source, destination in zip(entries[::2], entries[1::2]):
-                if "cheng" in source.casefold():
-                    print(f"  {source!r} -> {destination!r}", flush=True)
-                if source and not destination:
-                    paths.append(Path(source.removeprefix("\\??\\").removeprefix("\\\\?\\")))
+            if report:
+                print(f"Windows {name}: {size.value} bytes", flush=True)
+            paths.extend(deletion_paths(buffer.raw[:size.value], report))
     return paths
+
+
+def queued_count(paths: list[Path], wanted: Path) -> int:
+    count = 0
+    for path in paths:
+        try:
+            if path == wanted or path.samefile(wanted):
+                count += 1
+        except OSError:
+            continue  # Other products can have unavailable or already deleted files.
+    return count
 
 
 @contextmanager
@@ -111,7 +133,7 @@ def observe_dll(path: Path):
         kernel.CloseHandle(handle)
 
 
-def verify_cleanup(installed: Path, owned: dict[Path, bytes], dll_delete_pending: bool) -> None:
+def verify_cleanup(installed: Path, owned: dict[Path, bytes], dll_delete_pending: bool, baseline: dict[Path, int]) -> None:
     # Real keyboard activation may also map the installed DLL into the runner
     # shell. NSIS explicitly promises deletion after reboot for a mapped file.
     deadline = time.monotonic() + 5
@@ -135,7 +157,7 @@ def verify_cleanup(installed: Path, owned: dict[Path, bytes], dll_delete_pending
         if time.monotonic() < deadline:
             time.sleep(0.2)
             continue
-        queued = pending_deletions()
+        queued = pending_deletions(report=True)
         for path in remaining:
             if path.name == "chengyin_tsf.dll" and dll_delete_pending:
                 # The held handle belonged to the payload we verified. Windows
@@ -149,11 +171,12 @@ def verify_cleanup(installed: Path, owned: dict[Path, bytes], dll_delete_pending
                 continue
             if hashlib.sha256(path.read_bytes()).digest() != owned[path]:
                 raise RuntimeError(f"uninstall left a changed file: {path}")
-            if not any(candidate == path or (candidate.is_file() and candidate.samefile(path)) for candidate in queued):
+            after = queued_count(queued, path)
+            if after <= baseline[path]:
                 subprocess.run(["tasklist", "/m", "chengyin_tsf.dll", "/fo", "csv"], timeout=20)
-                print(f"Checked {len(queued)} queued deletions, target={path!s}, stat={path.stat()}", flush=True)
-                raise RuntimeError(f"installed file is still present without a verified reboot deletion: {path}")
-            print(f"Verified NSIS scheduled the original {path.name} for deletion at reboot", flush=True)
+                print(f"Checked {len(queued)} queued deletions, previous={baseline[path]}, now={after}, stat={path.stat()}", flush=True)
+                raise RuntimeError(f"installed file is still present without a new verified reboot deletion: {path}")
+            print(f"Verified NSIS scheduled the original {path.name} for deletion at reboot ({baseline[path]} -> {after})", flush=True)
         return
     if installed.parent.is_dir():
         installed.parent.rmdir()
@@ -214,12 +237,14 @@ def main() -> None:
             if set(profile.iterdir()) != {preferences} or preferences.read_bytes() != prefs:
                 raise RuntimeError("typing mutated isolated user data despite disabled learning")
         finally:
+            previous = pending_deletions()
+            baseline = {path: queued_count(previous, path) for path in owned}
             with observe_dll(installed / "chengyin_tsf.dll") as deletion_state:
                 run(probe, "--uninstall-exe", installed / "Uninstall.exe")
                 dll_delete_pending = deletion_state()
             if registered(arp, "InstallLocation") or registered(clsid, ""):
                 raise RuntimeError("test package still registered after uninstall")
-            verify_cleanup(installed, owned, dll_delete_pending)
+            verify_cleanup(installed, owned, dll_delete_pending, baseline)
     finally:
         if preferences.is_file() and preferences.read_bytes() == prefs:
             preferences.unlink()
