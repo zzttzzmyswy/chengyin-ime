@@ -1,19 +1,19 @@
 {
   "schema": 1,
   "format": 2,
-  "revision": 4,
+  "revision": 5,
   "files": {
     "daily.mswydict": {
-      "bytes": 27006649,
-      "sha256": "4010d208c9aefcfa177b0e475b8d8d30d64e1d3c449ee10e1c2577abfdf3cfa1"
+      "bytes": 27007750,
+      "sha256": "f5915b57f1a0f106e855feef4e8e5d71032f080aa38253d8d4b3553a9d273aac"
     },
     "daily.tsv": {
-      "bytes": 4503757,
-      "sha256": "ad3d5f54f9353db441b89af7aeec4d710d4e88badf8d34d24ac4523b154f5bed"
+      "bytes": 4504022,
+      "sha256": "904f92e2e5d87b5ee197874b95ae78682e7fa7703d34a205a6a0591b694b2b65"
     },
     "dictionary-notices.txt": {
-      "bytes": 71258,
-      "sha256": "1eab81b4a67979ad3cc6edf97633afb607db950f1afa3c26a14394ef90eb8949"
+      "bytes": 71733,
+      "sha256": "47f404e4dddd81dc7a6748684b9cd7eda2ec7693b87df330c8dc156b319b03a6"
     }
   }
 }

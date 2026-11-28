@@ -1900,6 +1900,10 @@ impl Session {
             let unsupported_join = u8::from(
                 r.sentence()
                     && self.matching_options != 0
+                    && !(self.decoder.sentences[r.id() as usize].exact
+                        && crate::language::is_linked_object(
+                            self.decoder.sentences[r.id() as usize].text(),
+                        ))
                     && !self.dictionary.attests(
                         self.decoder.sentences[r.id() as usize].text(),
                         query_spelling(

@@ -152,6 +152,30 @@ fn full_pinyin_offers_modern_phrases_and_composes_reusable_words() {
                 ("zhou'mo'you'yue", "周末有约", "周末有约", false),
                 ("you'yue", "有约", "优越", false),
                 ("shi'cai", "食材", "石材", false),
+                ("jie'shu'zheng", "借书证", "借书证", false),
+                ("huan'shu'ri'qi", "还书日期", "还书日期", true),
+                ("yan'yuan'lu'fan'hui", "沿原路返回", "沿原路返回", true),
+                ("dai'shang'yu'yi", "带上雨衣", "带上雨衣", true),
+                ("feng'shang'niu'kou", "缝上纽扣", "缝上纽扣", true),
+                ("dan'du'qing'xi", "单独清洗", "单独清洗", true),
+                ("jie'pai'qi", "节拍器", "节拍器", false),
+                ("man'su'lian'xi", "慢速练习", "慢速练习", true),
+                ("cong'fu'ge'kai'shi", "从副歌开始", "从副歌开始", true),
+                ("bu'quan'cai'liao", "补全材料", "补全材料", true),
+                ("yong'mao", "泳帽", "泳帽", true),
+                ("dai'hao'yong'mao", "戴好泳帽", "戴好泳帽", true),
+                ("ti'jiao'zuo'ye", "提交作业", "提交作业", true),
+                ("kao'shi'zuo'wei", "考试座位", "考试座位", true),
+                ("song'yi'song'tu", "松一松土", "松一松土", true),
+                ("fen'kai'qing'xi", "分开清洗", "分开清洗", true),
+                ("fen'duan'lian'xi", "分段练习", "分段练习", true),
+                ("dai'shang'yu'san", "带上雨伞", "带上雨伞", true),
+                ("feng'shang'bu'ding", "缝上补丁", "缝上补丁", true),
+                ("bu'quan'xin'xi", "补全信息", "补全信息", true),
+                ("qing'xi", "清洗", "清晰", false),
+                ("lian'xi", "练习", "联系", false),
+                ("zuo'wei", "座位", "作为", false),
+                ("yu'yi", "雨衣", "予以", false),
             ] {
                 let compact = pinyin.replace('\'', "");
                 for typed in [compact.as_str(), pinyin] {
@@ -192,6 +216,11 @@ fn select_an_exact_segment_after_typing_the_whole_phrase() {
                 // Context can promote 有约 after 周末. A fresh youyue session is
                 // checked separately above to preserve the usual reading 优越.
                 ("zhoumo", "youyue", "周末", "有约", None),
+                ("dandu", "qingxi", "单独", "清洗", None),
+                ("dan'du'", "qing'xi", "单独", "清洗", None),
+                ("mansu", "lianxi", "慢速", "练习", None),
+                ("buquan", "cailiao", "补全", "材料", Some(0)),
+                ("daihao", "yongmao", "戴好", "泳帽", None),
             ] {
                 let raw = format!("{leading}{tail}");
                 let whole = format!("{prefix}{suffix}");
@@ -266,6 +295,18 @@ fn distant_partial_syllables_do_not_crowd_an_exact_place_name_off_the_first_page
             }
         }
     }
+}
+
+#[test]
+fn nearby_keyboard_corrections_leave_the_exact_tongma_segment_selectable() {
+    let d =
+        Arc::new(Dictionary::from_binary(include_bytes!("../../../data/daily.mswydict")).unwrap());
+    let mut s = Session::new(d);
+    assert!(s.configure_incremental(true) && s.configure_matching(fuzzy::OPTIONS_MASK));
+    input(&mut s, "tongmai");
+    let row = first_page_segment(&s, "痛骂", 6);
+    press(&mut s, Key::Select(row));
+    assert_eq!((s.commit(), s.preedit()), ("痛骂", "i"));
 }
 
 #[test]
