@@ -58,8 +58,8 @@ def main():
         old, new = values["baseline"], values["candidate"]
         ratio = statistics.median(new) / statistics.median(old)
         print(f"{name} median P99 change: {(ratio - 1) * 100:+.1f}%")
-        if min(new) > 1.10 * max(old):
-            print(f"{name}: all three candidate P99s exceeded every baseline P99 by over 10%")
+        if all(candidate > 1.10 * baseline for baseline, candidate in zip(old, new)):
+            print(f"{name}: all three paired candidate P99s exceeded baseline by over 10%")
             failed = True
     return int(failed)
 

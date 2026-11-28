@@ -110,6 +110,11 @@ def sha(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def coverage_counts(rows):
+    positions = [rank for rank, _ in rows.values()]
+    return positions.count(1), sum(0 < rank <= 9 for rank in positions), sum(rank > 0 for rank in positions)
+
+
 def write_tsv(path, header, values):
     with path.open("w", encoding="utf-8", newline="") as out:
         writer = csv.writer(out, delimiter="\t", lineterminator="\n")
@@ -121,6 +126,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dictionary", type=Path, default=ROOT / "data/daily.tsv")
     parser.add_argument("--binary", type=Path, default=ROOT / "data/daily.mswydict")
+    parser.add_argument("--baseline-binary", type=Path, help="stop a candidate with lower held-out top-1/top-9/reach")
     executable = "quality_report.exe" if sys.platform == "win32" else "quality_report"
     parser.add_argument("--reporter", type=Path, default=ROOT / "target/release/examples" / executable)
     parser.add_argument("--output", type=Path, required=True, help="directory for review reports")
@@ -170,6 +176,13 @@ def main():
               ["mode", "category", "input", "target", "lexical_entry", "rank", "first_candidate"], detailed)
     (args.output / "coverage.md").write_text("\n".join(report) + "\n", encoding="utf-8", newline="\n")
     print(f"{len(missing)} family nominations, {len(samples)} held-out inputs in both modes: {args.output}")
+    if args.baseline_binary:
+        for name, mode in modes.items():
+            old = ranks(args.reporter, args.baseline_binary, HOLDOUT, samples, name == "增量")
+            before, after = coverage_counts(old), coverage_counts(mode)
+            print(f"{name} held-out top-1/top-9/reachable: {before} -> {after}")
+            if any(candidate < baseline for baseline, candidate in zip(before, after)):
+                raise SystemExit(f"Review required: {name} held-out coverage declined")
 
 
 if __name__ == "__main__":

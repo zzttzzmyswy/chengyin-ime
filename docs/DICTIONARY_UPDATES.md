@@ -10,7 +10,7 @@ preview38 内置 r2，空白学习档案输入 `weixin` 或 `wei'xin` 即可首�
 
 ## Fcitx 5
 
-使用发行包的默认词库时，可从对应的 GitHub Releases 数据版本安装 `chengyin-dictionary_<修订>-1_all.deb`，Arch 用户可使用同版的词库 PKGBUILD。安装后使用 `fcitx5-remote -r` 重载，或下次启动 Fcitx 生效。程序比较独立包和内置版的修订号，校验 TSV，并保留正在使用的快照。可用包管理器降级或移除独立数据包回到随插件提供的版本。显式指定的自定义 TSV 路径继续优先。
+使用发行包的默认词库时，可从对应的 GitHub Releases 数据版本安装 `chengyin-dictionary_<修订>-1_all.deb` 或 `chengyin-dictionary-<修订>-1-any.pkg.tar.zst`，Arch 也提供同版 PKGBUILD。安装后使用 `fcitx5-remote -r` 重载，或下次启动 Fcitx 生效。程序比较独立包和内置版的修订号，校验 TSV，并保留正在使用的快照。可用包管理器降级或移除独立数据包回到随插件提供的版本。显式指定的自定义 TSV 路径继续优先。
 
 ## 维护流程
 

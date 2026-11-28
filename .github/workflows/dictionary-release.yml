@@ -43,6 +43,8 @@ jobs:
           cmp data/daily.tsv build/dictionary-install/usr/share/chengyin/official/daily.tsv
           cmp data/dictionary-notices.txt build/dictionary-install/usr/share/doc/chengyin-dictionary/copyright
           jq -r .revision data/dictionary-release.json | cmp - build/dictionary-install/usr/share/chengyin/official/revision
+      - name: Build and install the independent Arch data package
+        run: bash scripts/test_arch_dictionary.sh build/dictionary-release
       - name: Publish all assets together
         run: |
           set -euo pipefail
@@ -57,8 +59,8 @@ jobs:
               remote=$(jq -er --arg name "$name" '.assets[] | select(.name==$name and .size>0) | .digest' "$metadata")
               [[ "$remote" =~ ^sha256:[0-9a-f]{64}$ ]]
               # The three distributed data files, manifest and Arch recipe have
-              # toolchain-independent bytes. Check the Debian container on upload.
-              if [[ "$1" == upload || "$name" != *.deb ]]; then
+              # toolchain-independent bytes. Check OS package containers on upload.
+              if [[ "$1" == upload || ( "$name" != *.deb && "$name" != *.pkg.tar.zst ) ]]; then
                 expected=$(sha256sum "$path" | cut -d' ' -f1)
                 test "$remote" = "sha256:$expected"
               fi

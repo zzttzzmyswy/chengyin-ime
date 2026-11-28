@@ -1,37 +1,68 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Observe the committed contents of real GTK/Qt entry widgets on the test display."""
-import sys
+"""Observe real editor events. All test input comes from the test display."""
 from pathlib import Path
+import sys
 
-toolkit, destination = sys.argv[1:]
-output = Path(destination)
-title = "Chengyin " + toolkit + " editor"
+toolkit, directory = sys.argv[1:]
+output = Path(directory)
+title = f"Chengyin {toolkit} editor"
 
 
-def record(text):
-    output.write_text(text, encoding="utf-8")
+def observe(kind, value):
+    print(f"{toolkit} {kind} {value!r}", flush=True)
+    if kind in {"text", "preedit", "focus"}:
+        temporary = output / (kind + ".tmp")
+        temporary.write_text(value, encoding="utf-8")
+        temporary.replace(output / kind)
 
 
 if toolkit == "GTK3":
     import gi
     gi.require_version("Gtk", "3.0")
-    from gi.repository import Gtk
+    from gi.repository import Gdk, Gtk
+
     window = Gtk.Window(title=title)
     entry = Gtk.Entry()
-    entry.connect("changed", lambda field: record(field.get_text()))
+    entry.connect("changed", lambda field: observe("text", field.get_text()))
+    entry.connect("preedit-changed", lambda _field, text: observe("preedit", text))
+    entry.connect("focus-in-event", lambda *_: observe("focus", "in"))
+    entry.connect("focus-out-event", lambda *_: observe("focus", "out"))
+    entry.connect("key-press-event", lambda _field, event: observe("key", Gdk.keyval_name(event.keyval)))
     window.add(entry)
     window.show_all()
     entry.grab_focus()
+    observe("text", entry.get_text())
     Gtk.main()
 elif toolkit == "Qt5":
     from PyQt5.QtWidgets import QApplication, QLineEdit
+
+    class Editor(QLineEdit):
+        def focusInEvent(self, event):
+            super().focusInEvent(event)
+            observe("focus", "in")
+
+        def focusOutEvent(self, event):
+            super().focusOutEvent(event)
+            observe("focus", "out")
+
+        def keyPressEvent(self, event):
+            observe("key", event.key())
+            super().keyPressEvent(event)
+
+        def inputMethodEvent(self, event):
+            observe("preedit", event.preeditString())
+            if event.commitString():
+                observe("commit", event.commitString())
+            super().inputMethodEvent(event)
+
     app = QApplication([title])
-    entry = QLineEdit()
+    entry = Editor()
     entry.setWindowTitle(title)
-    entry.textChanged.connect(record)
+    entry.textChanged.connect(lambda text: observe("text", text))
     entry.show()
     entry.setFocus()
+    observe("text", entry.text())
     app.exec()
 else:
-    raise ValueError("Unknown toolkit")
+    raise ValueError(f"Unknown toolkit: {toolkit}")

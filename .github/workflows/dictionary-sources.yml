@@ -16,6 +16,7 @@ on:
       - 'crates/ime-core/examples/quality_report.rs'
       - 'crates/ime-core/examples/latency_scenarios.rs'
       - 'scripts/dictionary_release.py'
+      - 'scripts/test_arch_dictionary.sh'
       - '.github/workflows/dictionary-sources.yml'
 
 permissions:
@@ -67,6 +68,13 @@ jobs:
           cmp data/daily.mswydict build/reproduced/daily.mswydict
           python scripts/dictionary_release.py
           cargo test --release --locked -p chengyin-core --test daily --test first_page_baseline
+      - name: Verify standalone Linux dictionary packages
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/dictionary_release.py --output build/data-packages --deb
+          dpkg-deb -x build/data-packages/*.deb build/data-install
+          cmp data/daily.tsv build/data-install/usr/share/chengyin/official/daily.tsv
+          bash scripts/test_arch_dictionary.sh build/data-packages
 
   propose:
     if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
@@ -108,7 +116,7 @@ jobs:
           export CHENGYIN_BASE_DICTIONARY="$RUNNER_TEMP/old.mswydict"
           cargo test --release --locked -p chengyin-core --test first_page_baseline -- --ignored --exact review_dictionary_update
           cargo build --release --locked -p chengyin-core --example quality_report
-          python3 scripts/review_dictionary_coverage.py --output "$CHENGYIN_REPORT_DIR/candidate-coverage"
+          python3 scripts/review_dictionary_coverage.py --baseline-binary "$CHENGYIN_BASE_DICTIONARY" --output "$CHENGYIN_REPORT_DIR/candidate-coverage"
           cat "$CHENGYIN_REPORT_DIR/candidate-coverage/coverage.md" >> "$GITHUB_STEP_SUMMARY"
           python3 scripts/compare_dictionary_latency.py "$CHENGYIN_BASE_DICTIONARY" data/daily.mswydict > "$CHENGYIN_REPORT_DIR/latency.txt"
           for mode in normal incremental; do

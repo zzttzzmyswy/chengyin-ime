@@ -73,9 +73,17 @@ jobs:
           python-version: '3.11'
       - run: choco upgrade nsis --version=3.11.0 -y --no-progress
       - name: Build static core, TSF, native tests and single EXE
+        id: build_windows
         shell: powershell
         run: ./platforms/windows/Build.ps1
+      - name: Type with the installed input method in Windows Edit and RichEdit
+        shell: powershell
+        run: |
+          $packageName = python scripts/version.py --print package-name --toolchain msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/test_windows_installed_host.py --package "build/packages/$packageName" --build-dir build/windows-msvc
       - name: Install, upgrade, rollback and uninstall in this isolated runner
+        if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
         shell: powershell
         run: |
           $packageName = python scripts/version.py --print package-name --toolchain msvc

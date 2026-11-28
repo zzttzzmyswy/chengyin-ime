@@ -102,16 +102,8 @@ def main() -> None:
         assert (expected / "chengyin-install.txt").read_text().strip() == version
         assert startup_link.is_file(), "Login dictionary updater shortcut missing"
         if os.name == "nt":
-            raw = subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                                           "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
-                                           "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:CHENGYIN_TEST_LINK); "
-                                           "$s | Select-Object TargetPath,Arguments | ConvertTo-Json -Compress"],
-                                          env={**os.environ, "CHENGYIN_TEST_LINK": str(startup_link)}, timeout=30)
-            shortcut = json.loads(raw)
-            # Shell links can store an 8.3 alias for Program Files. Compare file identities.
-            target = Path(os.path.expandvars(shortcut["TargetPath"]))
-            assert target.is_file() and target.samefile(expected / "chengyin_settings.exe"), (shortcut, expected)
-            assert shortcut["Arguments"] == "--update-dictionary", shortcut
+            run(driver.with_name("windows_installed_host_test.exe"), "--verify-shortcut",
+                startup_link, expected / "chengyin_settings.exe")
         actual_name = read(ARP, "DisplayName")
         assert actual_name == product_name, (
             f"Installed Apps product name mismatch: {ascii(actual_name)} != {ascii(product_name)}")

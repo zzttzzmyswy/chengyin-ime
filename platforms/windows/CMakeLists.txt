@@ -122,6 +122,12 @@ if(BUILD_TESTING)
   add_executable(windows_mode_hint_test test_mode_hint.cpp mode_hint.cpp candidate.cpp preferences.cpp settings.cpp "${CMAKE_CURRENT_BINARY_DIR}/daily_data.rc")
   target_link_libraries(windows_mode_hint_test PRIVATE windows_options windows_theme_art chengyin_core shell32 comdlg32 ole32 uuid user32 gdi32 advapi32)
   add_test(NAME windows_mode_hint_test COMMAND windows_mode_hint_test)
+  # Build-only verifier for the isolated installer and installed-host checks.
+  add_executable(windows_installed_host_test test_installed_host.cpp)
+  target_link_libraries(windows_installed_host_test PRIVATE windows_options ole32 shell32 uuid user32)
+  if(MINGW)
+    target_link_options(windows_installed_host_test PRIVATE -municode)
+  endif()
   # Optional manual desktop driver, not part of the default build or CTest.
   add_executable(windows_desktop_test EXCLUDE_FROM_ALL test_desktop.cpp settings_ui.cpp update.cpp settings.cpp dictionary_library.cpp preferences.cpp "${CMAKE_CURRENT_BINARY_DIR}/daily_data.rc" "${CMAKE_CURRENT_BINARY_DIR}/app_manifest.rc")
   target_compile_definitions(windows_desktop_test PRIVATE CHENGYIN_ISOLATED_UI_TEST)
