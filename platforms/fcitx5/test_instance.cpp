@@ -36,9 +36,15 @@
 #include <fcitx-config/iniparser.h>
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/event.h>
+#if __has_include(<fcitx-utils/eventloopinterface.h>)
 #include <fcitx-utils/eventloopinterface.h>
+#endif
 #include <fcitx-utils/key.h>
+#if __has_include(<fcitx-utils/standardpaths.h>)
 #include <fcitx-utils/standardpaths.h>
+#else
+#include <fcitx-utils/standardpath.h>
+#endif
 #include <fcitx/addonmanager.h>
 #include <fcitx/candidatelist.h>
 #include <fcitx/event.h>
@@ -191,8 +197,18 @@ struct Harness {
 
         // The addon library itself is the one artefact not staged: it comes from
         // the build directory, alongside the framework's own testing addons.
-        const auto systemAddons = fcitx::StandardPaths::fcitxPath("addondir");
-        const auto testingData = fcitx::StandardPaths::fcitxPath("pkgdatadir", "testing");
+#if __has_include(<fcitx-utils/standardpaths.h>)
+        using FcitxPaths = fcitx::StandardPaths;
+#else
+        using FcitxPaths = fcitx::StandardPath;
+#endif
+        auto inTestRoot = [](std::filesystem::path path) {
+            const char *root = std::getenv("CHENGYIN_FCITX_TEST_SYSROOT");
+            return root && *root ? std::filesystem::path(root) / path.relative_path()
+                                 : path;
+        };
+        const auto systemAddons = inTestRoot(FcitxPaths::fcitxPath("addondir"));
+        const auto testingData = inTestRoot(FcitxPaths::fcitxPath("pkgdatadir", "testing"));
         setenv("SKIP_FCITX_PATH", "1", 1);
         setenv("SKIP_FCITX_USER_PATH", "1", 1);
         setenv("FCITX_CONFIG_DIRS", configDir.c_str(), 1);
@@ -294,7 +310,7 @@ private:
 class CommitRecorder {
 public:
     explicit CommitRecorder(fcitx::Instance &instance) {
-        watcher_ = instance.watchEvent<fcitx::EventType::InputContextCommitString>(
+        watcher_ = instance.watchEvent(fcitx::EventType::InputContextCommitString,
             fcitx::EventWatcherPhase::PostInputMethod, [this](fcitx::Event &event) {
                 commits_.push_back(static_cast<fcitx::CommitStringEvent &>(event).text());
             });
@@ -976,16 +992,17 @@ int main(int argc, char **argv) {
         // arms; a stack-local runner would be destroyed before its own callback
         // fired.
         std::unique_ptr<Runner> runner;
-        instance.eventDispatcher().schedule([&] {
+        auto start = instance.eventLoop().addDeferEvent([&](fcitx::EventSource *) {
             auto *frontend = instance.addonManager().addon("testfrontend", true);
             if (!frontend) {
                 check(false, "testfrontend addon is available");
                 instance.exit();
-                return;
+                return false;
             }
             auto *engine = static_cast<chengyin::Engine *>(instance.inputMethodEngine("chengyin"));
             runner = std::make_unique<Runner>(instance, frontend, harness, engine);
             runner->start();
+            return false;
         });
         instance.exec();
         runner.reset();

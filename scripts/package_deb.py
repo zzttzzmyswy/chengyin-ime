@@ -13,7 +13,8 @@ import re
 import shutil
 import subprocess
 import tempfile
-import tomllib
+
+from version import load as load_version
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "fcitx5-chengyin"
@@ -29,8 +30,7 @@ def build(args):
     if not re.search(r"^CMAKE_INSTALL_PREFIX:PATH=/usr$", cache, re.M):
         raise ValueError("Configure with -DCMAKE_INSTALL_PREFIX=/usr before packaging")
     architecture = run(["dpkg", "--print-architecture"], capture_output=True).stdout.strip()
-    default_version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"] + "-1"
-    version = args.version or default_version
+    version = args.version or load_version().deb_version
     run(["dpkg", "--validate-version", version])
     if any(c in args.maintainer for c in "\r\n"):
         raise ValueError("Maintainer must be a single control-file line")
@@ -61,6 +61,9 @@ def build(args):
             f"Package: {PACKAGE}\nArchitecture: any\nDescription: Chengyin pinyin development preview\n"
         )
         command = ["dpkg-shlibdeps", "-O", "--warnings=0", "-e" + str(modules[0])]
+        validator = stage / "usr/libexec/chengyin-dictionary-validate"
+        if validator.is_file():
+            command.append("-e" + str(validator))
         command.extend("-l" + str(path.resolve()) for path in args.library_dir)
         if args.shlibs_local:
             command.append("-L" + str(args.shlibs_local.resolve()))
@@ -75,14 +78,20 @@ def build(args):
         control_dir = stage / "DEBIAN"
         control_dir.mkdir()
         installed_size = (sum(path.stat().st_size for path in files) + 1023) // 1024
+        vocabulary_description = (
+            " Includes the full daily vocabulary and source licenses.\n"
+            if (stage / "usr/share/chengyin/daily.tsv").is_file()
+            else " Includes only the small demonstration vocabulary.\n"
+        )
+        subscriptions = ", python3, ca-certificates" if (stage / "usr/bin/chengyin-dictionary").is_file() else ""
         (control_dir / "control").write_text(
             f"Package: {PACKAGE}\nVersion: {version}\nArchitecture: {architecture}\n"
             f"Maintainer: {args.maintainer}\nSection: utils\nPriority: optional\n"
-            f"Installed-Size: {installed_size}\nDepends: fcitx5 (>= 5.1), {match[1]}\n"
+            f"Installed-Size: {installed_size}\nDepends: fcitx5 (>= 5.1), {match[1]}{subscriptions}\n"
             "Recommends: fcitx5-config-qt\nHomepage: https://github.com/zzttzzmyswy/chengyin-ime\n"
             "Description: Chengyin full-pinyin Fcitx 5 development preview\n"
             " Shared Rust input core with background custom TSV dictionary loading.\n"
-            " Includes a small demo vocabulary; real desktop validation is pending.\n"
+            + vocabulary_description
         )
         (control_dir / "md5sums").write_text("".join(
             f"{hashlib.md5(path.read_bytes()).hexdigest()}  {path.relative_to(stage)}\n" for path in files
@@ -92,7 +101,9 @@ def build(args):
         for directory in [stage, *[p for p in stage.rglob("*") if p.is_dir()]]:
             directory.chmod(0o755)
         for path in files + list(control_dir.iterdir()):
-            path.chmod(0o755 if path == modules[0] else 0o644)
+            executable = path == modules[0] or path in (stage / "usr/bin/chengyin-dictionary",
+                                                        stage / "usr/libexec/chengyin-dictionary-validate")
+            path.chmod(0o755 if executable else 0o644)
         run(["dpkg-deb", "--root-owner-group", "-Zxz", "--build", str(stage), str(output)])
     print(output)
     return output
@@ -103,7 +114,7 @@ def main():
     parser.add_argument("--build-dir", type=Path, default=ROOT / "build/fcitx5")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "build/packages")
     parser.add_argument("--cmake", default=shutil.which("cmake") or "cmake")
-    parser.add_argument("--version", help="Debian version; defaults to workspace version + -1")
+    parser.add_argument("--version", help="Debian version; defaults to the preview-derived version.json value")
     parser.add_argument("--maintainer", default="Chengyin IM development build <maintainer@example.invalid>")
     parser.add_argument("--library-dir", type=Path, action="append", default=[], help="Extra SDK library search directory")
     parser.add_argument("--shlibs-local", type=Path, help="Explicit shlibs metadata for an unpacked SDK")

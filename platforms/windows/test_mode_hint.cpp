@@ -44,7 +44,9 @@ HWND foregroundOwner() {
     HWND owner = CreateWindowW(L"STATIC", L"Mode hint fixture", WS_OVERLAPPEDWINDOW,
                                0, 0, 300, 200, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     require(owner != nullptr, "owner window");
-    ShowWindow(owner, SW_SHOW);
+    // Both simulated carets must be inside the owner's window. Windows cannot
+    // convert an out-of-window logical point for a DPI-virtualized host.
+    ShowWindow(owner, SW_SHOWMAXIMIZED);
     SetForegroundWindow(owner);
     pump(20);
     return owner;

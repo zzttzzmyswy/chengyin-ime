@@ -27,7 +27,10 @@ Windows, Linux X11, Linux Wayland, and Android.
   docs/WINDOWS_TASKLIST.md and docs/DEVELOPMENT.md for historical preview7: classic native
   tabs, embedded input tests, configuration notifications, language-bar mode and
   Chinese punctuation. Keep the standalone test app removed. The settings
-  executable is chengyin_settings.exe; version.json defines preview23; read docs/WINDOWS_PREVIEW23_TASKLIST.md. Environment
+  executable is chengyin_settings.exe. Read the current release from version.json.
+  Official dictionary revisions, source refresh, publication and rollback are
+  documented in docs/DICTIONARY_UPDATES.md. See docs/DICTIONARY_COVERAGE.md for
+  the independent corpus and docs/PREVIEW37_REVIEW_ROADMAP.md for outstanding work. Environment
   reproduction is in docs/ENVIRONMENT.md.
 - Previous delivery: preview7 MSVC installer from commit b14116e, GitHub Actions run
   37212769471. All six jobs passed, including six native Windows CTests and the
@@ -36,7 +39,7 @@ Windows, Linux X11, Linux Wayland, and Android.
 - This Windows preview8–16 phase is closed as of 2026-10-05. Read
   docs/WINDOWS_PHASE_WRAPUP.md for final delivery, local integration and retained
   validation gaps; start a new codex/ branch for new feature work.
-- Current slice: preview23 adds exact terminal particles, a global synthesized
+- Historical slice: preview23 adds exact terminal particles, a global synthesized
   sentence correction budget, and exact lexical prefix protection in incremental
   mode. Complete lexical fuzzy/history recall remains independent. Four flag
   configurations yield 现在开始吧 for xianzaikaishiba; selecting 现在开始 leaves ba.

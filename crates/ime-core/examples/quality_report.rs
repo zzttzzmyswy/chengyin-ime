@@ -216,7 +216,7 @@ struct Score {
     keys: Option<u32>,
 }
 
-fn score(dictionary: &Arc<Dictionary>, row: &Row, incremental: bool) -> Score {
+fn score(dictionary: &Arc<Dictionary>, row: &Row, incremental: bool, show_ranks: bool) -> Score {
     let mut session = Session::new(Arc::clone(dictionary));
     session.configure(TOP_N, true, false);
     session.configure_matching(row.flags);
@@ -242,10 +242,16 @@ fn score(dictionary: &Arc<Dictionary>, row: &Row, incremental: bool) -> Score {
     }
     let page = visible_texts(&session);
     result.top_n = page.iter().any(|text| text == &row.expected);
-    if let Some((_at, pages)) = find_paged(&mut session, &row.expected) {
+    let found = find_paged(&mut session, &row.expected);
+    if let Some((_at, pages)) = found {
         result.full = true;
         // Typed characters, one key per turned page, one key to select.
         result.keys = Some(row.input.chars().count() as u32 + pages as u32 + 1);
+    }
+    if show_ranks {
+        let rank = found.map_or(0, |(at, page)| page * TOP_N + at + 1);
+        let leading = first.as_ref().map_or("", |(text, _)| text.as_str());
+        println!("rank\t{}\t{}\t{rank}\t{leading}", row.input, row.expected);
     }
     result
 }
@@ -311,19 +317,36 @@ impl Aggregate {
 }
 
 fn main() {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let incremental = args.iter().any(|arg| arg == "--incremental");
-    let mut paths = args.iter().filter(|arg| arg.as_str() != "--incremental");
-    let path = paths.next().map_or("data/eval/quality.tsv", String::as_str);
-    assert!(
-        paths.next().is_none(),
-        "usage: quality_report [corpus.tsv] [--incremental]"
-    );
+    let mut args = std::env::args().skip(1);
+    let mut corpus = None;
+    let mut incremental = false;
+    let mut show_ranks = false;
+    let mut dictionary_path = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--incremental" => incremental = true,
+            "--ranks" => show_ranks = true,
+            "--dict" => {
+                dictionary_path = Some(
+                    args.next()
+                        .expect("--dict requires a binary dictionary path"),
+                )
+            }
+            _ if !arg.starts_with('-') && corpus.is_none() => corpus = Some(arg),
+            _ => {
+                panic!("usage: quality_report [corpus.tsv] [--incremental] [--ranks] [--dict path.mswydict]")
+            }
+        }
+    }
+    let path = corpus.as_deref().unwrap_or("data/eval/quality.tsv");
     let source = std::fs::read_to_string(path).expect("read the corpus");
     let rows = load(&source);
     assert!(!rows.is_empty(), "empty corpus");
 
-    let bytes = include_bytes!("../../../data/daily.mswydict");
+    let external = dictionary_path.map(|p| std::fs::read(p).expect("read comparison dictionary"));
+    let bytes = external
+        .as_deref()
+        .unwrap_or(include_bytes!("../../../data/daily.mswydict"));
     let start = std::time::Instant::now();
     let dictionary = Arc::new(Dictionary::from_binary(bytes).unwrap());
     println!(
@@ -343,7 +366,7 @@ fn main() {
     let mut by_bucket: BTreeMap<&str, Aggregate> = BTreeMap::new();
     let mut overall = Aggregate::new();
     for row in &rows {
-        let score = score(&dictionary, row, incremental);
+        let score = score(&dictionary, row, incremental, show_ranks);
         by_category
             .entry(row.category.as_str())
             .or_insert_with(Aggregate::new)

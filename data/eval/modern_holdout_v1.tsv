@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+# 现代词诊断留出集 v1。由本项目维护时根据五类日常使用情景独立编写，再与现有输入和目标查重。
+# 固定样本不从词库抽取、不随上游生成。重复观察后的定向修复应转入回归集；新收益用新留出集复验。
+# category / split / flags / input / expected / train / bucket / note。全拼、空档案、无训练。
+账号与支付	test	0	mianmi	免密		账号与支付	authored-v1
+账号与支付	test	0	yanzhengma	验证码		账号与支付	authored-v1
+账号与支付	test	0	shoukuanma	收款码		账号与支付	authored-v1
+账号与支付	test	0	saomazhifu	扫码支付		账号与支付	authored-v1
+账号与支付	test	0	dianzifapiao	电子发票		账号与支付	authored-v1
+通讯与协作	test	0	touping	投屏		通讯与协作	authored-v1
+通讯与协作	test	0	pingmugongxiang	屏幕共享		通讯与协作	authored-v1
+通讯与协作	test	0	shipintonghua	视频通话		通讯与协作	authored-v1
+通讯与协作	test	0	zaixianwendang	在线文档		通讯与协作	authored-v1
+通讯与协作	test	0	xianshanghuiyi	线上会议		通讯与协作	authored-v1
+出行与生活	test	0	chongdianzhuang	充电桩		出行与生活	authored-v1
+出行与生活	test	0	pinche	拼车		出行与生活	authored-v1
+出行与生活	test	0	huancheng	换乘		出行与生活	authored-v1
+出行与生活	test	0	dianzidengjipai	电子登机牌		出行与生活	authored-v1
+出行与生活	test	0	dianzichepiao	电子车票		出行与生活	authored-v1
+设备与无障碍	test	0	suoping	锁屏		设备与无障碍	authored-v1
+设备与无障碍	test	0	jieping	截屏		设备与无障碍	authored-v1
+设备与无障碍	test	0	duping	读屏		设备与无障碍	authored-v1
+设备与无障碍	test	0	yuyinzhuanxie	语音转写		设备与无障碍	authored-v1
+设备与无障碍	test	0	gaoduibidu	高对比度		设备与无障碍	authored-v1
+软件与存储	test	0	huigun	回滚		软件与存储	authored-v1
+软件与存储	test	0	banbenkongzhi	版本控制		软件与存储	authored-v1
+软件与存储	test	0	yunbeifen	云备份		软件与存储	authored-v1
+软件与存储	test	0	lixianhuancun	离线缓存		软件与存储	authored-v1
+软件与存储	test	0	tongbupan	同步盘		软件与存储	authored-v1

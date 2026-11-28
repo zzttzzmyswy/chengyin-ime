@@ -1,4 +1,4 @@
-# rime-pinyin-simp (Apache-2.0) + jieba (MIT) + THUOCL (MIT) + phrase-pinyin-data (MIT)
+# rime-pinyin-simp (Apache-2.0) + jieba, THUOCL, phrase-pinyin-data and Chengyin modern (MIT)
 # See data/README.md and data/sources/*/SOURCE.json. Built by scripts/import_daily.py.
 # Syllable spaces become apostrophes; zero weights become 1; duplicates keep the maximum weight.
 a	吖	3034
@@ -14088,6 +14088,7 @@ chang'yin'yong	常引用	1
 chang'ying'bei'lu	常营北路	1
 chang'ying'bei'zhan	常营北站	1
 chang'ying'xi'lu	常营西路	1
+chang'ying'yan	长英岩	1
 chang'yong	常用	3432
 chang'yong	肠痈	1
 chang'yong'biao'qian	常用标签	1
@@ -36813,6 +36814,7 @@ fiao	覅	6
 fo	仏	4
 fo	佛	4148
 fo	坲	1
+fo'de'jiao	佛得角	1
 fo'dian	佛典	1
 fo'dian	佛殿	1
 fo'fa	佛法	484
@@ -36826,9 +36828,15 @@ fo'jiao'tu	佛教徒	108
 fo'jing	佛经	231
 fo'kan	佛龛	1
 fo'kou'she'xin	佛口蛇心	1
+fo'lan'de	佛兰德	1
+fo'lang'ge	佛朗哥	1
+fo'luo'li'da	佛罗里达	1
+fo'luo'li'da'zhou	佛罗里达州	1
 fo'luo'lun'sa	佛罗伦萨	207
 fo'men	佛门	159
 fo'men'di'zi	佛门弟子	1
+fo'meng'te	佛蒙特	1
+fo'meng'te'zhou	佛蒙特州	1
 fo'ru	佛如	199
 fo'shan	佛山	1373
 fo'shan'shi	佛山市	510
@@ -42928,6 +42936,7 @@ gong'xiang'bai'ban	共享白板	1
 gong'xiang'cheng'xu'ji	共享程序集	1
 gong'xiang'cun'chu	共享存储	1
 gong'xiang'cun'chu'qi	共享存储器	1
+gong'xiang'dan'che	共享单车	1
 gong'xiang'duan	共享段	1
 gong'xiang'gao'su'huan'cun	共享高速缓存	1
 gong'xiang'kong'jian	共享控件	1
@@ -56069,6 +56078,7 @@ hui'chang'bai'zhuan	回肠百转	1
 hui'chang'dang'qi	回肠荡气	1
 hui'chang'jiu'zhuan	回肠九转	1
 hui'chang'san'chi	喙长三尺	1
+hui'chang'yan	辉长岩	1
 hui'chao	回潮	1
 hui'che	会车	1
 hui'che	回撤	1
@@ -61778,6 +61788,7 @@ jian'kang'kuai'le	健康快乐	123
 jian'kang'lu	健康路	1
 jian'kang'lu	建康路	1
 jian'kang'lu'jie'dao	建康路街道	1
+jian'kang'ma	健康码	1
 jian'kang'ping'gu	健康评估	1
 jian'kang'ren	健康人	1
 jian'kang'wang	健康网	328
@@ -73873,6 +73884,7 @@ kuai'dao'zhan'luan'ma	快刀斩乱麻	1
 kuai'di	快递	5917
 kuai'di'fei	快递费	263
 kuai'di'gong'si	快递公司	191
+kuai'di'gui	快递柜	1
 kuai'dian	快点	4611
 kuai'du'po'che	快犊破车	1
 kuai'er	块儿	1
@@ -108134,6 +108146,7 @@ ren'li'zi'yuan'guan'li	人力资源管理	1
 ren'lian	人脸	154
 ren'lian'dui'qi	人脸对齐	1
 ren'lian'jian'ce	人脸检测	1
+ren'lian'shi'bie	人脸识别	1
 ren'ling	认领	148
 ren'liu	人流	701
 ren'liu'liang	人流量	112
@@ -112690,6 +112703,7 @@ shan'chang	擅场	1
 shan'chang	擅长	1555
 shan'chang'shui'kuo	山长水阔	1
 shan'chang'shui'yuan	山长水远	1
+shan'chang'yan	闪长岩	1
 shan'cheng	山城	198
 shan'cheng'bang'bang'ji	山城棒棒鸡	1
 shan'cheng'cun	山城村	1
@@ -121765,6 +121779,7 @@ shuang'yi'huan'mao'yin	双颐环毛蚓	1
 shuang'yi'suan'na	双乙酸钠	1
 shuang'yin'dao	双阴道	1
 shuang'yin'hao	双引号	1
+shuang'yin'su'ren'zheng	双因素认证	1
 shuang'ying	双营	1
 shuang'ying	双赢	564
 shuang'yong	双拥	17
@@ -135462,6 +135477,7 @@ wang'yue	望月	194
 wang'yue	王岳	1
 wang'yue	王玥	1
 wang'yue	王钺	1
+wang'yue'che	网约车	1
 wang'yue'cun	望岳村	1
 wang'yue'fei	王跃飞	1
 wang'yue'wen	王跃文	1
@@ -136822,6 +136838,7 @@ wei'xie'qing'bao	威胁情报	1
 wei'xie'xing	威胁性	1
 wei'xin	唯心	1
 wei'xin	威信	287
+wei'xin	微信	288
 wei'xin	维新	6
 wei'xin	违心	134
 wei'xin'bei'yue	违信背约	1
@@ -144850,7 +144867,6 @@ xiang'ce	相册	2746
 xiang'cha	相差	1474
 xiang'cha	详察	1
 xiang'cha'wu'ji	相差无几	125
-xiang'chang	乡长	1
 xiang'chang	香肠	284
 xiang'chang'chao'you'cai	香肠炒油菜	1
 xiang'chang'er	香肠儿	1
@@ -168731,6 +168747,7 @@ yun'wei'jian'kong	运维监控	1
 yun'wei'jing'yan	运维经验	1
 yun'wei'zi'dong'hua	运维自动化	1
 yun'wen	韵文	1
+yun'wen'dang	云文档	1
 yun'wen'mao'sha	云纹猫鲨	1
 yun'wu	云雾	306
 yun'wu'cha	云雾茶	1

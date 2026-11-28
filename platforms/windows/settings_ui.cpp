@@ -3,6 +3,7 @@
 #include "settings.h"
 #include "preferences.h"
 #include "update.h"
+#include "official_dictionary.h"
 #include "theme_art.h"
 #include <commdlg.h>
 #include <commctrl.h>
@@ -20,6 +21,9 @@ namespace chengyin {
 namespace {
 constexpr UINT kImported = WM_APP + 31;
 constexpr UINT kUpdateReady = WM_APP + 32, kUpdateDownloaded = WM_APP + 33;
+constexpr UINT kDictionaryUpdated = WM_APP + 56;
+constexpr UINT kDictionaryInspected = WM_APP + 57;
+constexpr UINT_PTR kInspectDictionaryTimer = 1;
 constexpr int kSave = 100, kDefaults = 101;
 const wchar_t *kNames[] {L"输入", L"候选", L"主题", L"词库", L"学习", L"输入测试", L"关于", L"模糊音"};
 struct Control {
@@ -35,6 +39,8 @@ class Settings {
             import_.join();
         if (updateWorker_.joinable())
             updateWorker_.join();
+        if (statusWorker_.joinable())
+            statusWorker_.join();
         releaseFonts();
         if (surface_)
             DeleteObject(surface_);
@@ -67,6 +73,8 @@ class Settings {
     void copyDiagnostics();
     void testFields(int &);
     void checkUpdate(bool download = false);
+    void updateDictionary(bool rollback);
+    void inspectDictionary();
     void saveDraftSkin(const Skin &);
     void stageSkin(const Skin &);
     Skin editableSkin() const;
@@ -83,9 +91,17 @@ class Settings {
     std::vector<Control> controls_, testControls_;
     std::thread import_;
     std::thread updateWorker_;
+    std::thread statusWorker_;
+    OfficialDictionaryProbe statusProbe_;
+    OfficialDictionaryStatus pendingStatus_;
+    std::wstring statusLabel_;
+    bool canRollback_ = false;
+    unsigned statusGeneration_ = 0;
+    ULONGLONG nextStatusCheck_ = 0;
     ReleaseUpdate release_;
     ReleaseUpdate pendingRelease_;
     std::wstring updateMessage_ = L"尚未检查更新。", updatePath_;
+    std::wstring dictionaryMessage_, pendingDictionaryMessage_;
     bool updating_ = false;
     std::vector<DictionaryEntry> dictionaries_;
     std::atomic<bool> importing_{false};
@@ -377,7 +393,7 @@ void Settings::buildPage() {
     }
     case 3: {
         begin(L"当前词库");
-        paragraph(L"内置 184,173 条开源字词，来源为 Rime、jieba、THUOCL 与 phrase-pinyin-data。");
+        paragraph(L"基础词库收录日常用语和专业词汇，来源包括 Rime、jieba、THUOCL、phrase-pinyin-data 和澄音维护的现代生活词。最新词库版本及更新选项见「关于」页。");
         paragraph(L"内置词库始终保留。每个导入文件为一个独立条目，可以手动启用、停用或删除。删除条目不会删除原始文件或学习数据。");
         end();
         begin(L"自定义词库列表");
@@ -452,6 +468,19 @@ void Settings::buildPage() {
         EnableWindow(GetDlgItem(pane_, 609), !updating_);
         EnableWindow(GetDlgItem(pane_, 610), !updating_ && release_.available);
         y += 40;
+        end();
+        begin(L"官方基础词库");
+        {
+            inspectDictionary();
+            paragraph(statusLabel_.empty() ? L"正在检查本机可加载的基础词库…" : statusLabel_.c_str());
+            checkbox(611, L"登录 Windows 时自动更新官方词库", draft_.dictionaryUpdates);
+            if (!dictionaryMessage_.empty()) paragraph(dictionaryMessage_.c_str());
+            control(L"BUTTON", L"检查并更新词库", WS_TABSTOP | BS_PUSHBUTTON, 612, 20, y, 150, 30);
+            control(L"BUTTON", L"回退词库", WS_TABSTOP | BS_PUSHBUTTON, 613, 190, y, 150, 30);
+            EnableWindow(GetDlgItem(pane_, 612), !updating_);
+            EnableWindow(GetDlgItem(pane_, 613), !updating_ && canRollback_);
+            y += 40;
+        }
         end();
         begin(L"诊断与数据目录");
         paragraph(
@@ -621,6 +650,9 @@ void Settings::collect(int id) {
     case 608:
         draft_.autoUpdate = checked(id);
         break;
+    case 611:
+        draft_.dictionaryUpdates = checked(id);
+        break;
     default:
         return;
     }
@@ -678,6 +710,46 @@ void Settings::finishImport(bool ok) {
     notify(ok ? L"词库列表已更新。正在输入的拼音完成后自动使用新词库。" :
            L"导入未完成：格式、容量或保存校验失败；原词库保留。", !ok);
     buildPage();
+}
+void Settings::inspectDictionary() {
+    if (page_ != 6 || updating_ || closing_ || statusWorker_.joinable() || GetTickCount64() < nextStatusCheck_) return;
+    nextStatusCheck_ = GetTickCount64() + 3000;
+    try {
+        statusWorker_ = std::thread([this, generation = statusGeneration_] {
+            try {
+                pendingStatus_ = statusProbe_.inspect(userFile(L"official-index"));
+                PostMessageW(window_, kDictionaryInspected, generation, TRUE);
+            } catch (...) {
+                PostMessageW(window_, kDictionaryInspected, generation, FALSE);
+            }
+        });
+    } catch (...) {
+        statusLabel_ = L"暂时无法检查本机词库。";
+        canRollback_ = false;
+    }
+}
+void Settings::updateDictionary(bool rollback) {
+    if (updating_) return;
+    if (updateWorker_.joinable()) updateWorker_.join();
+    updating_ = true;
+    dictionaryMessage_ = rollback ? L"正在回退词库…" : L"正在检查和验证官方词库…";
+    if (page_ == 6) buildPage();
+    try {
+        updateWorker_ = std::thread([this, rollback] {
+            try {
+                const auto index = userFile(L"official-index", true);
+                if (rollback)
+                    pendingDictionaryMessage_ = rollbackOfficialDictionary(index) ? L"已回退基础词库。" : L"无法回退基础词库。";
+                else
+                    updateOfficialDictionary(index, pendingDictionaryMessage_);
+            } catch (...) { pendingDictionaryMessage_ = L"操作失败，继续使用当前词库。"; }
+            PostMessageW(window_, kDictionaryUpdated, 0, 0);
+        });
+    } catch (...) {
+        updating_ = false;
+        dictionaryMessage_ = L"未能启动后台词库更新。";
+        if (page_ == 6) buildPage();
+    }
 }
 void Settings::checkUpdate(bool download) {
     if (updating_ || (download && !release_.available)) return;
@@ -789,7 +861,7 @@ void Settings::command(int id, int event) {
         return;
     }
     if ((event == CBN_SELCHANGE && (id == 200 || id == 201 || (id >= 302 && id <= 305))) || (event == BN_CLICKED
-            && (id == 202 || id == 203 || id == 204 || id == 205 || id == 306 || id == 307 || id == 501 || id == 601 || id == 608
+            && (id == 202 || id == 203 || id == 204 || id == 205 || id == 306 || id == 307 || id == 501 || id == 601 || id == 608 || id == 611
                 || (id>=801 && id<=811) || (id>=820 && id<=823)))) {
         collect(id);
         return;
@@ -935,47 +1007,18 @@ void Settings::command(int id, int event) {
         ShellExecuteW(window_, L"open", kRepository, nullptr, nullptr, SW_SHOWNORMAL); return;
     }
     if (id == 607) {
-        MessageBoxW(window_, CHENGYIN_VERSION L" · 2026-10-06\n\n"
-                    L"• 保护准确词组前缀，支持句末吧/吗/呢/啊/呀；整句纠错不再逐词叠加预算。\n"
-                    L"• 鲸鱼娘主题更换为“Q 版大肥鱼”，采用首页正面全身形象。\n"
-                    L"• 准确 A不A、词语＋的优先，抑制纠错生成句扩张。\n"
-                    L"• 自定义皮肤收藏、导入导出、PNG 插画、配色、圆角与留白编辑。\n"
-                    L"• 完整单音节优先准确单字，之后单字召回，再保留词语补全。\n"
-                    L"• 增加受限 TSF 激活能力；该模式使用内置词库，不读取或保存个人学习。\n"
-                    L"• 拍照等完整词条优先，拒绝无依据的同音字拼接。\n"
-                    L"• 无词库依据的旧历史计数须有近期重复选词证据才提权。\n"
-                    L"• 安装新版本后，已加载旧 DLL 的应用需重新打开。\n"
-                    L"• 修复分隔声母、词长歧义、末尾分隔符的匹配及学习。\n"
-                    L"• 学习清空按文件隔离；更新安装包严格绑定版本和下载地址。\n"
-                    L"• 完整声母缩写先匹配同字数词条，找不到时再尝试较少字或纠错方案。\n"
-                    L"• 正常缩写展开不标为错拼；四字词完整分页，最多两项准确历史提权。\n"
-                    L"• 新增从开头选择词组或单字：所选部分立即上屏，剩余拼音重新匹配。\n"
-                    L"• 整词、整句保持优先；取消和局部编辑仅影响剩余拼音。\n"
-                    L"• 完整词条优先，过滤长拼音无搭配依据的同音拼接。\n"
-                    L"• 未知组合学习三次后才提权，近期低命中历史提前取消提权。\n"
-                    L"• 学习上限扩至 8,192，增加动态查询缓存和按近期命中率遗忘。\n"
-                    L"• 旧学习备份可导入，新备份保存命中统计。\n"
-                    L"• 修复模糊音与纠错时无依据的单字拼接，短词优先查询完整词库词。\n"
-                    L"• 整词、单字独立排序；准确历史和模糊历史分别最多两项。\n"
-                    L"• 模糊候选按改动距离排序，较远的高频词不挤占较近匹配。\n"
-                    L"• 修复已打开应用的候选外观同步，后台文件检测补足共享通知。\n"
-                    L"• 候选拼音开关默认关闭，包括模糊音和纠错拼音；开启后保留字母标记。\n"
-                    L"• 键盘纠错明确标注示例，并用不同拼音展示通用规则。\n"
-                    L"• 候选按文字尺寸布局，紧凑间距；可编辑临时拼音时隐藏重复拼音。\n"
-                    L"• 删除三个角色主题，保留系统、白、黑及主题设置页。\n"
-                    L"• 新增 11 组模糊音与四类键盘纠错，标准拼音按字母加粗修正位置。\n"
-                    L"• 设置预览共用实际绘制代码；Windows 亮暗自动切换。\n"
-                    L"• 修复传统宿主 Shift 组合键测试阶段的误拦截。\n"
-                    L"• 修复设置字体生命周期，改进 DPI、工作区和滚动。\n"
-                    L"• 自定义词库列表支持添加、启用、停用和删除。\n"
-                    L"• 空格提交原始拼音；数字和鼠标选词；Shift 组合键透传。\n"
-                    L"• 关于页包含 GPL-3.0-or-later、仓库、发行说明和可校验更新。\n\n完整发行历史见项目 GitHub Releases。",
+        MessageBoxW(window_, CHENGYIN_VERSION L"\n\n"
+                    L"• 基础词库补充了微信、网约车、共享单车等日常用词。输入 weixin 后可在首页选择「微信」。\n"
+                    L"• 在「关于」页可单独更新或回退官方词库，也可关闭登录时的自动更新。词库更新保留个人词库和学习记录。\n"
+                    L"• 分段选词会保存已确认的片段和整词，例如依次选出「全家」和「桶」后可重新输入整词。清空或导入学习记录后，先前的片段不会重新写回。\n"
+                    L"• 词库更新会在当前组合结束后生效。安装新版输入法程序后，请重新打开已加载旧版的应用。",
                     L"澄音发行说明", MB_OK);
         if (release_.available && !release_.notes.empty())
             MessageBoxW(window_, release_.notes.c_str(), release_.version.c_str(), MB_OK);
         return;
     }
     if (id == 609 || id == 610) { checkUpdate(id == 610); return; }
+    if (id == 612 || id == 613) { updateDictionary(id == 613); return; }
     if (id == 502) {
         std::wstring target;
         if (chooseFile(target, true, L"澄音学习备份\0*.chengyinuser;*.myswyuser\0所有文件\0*.*\0\0")) {
@@ -1065,6 +1108,7 @@ LRESULT Settings::message(HWND hwnd, UINT message, WPARAM w, LPARAM l, bool pane
                           reinterpret_cast<HMENU>(103), instance_, nullptr);
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(LoadIconW(instance_,
                          MAKEINTRESOURCEW(201))));
+            SetTimer(hwnd, kInspectDictionaryTimer, 3000, nullptr);
             layout();
         }
         return 0;
@@ -1210,6 +1254,35 @@ LRESULT Settings::message(HWND hwnd, UINT message, WPARAM w, LPARAM l, bool pane
         return 0;
     case kImported:
         finishImport(w != 0);
+        return 0;
+    case WM_TIMER:
+        if (!pane && w == kInspectDictionaryTimer) inspectDictionary();
+        return 0;
+    case kDictionaryInspected: {
+        if (statusWorker_.joinable()) statusWorker_.join();
+        if (w != statusGeneration_) {
+            inspectDictionary();
+            return 0;
+        }
+        const auto label = l ? pendingStatus_.description() : L"暂时无法检查本机词库。";
+        const bool rollback = l && pendingStatus_.canRollback;
+        if (label != statusLabel_ || rollback != canRollback_) {
+            statusLabel_ = label;
+            canRollback_ = rollback;
+            if (page_ == 6 && !closing_) buildPage();
+        }
+        return 0;
+    }
+    case kDictionaryUpdated:
+        if (updateWorker_.joinable()) updateWorker_.join();
+        updating_ = false;
+        ++statusGeneration_;
+        nextStatusCheck_ = 0;
+        canRollback_ = false;
+        statusLabel_.clear();
+        dictionaryMessage_ = std::move(pendingDictionaryMessage_);
+        if (closing_ && !importing_) DestroyWindow(window_);
+        else if (page_ == 6) buildPage();
         return 0;
     case kUpdateReady:
     case kUpdateDownloaded:

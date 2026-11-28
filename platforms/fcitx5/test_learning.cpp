@@ -16,6 +16,8 @@
 // the developer's own profile is never read or written.
 #include "engine.h"
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -100,6 +102,7 @@ std::string dictionary() {
            // count rather than on the switch this case is about.
            // Two spellings only the stale-baseline case uses, so a promotion there
            // can never be confused with what an earlier case trained.
+           "nan\t南\t2390\n"
            "lan\t蓝\t2400\n"
            "lan\t兰\t2390\n"
            "yun\t云\t2380\n"
@@ -196,6 +199,84 @@ private:
 
 int main() {
     TemporaryDirectory directory;
+    // Constructor and reload must fail closed on an oversized profile. A write
+    // after a later, intentional clear is permitted again.
+    {
+        const auto path = directory.path + "/oversize.profile";
+        const std::string original(4 * 1024 * 1024 + 1, 'z');
+        writeFile(path, original);
+        chengyin::ProfileStore store(path);
+        const auto enqueue = [&] {
+            return store.enqueue(reinterpret_cast<const uint8_t *>("ma"), 2,
+                                 reinterpret_cast<const uint8_t *>("马"), 3, 0);
+        };
+        check(!store.warning().empty() && !enqueue(), "an oversized startup profile disables writes");
+        std::vector<uint8_t> adopted;
+        bool changed = false;
+        check(!store.reload(adopted, changed) && !changed && !enqueue() && store.flush(500),
+              "reload does not enable writing over unread profile data");
+        check(readFile(path) == original, "oversized user data is unchanged byte for byte");
+        std::filesystem::remove(path);
+        check(store.reload(adopted, changed) && changed && enqueue() && store.flush(5000) && store.stats().saved == 1,
+              "writes resume after explicit clear and reload");
+
+        // An intentionally busy store: a clear must discard both an in-flight
+        // retry and queued older events, never resurrecting either on a later save.
+        chengyin::ProfileStore waiting(directory.path + "/delayed.profile", {5, 60000, 30000});
+        const auto delayed = directory.path + "/delayed.profile";
+        std::filesystem::create_directory(delayed);
+        const auto submit = [&](const char *key, const char *word) {
+            return waiting.enqueue(reinterpret_cast<const uint8_t *>(key), std::strlen(key),
+                                   reinterpret_cast<const uint8_t *>(word), std::strlen(word), 0);
+        };
+        check(submit("ma", "马"), "queued an old selection");
+        for (unsigned tick = 0; tick < 1000 && !waiting.stats().retried; ++tick) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        check(waiting.stats().retried && submit("wu", "吴"), "an in-flight retry and a second old selection");
+        std::filesystem::remove(delayed);
+        check(waiting.reload(adopted, changed) && !changed && !waiting.stats().superseded,
+              "ordinary configuration reload preserves queued and in-flight work");
+        const auto stageReplacement = [&delayed](const std::string &bytes) {
+            const auto path = delayed + ".replace";
+            writeFile(path, bytes);
+            check(::chmod(path.c_str(), 0600) == 0, "private staged replacement");
+        };
+        stageReplacement("");
+        check(waiting.reload(adopted, changed) && changed && adopted.empty(), "managed clear adopts an empty store");
+        check(submit("ni", "你") && waiting.flush(5000), "a new generation saves after the clear");
+        const auto result = readFile(delayed);
+        auto *actual = chengyin_profile_new(reinterpret_cast<const uint8_t *>(result.data()), result.size());
+        check(actual && chengyin_profile_count(actual) == 1 && waiting.stats().superseded == 2,
+              "both pre-clear events were retired and only the new row is on disk");
+        chengyin_profile_free(actual);
+
+        // A pending old-generation write can finish before the reload. It must
+        // not overwrite the staged request; reload then atomically installs it.
+        const auto imported = readFile(path);
+        stageReplacement(imported);
+        check(submit("wu", "吴") && waiting.flush(5000), "write completed before managed import");
+        check(waiting.reload(adopted, changed) && changed && readFile(delayed) == imported,
+              "import survives a writer completing before reload");
+        stageReplacement("invalid");
+        check(!waiting.reload(adopted, changed) && !changed && readFile(delayed) == imported,
+              "invalid request preserves the live file and master");
+        stageReplacement("");
+        check(waiting.reload(adopted, changed) && changed && readFile(delayed).empty(),
+              "corrected request can replace a previously rejected request");
+
+        check(submit("ni", "你") && waiting.flush(5000), "seed a new live file");
+        std::filesystem::remove(delayed);
+        const auto retries = waiting.stats().retried;
+        check(submit("wu", "吴"), "selection racing an external legacy clear");
+        for (unsigned tick = 0; tick < 1000 && waiting.stats().retried == retries; ++tick) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        check(waiting.stats().retried > retries && !std::filesystem::exists(delayed),
+              "worker cannot recreate an externally removed file before reload");
+        check(waiting.reload(adopted, changed) && changed && adopted.empty() && waiting.flush(5000) &&
+                  !std::filesystem::exists(delayed), "legacy clear wins over a prior queued selection");
+    }
     const auto configHome = directory.path + "/config";
     const auto dataHome = directory.path + "/data";
     const auto profilePath = dataHome + "/chengyin/profile.bin";
@@ -348,10 +429,8 @@ int main() {
     });
 
     // --- Case D: the learned order survives a restart. -------------------------
-    // A real second run means a new Engine over the same path, which also needs its
-    // own InputContextManager: the first Engine stays registered on the original
-    // one for the rest of the suite, so a fresh manager is what keeps the two apart
-    // exactly as two processes would be.
+    // Start a new Engine from the persisted bytes. The first Engine continues
+    // serving other tests, so the second run gets a private copy to write into.
     // The restarted engine lives at main scope on purpose: a step runs during a
     // later event-loop turn, so a block-scoped engine would be destroyed before
     // its own step ever ran.
@@ -365,10 +444,9 @@ int main() {
             // actually publish. That is what makes this a second run as far as the
             // storage layer is concerned.
             restartManager = std::make_unique<fcitx::InputContextManager>();
-            // The first engine is not destroyed here: what this case proves is that a
-            // second reader of the same file sees the learned order, which is the part
-            // a restart actually depends on.
-            restarted = std::make_unique<chengyin::Engine>(*restartManager, loop, "", profilePath);
+            const auto restartPath = directory.path + "/restart.profile";
+            std::filesystem::copy_file(profilePath, restartPath);
+            restarted = std::make_unique<chengyin::Engine>(*restartManager, loop, "", restartPath);
             restartedContext = std::make_unique<Context>(*restartManager, "learning-restart");
             restartedDriver = std::make_unique<Driver>(*restarted, *restartedContext);
             // The same lexicon as the first run: a restart means the same
@@ -545,6 +623,8 @@ int main() {
         checkCount(damaged->profileCount(), 1, "G.5 the selection is learned in memory");
         checkEqual(readFile(damagedPath), garbage, "G.6 the damaged file's bytes are untouched");
         checkCount(damaged->profileStats().saved, 0, "G.7 nothing was written over it");
+        damaged->reloadConfig();
+        checkCount(damaged->profileCount(), 1, "settings reload keeps a confirmed in-memory preference");
     });
     steps.push_back([&] {
         // The panel notice is what tells the user why their ordering will not survive
@@ -701,6 +781,30 @@ int main() {
         restartManager.reset();
     });
 
+    // A changed fuzzy switch applies only to the next composition. Persist the
+    // flags this composition really used, not what the configuration now says.
+    steps.push_back([&] {
+        chooseWord(driverA, "nan", "南");
+        check(flush(), "K.1 seeded a spelling that n/l can match");
+        const auto initial = storedBytes();
+        auto *reference = chengyin_profile_new(reinterpret_cast<const uint8_t *>(initial.data()), initial.size());
+        check(reference != nullptr, "K.2 reference snapshot exists");
+        driverA.type("lan");
+        config.selectMatchingSwitch(3); // n/l, while 'lan' still uses exact matching
+        save();
+        check(driverA.choose("兰") && flush(), "K.3 selected a word with a pending rules change");
+        const uint8_t *key = reinterpret_cast<const uint8_t *>("lan");
+        const uint8_t *word = reinterpret_cast<const uint8_t *>("兰");
+        check(chengyin_profile_record_selection(reference, key, 3, word, 3, 0) == 0,
+              "K.4 reference records only an exact-match opportunity");
+        const int size = chengyin_profile_binary(reference, nullptr, 0);
+        std::string expected(size > 0 ? static_cast<size_t>(size) : 0, '\0');
+        check(size > 0 && chengyin_profile_binary(reference, reinterpret_cast<uint8_t *>(expected.data()), expected.size()) == size &&
+                  storedBytes() == expected,
+              "K.5 disk profile uses the active composition's matching rules");
+        chengyin_profile_free(reference);
+    });
+
     // --- Case I: a store that cannot write never blocks the key thread. ---------
     // The target path is a DIRECTORY, so every publish fails and the retry budget is
     // spent while events pile up behind it. This is the failing-storage case, and it
@@ -711,7 +815,6 @@ int main() {
     auto blockedDriver = std::unique_ptr<Driver>();
     auto blockedManager = std::unique_ptr<fcitx::InputContextManager>();
     const auto blockedPath = directory.path + "/blocked/chengyin/profile.bin";
-    std::filesystem::create_directories(blockedPath);
     steps.push_back([&] {
         // A separate manager keeps this engine's property registration apart from the
         // others, but it shares the run's event loop on purpose: the adapter publishes
@@ -723,6 +826,8 @@ int main() {
         // bound holding, not how long the production window is.
         blocked = std::make_unique<chengyin::Engine>(*blockedManager, loop, "", blockedPath,
                                                      chengyin::LearningRetryPolicy{2, 200, 1});
+        // An initially writable store becomes unavailable while the engine is running.
+        std::filesystem::create_directories(blockedPath);
         blockedContext = std::make_unique<Context>(*blockedManager, "learning-blocked");
         blockedDriver = std::make_unique<Driver>(*blocked, *blockedContext);
         // The fixture lexicon, so this case tests the store rather than the demo

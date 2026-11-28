@@ -61,7 +61,9 @@ using DictionaryPtr = std::shared_ptr<const DictionarySnapshot>;
 class DictionaryLoader {
 public:
     using Publish = std::function<void(uint64_t, DictionaryPtr, std::string)>;
-    explicit DictionaryLoader(Publish publish);
+    struct Alternative { std::string path, sha256; };
+    using PreferredBase = std::function<std::vector<Alternative>(const std::string &)>;
+    explicit DictionaryLoader(Publish publish, PreferredBase preferredBase = {});
     ~DictionaryLoader();
     DictionaryLoader(const DictionaryLoader &) = delete;
     DictionaryLoader &operator=(const DictionaryLoader &) = delete;
@@ -70,6 +72,9 @@ public:
     // imported, or would push the union past the core's ceiling fails the request
     // as a whole, which is what leaves the caller's previous lexicon untouched.
     void request(uint64_t generation, std::string path, std::vector<DictionarySource> entries = {});
+    // Before exposing a packaged default input context, open the release's
+    // compiled snapshot, falling back to its TSV on a partial installation.
+    static DictionaryPtr packagedBase(const std::string &tsv, const std::string &binary, const std::string &digest);
     void retire(DictionaryPtr dictionary);
     void stop();
     // The generation the worker has actually taken up, or zero when it is idle.
@@ -85,6 +90,7 @@ private:
     DictionaryPtr load(const Request &request);
     void run();
     Publish publish_;
+    PreferredBase preferredBase_;
     std::mutex mutex_;
     std::condition_variable changed_;
     std::optional<Request> pending_;

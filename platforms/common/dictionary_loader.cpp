@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <fcntl.h>
+#include <glib.h>
 #include <iterator>
 #include <stdexcept>
 #include <sys/stat.h>
@@ -22,7 +23,8 @@ constexpr size_t MaxAttachedBytes = 64 * 1024 * 1024;
 
 class File {
 public:
-    explicit File(const std::string &path) : fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)) {}
+    File(const std::string &path, bool noFollow)
+        : fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | (noFollow ? O_NOFOLLOW : 0))) {}
     ~File() { if (fd >= 0) { ::close(fd); } }
     const int fd;
 };
@@ -107,11 +109,11 @@ struct ReadResult {
 // device from blocking the worker), bounded size, and a cancellation check per
 // chunk so a superseded request stops early instead of finishing work nobody wants.
 ReadResult readBytes(const std::string &path, const std::atomic<bool> &stopping,
-                     const std::atomic<uint64_t> &latest, uint64_t generation) {
+                     const std::atomic<uint64_t> &latest, uint64_t generation, bool noFollow = false) {
     if (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos) {
         throw ReadError::NotAbsolute;
     }
-    File file(path);
+    File file(path, noFollow);
     if (file.fd < 0) { throw ReadError::Missing; }
     struct stat info {};
     if (::fstat(file.fd, &info) != 0 || !S_ISREG(info.st_mode)) { throw ReadError::NotRegular; }
@@ -168,11 +170,42 @@ size_t enabledCount(const std::vector<DictionarySource> &entries) {
     return static_cast<size_t>(std::count_if(entries.begin(), entries.end(),
                                              [](const DictionarySource &entry) { return entry.enabled; }));
 }
+
+bool matchesSha256(const std::string &bytes, const std::string &digest) {
+    auto *actual = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+        reinterpret_cast<const guchar *>(bytes.data()), bytes.size());
+    const bool matches = actual && digest == actual;
+    g_free(actual);
+    return matches;
+}
 } // namespace
 
-DictionaryLoader::DictionaryLoader(Publish publish)
-    : publish_(std::move(publish)), worker_([this] { run(); }) {}
+DictionaryLoader::DictionaryLoader(Publish publish, PreferredBase preferredBase)
+    : publish_(std::move(publish)), preferredBase_(std::move(preferredBase)), worker_([this] { run(); }) {}
 DictionaryLoader::~DictionaryLoader() { stop(); }
+
+DictionaryPtr DictionaryLoader::packagedBase(const std::string &tsv, const std::string &binary,
+                                             const std::string &digest) {
+    const std::atomic<bool> stopping{false};
+    const std::atomic<uint64_t> generation{0};
+    for (const bool compiled : {true, false}) {
+        try {
+            const auto input = readBytes(compiled ? binary : tsv, stopping, generation, 0);
+            if (compiled && !matchesSha256(input.bytes, digest)) { continue; }
+            const auto *data = reinterpret_cast<const uint8_t *>(input.bytes.data());
+            Owned base(compiled ? chengyin_dictionary_new_binary(data, input.bytes.size())
+                                : chengyin_dictionary_new_tsv(data, input.bytes.size()));
+            if (!base.get()) { continue; }
+            auto snapshot = std::make_shared<DictionarySnapshot>(nullptr, tsv,
+                    std::vector<DictionarySource>{}, 0, chengyin_dictionary_entry_count(base.get()));
+            snapshot->dictionary.reset(base.release());
+            return snapshot;
+        } catch (const ReadError &) {
+            // A missing/corrupt compiled file does not invalidate the packaged TSV.
+        }
+    }
+    return {};
+}
 
 void DictionaryLoader::stop() {
     {
@@ -208,15 +241,27 @@ DictionaryPtr DictionaryLoader::load(const Request &request) {
     if (request.path.empty()) {
         base = Owned(chengyin_dictionary_new_demo());
     } else {
-        ReadResult read;
+        const auto loadBase = [&](const std::string &path, const std::string &digest = {}) {
+            const auto read = readBytes(path, stopping_, latest_, request.generation, !digest.empty());
+            if (read.cancelled) { return Owned{}; }
+            if (!digest.empty() && !matchesSha256(read.bytes, digest)) { return Owned{}; }
+            return Owned(chengyin_dictionary_new_tsv(reinterpret_cast<const uint8_t *>(read.bytes.data()),
+                                                     read.bytes.size()));
+        };
+        if (preferredBase_) {
+            for (const auto &entry : preferredBase_(request.path)) {
+                if (stopping_.load() || latest_.load() != request.generation) { return {}; }
+                try { base = loadBase(entry.path, entry.sha256); } catch (const ReadError &) {}
+                if (base.get()) { break; }
+            }
+        }
+        if (stopping_.load() || latest_.load() != request.generation) { return {}; }
         try {
-            read = readBytes(request.path, stopping_, latest_, request.generation);
+            if (!base.get()) { base = loadBase(request.path); }
         } catch (const ReadError &error) {
             throw std::runtime_error(translate(error, true));
         }
-        if (read.cancelled) { return {}; }
-        base = Owned(chengyin_dictionary_new_tsv(reinterpret_cast<const uint8_t *>(read.bytes.data()),
-                                                 read.bytes.size()));
+        if (stopping_.load() || latest_.load() != request.generation) { return {}; }
     }
     if (!base.get()) { throw std::runtime_error(kInvalid); }
     // The row count of the base lexicon alone, which is what the one-line log after a

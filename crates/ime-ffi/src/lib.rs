@@ -611,6 +611,8 @@ pub unsafe extern "C" fn chengyin_session_text(
                     .expect("display consists of validated UTF-8")
             }
             5 => session.0.learning_key(),
+            6 => session.0.learning_phrase().map_or("", |pair| pair.0),
+            7 => session.0.learning_phrase().map_or("", |pair| pair.1),
             _ => return INVALID,
         };
         let required = value.len() + 1;

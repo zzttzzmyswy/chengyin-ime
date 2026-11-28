@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "update.h"
 #include "preferences.h"
+#include "official_dictionary.h"
 #include <windows.h>
 #include <winhttp.h>
 #include <bcrypt.h>
@@ -169,16 +170,29 @@ bool validAsset(const ReleaseUpdate &release) {
     if (release.digest.size() != 71 || release.digest.substr(0, 7) != L"sha256:") return false;
     return std::all_of(release.digest.begin() + 7, release.digest.end(), [](wchar_t c) { return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'); });
 }
+bool parseJson(const std::vector<uint8_t> &bytes, Json &root) {
+    if (bytes.empty() || bytes.size() > 2 * 1024 * 1024) return false;
+    const int count = static_cast<int>(bytes.size());
+    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reinterpret_cast<const char *>(bytes.data()), count, nullptr, 0);
+    if (!size) return false;
+    std::wstring text(static_cast<size_t>(size), L'\0');
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reinterpret_cast<const char *>(bytes.data()),
+                               count, text.data(), size) == size && Parser(text).parse(root);
+}
+bool hexText(const std::wstring &text, size_t length) {
+    return text.size() == length && text.find_first_not_of(L"0123456789abcdef") == std::wstring::npos;
+}
+uint32_t unsignedNumber(const Json &value) {
+    if (value.kind < L'0' || value.kind > L'9' || value.text.size() > 10
+        || value.text.find_first_not_of(L"0123456789") != std::wstring::npos) return 0;
+    const auto number = std::wcstoull(value.text.c_str(), nullptr, 10);
+    return number <= 2147483647 ? static_cast<uint32_t>(number) : 0;
+}
 }
 bool parseReleases(const std::vector<uint8_t> &bytes, ReleaseUpdate &out) {
     out = {};
-    if (bytes.empty() || bytes.size() > 2 * 1024 * 1024) return false;
-    int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reinterpret_cast<const char *>(bytes.data()), static_cast<int>(bytes.size()), nullptr, 0);
-    if (!size) return false;
-    std::wstring text(static_cast<size_t>(size), L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reinterpret_cast<const char *>(bytes.data()), static_cast<int>(bytes.size()), text.data(), size);
     Json root;
-    if (!Parser(text).parse(root) || root.kind != L'[') return false;
+    if (!parseJson(bytes, root) || root.kind != L'[') return false;
     Version current{}, newest{}; version(CHENGYIN_VERSION, current); newest = current;
     for (const auto &release : root.array) {
         Version next{};
@@ -211,13 +225,8 @@ ReleaseUpdate checkReleaseUpdate() {
         result.message = L"无法检查更新，请检查网络或打开发行页面。离线输入仍可使用。";
     return result;
 }
-bool verifyReleaseImage(const ReleaseUpdate &release, const std::vector<uint8_t> &bytes) {
-    if (!release.available || !validAsset(release) || bytes.size() < 64 || bytes.size() > 32 * 1024 * 1024 || bytes[0] != 'M' || bytes[1] != 'Z') return false;
-    const size_t offset = static_cast<size_t>(bytes[60]) | (static_cast<size_t>(bytes[61]) << 8)
-        | (static_cast<size_t>(bytes[62]) << 16) | (static_cast<size_t>(bytes[63]) << 24);
-    if (offset > bytes.size() - 26 || bytes[offset] != 'P' || bytes[offset + 1] != 'E'
-        || bytes[offset + 2] || bytes[offset + 3] || bytes[offset + 4] != 0x64 || bytes[offset + 5] != 0x86
-        || bytes[offset + 24] != 0x0b || bytes[offset + 25] != 0x02 || (bytes[offset + 23] & 0x20)) return false;
+static bool matchesSha256(const std::vector<uint8_t> &bytes, const std::wstring &expected) {
+    if (!hexText(expected, 64)) return false;
     BCRYPT_ALG_HANDLE algorithm = nullptr; BCRYPT_HASH_HANDLE hash = nullptr;
     if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
     std::array<UCHAR,32> digest{};
@@ -229,12 +238,83 @@ bool verifyReleaseImage(const ReleaseUpdate &release, const std::vector<uint8_t>
     BCryptCloseAlgorithmProvider(algorithm, 0);
     constexpr wchar_t hex[] = L"0123456789abcdef";
     for (size_t i = 0; i < digest.size(); ++i)
-        if (release.digest[7 + 2 * i] != hex[digest[i] >> 4] || release.digest[8 + 2 * i] != hex[digest[i] & 15]) ok = false;
+        if (expected[2 * i] != hex[digest[i] >> 4] || expected[1 + 2 * i] != hex[digest[i] & 15]) ok = false;
     return ok;
+}
+bool verifyReleaseImage(const ReleaseUpdate &release, const std::vector<uint8_t> &bytes) {
+    if (!release.available || !validAsset(release) || bytes.size() < 64 || bytes.size() > 32 * 1024 * 1024 || bytes[0] != 'M' || bytes[1] != 'Z') return false;
+    const size_t offset = static_cast<size_t>(bytes[60]) | (static_cast<size_t>(bytes[61]) << 8)
+        | (static_cast<size_t>(bytes[62]) << 16) | (static_cast<size_t>(bytes[63]) << 24);
+    return offset <= bytes.size() - 26 && bytes[offset] == 'P' && bytes[offset + 1] == 'E'
+        && !bytes[offset + 2] && !bytes[offset + 3] && bytes[offset + 4] == 0x64 && bytes[offset + 5] == 0x86
+        && bytes[offset + 24] == 0x0b && bytes[offset + 25] == 0x02 && !(bytes[offset + 23] & 0x20)
+        && matchesSha256(bytes, release.digest.substr(7));
 }
 bool downloadReleaseUpdate(const ReleaseUpdate &release, const std::wstring &path) {
     std::vector<uint8_t> bytes;
     return release.available && validAsset(release) && fetch(release.url, bytes, 32 * 1024 * 1024)
         && verifyReleaseImage(release, bytes) && atomicWrite(path, bytes);
+}
+bool updateOfficialDictionary(const std::wstring &index, std::wstring &message, DictionaryFetch reader) {
+    if (!reader) reader = fetch;
+    message = L"未能验证官方词库版本，继续使用当前词库。";
+    std::vector<uint8_t> bytes;
+    Json commits, manifest;
+    if (!reader(L"https://api.github.com/repos/zzttzzmyswy/chengyin-ime/commits?sha=main&per_page=1", bytes, 128 * 1024)
+        || !parseJson(bytes, commits) || commits.kind != L'[' || commits.array.size() != 1) return false;
+    const auto &commit = commits.array.front();
+    const auto &verified = commit.get(L"commit").get(L"verification");
+    const auto &sha = commit.get(L"sha");
+    if (sha.kind != L'"' || !hexText(sha.text, 40) || verified.get(L"verified").kind != L't'
+        || verified.get(L"reason").text != L"valid") return false;
+    // Read the manifest at an immutable, signature-verified repository commit.
+    // Assets are published only after this repository's release gates pass.
+    const auto manifestUrl = L"https://raw.githubusercontent.com/zzttzzmyswy/chengyin-ime/" + sha.text
+                           + L"/data/dictionary-release.json";
+    if (!reader(manifestUrl, bytes, 16384) || !parseJson(bytes, manifest)
+        || unsignedNumber(manifest.get(L"schema")) != 1 || unsignedNumber(manifest.get(L"format")) != 2) return false;
+    const auto revision = unsignedNumber(manifest.get(L"revision"));
+    OfficialState state;
+    if (!revision || !readOfficialState(index, state)) return false;
+    const bool checkActive = revision == state.current && revision == state.highest && revision > CHENGYIN_DATA_REVISION;
+    if (!checkActive && revision <= std::max<uint32_t>(state.highest, CHENGYIN_DATA_REVISION)) {
+        message = state.highest > std::max<uint32_t>(CHENGYIN_DATA_REVISION, state.current)
+                ? L"已检查官方发布记录，保留手动回退的版本。" : L"已检查官方发布记录，没有更新的版本。";
+        return true;
+    }
+    const auto base = std::wstring(kReleases) + L"/download/dictionary-r" + std::to_wstring(revision) + L"/";
+    bool downloaded = false;
+    auto obtain = [&](const wchar_t *name, const wchar_t *extension, size_t limit, std::vector<uint8_t> &out) {
+        const auto &file = manifest.get(L"files").get(name);
+        const auto length = unsignedNumber(file.get(L"bytes"));
+        const auto &digest = file.get(L"sha256");
+        if (!length || length > limit || digest.kind != L'"' || !hexText(digest.text, 64)) return false;
+        const auto matches = [&] { return out.size() == length && matchesSha256(out, digest.text); };
+        if (checkActive && readSmallFile(index + L"." + std::to_wstring(revision) + extension, out, length) && matches())
+            return true;
+        downloaded = true;
+        out.clear();
+        return reader(base + name, out, length) && matches();
+    };
+    std::vector<uint8_t> binary, notices;
+    if (!obtain(L"dictionary-notices.txt", L".txt", 2 * 1024 * 1024, notices)
+        || !obtain(L"daily.mswydict", L".mswydict", 64 * 1024 * 1024, binary)) return false;
+    if (!downloaded) {
+        message = L"已校验本地官方词库 r" + std::to_wstring(revision) + L"，无需更新。";
+        return true;
+    }
+    if (!activateOfficialDictionary(index, revision, binary, notices, checkActive)) return false;
+    message = (checkActive ? L"已修复官方词库 r" : L"已启用官方词库 r") + std::to_wstring(revision) + L"，当前组合结束后采用。";
+    return true;
+}
+bool updateOfficialDictionaryOnLogin(const std::wstring &preferences, const std::wstring &index, DictionaryFetch reader) {
+    if (preferences.empty() || index.empty()) return false;
+    Preferences config;
+    const auto attributes = GetFileAttributesW(preferences.c_str());
+    const auto error = GetLastError();
+    const bool absent = attributes == INVALID_FILE_ATTRIBUTES && (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND);
+    if ((!absent && !tryLoadPreferences(preferences, config)) || !config.dictionaryUpdates) return true;
+    std::wstring message;
+    return updateOfficialDictionary(index, message, std::move(reader));
 }
 }

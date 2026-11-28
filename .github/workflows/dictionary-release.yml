@@ -1,0 +1,120 @@
+name: Publish tested official dictionary
+on:
+  workflow_run:
+    workflows: [checks]
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: official-dictionary-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify signed source, reproducibility and release payloads
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/commits/$TESTED_SHA" --jq '.commit.verification | (.verified and .reason == "valid")' | grep -Fx true
+          if git cat-file -e HEAD^1:data/dictionary-release.json; then
+            git show HEAD^1:data/dictionary-release.json > "$RUNNER_TEMP/base-dictionary.json"
+            python3 scripts/dictionary_release.py --against "$RUNNER_TEMP/base-dictionary.json"
+          fi
+          python3 scripts/import_daily.py --output-dir build/reproduce
+          cmp data/daily.tsv build/reproduce/daily.tsv
+          cargo run --release --locked -p chengyin-cli -- --compile build/reproduce/daily.tsv build/reproduce/daily.mswydict
+          cmp data/daily.mswydict build/reproduce/daily.mswydict
+          cargo test --release --locked -p chengyin-core --test daily --test first_page_baseline
+          python3 scripts/dictionary_release.py --output build/dictionary-release --deb
+          pkg=$(find build/dictionary-release -name '*.deb' -print -quit)
+          dpkg-deb -x "$pkg" build/dictionary-install
+          cmp data/daily.tsv build/dictionary-install/usr/share/chengyin/official/daily.tsv
+          cmp data/dictionary-notices.txt build/dictionary-install/usr/share/doc/chengyin-dictionary/copyright
+          jq -r .revision data/dictionary-release.json | cmp - build/dictionary-install/usr/share/chengyin/official/revision
+      - name: Build and install the independent Arch data package
+        run: bash scripts/test_arch_dictionary.sh build/dictionary-release
+      - name: Publish all assets together
+        run: |
+          set -euo pipefail
+          tag="dictionary-r$(jq -r .revision data/dictionary-release.json)"
+          dir=build/dictionary-release
+          metadata="$RUNNER_TEMP/release.json"
+          inspect() { gh release view "$tag" --json assets,isDraft,targetCommitish > "$metadata"; }
+          verify() {
+            diff <(find "$dir" -maxdepth 1 -type f -printf '%f\n' | sort) <(jq -r '.assets[].name' "$metadata" | sort)
+            for path in "$dir"/*; do
+              name=${path##*/}
+              remote=$(jq -er --arg name "$name" '.assets[] | select(.name==$name and .size>0) | .digest' "$metadata")
+              [[ "$remote" =~ ^sha256:[0-9a-f]{64}$ ]]
+              # The three distributed data files, manifest and Arch recipe have
+              # toolchain-independent bytes. Check OS package containers on upload.
+              if [[ "$1" == upload || ( "$name" != *.deb && "$name" != *.pkg.tar.zst ) ]]; then
+                expected=$(sha256sum "$path" | cut -d' ' -f1)
+                test "$remote" = "sha256:$expected"
+              fi
+            done
+          }
+          if inspect; then
+            if jq -e '.isDraft == false' "$metadata"; then
+              verify existing
+              exit 0
+            fi
+            test "$(jq -r .targetCommitish "$metadata")" = "$TESTED_SHA"
+          else
+            gh release create "$tag" --draft --prerelease --latest=false --target "$TESTED_SHA" \
+              --title "官方基础词库 $tag" --notes "数据、来源许可和各文件的 SHA-256 见随包清单。"
+          fi
+          gh release upload "$tag" "$dir"/* --clobber
+          inspect
+          verify upload
+          gh release edit "$tag" --draft=false --prerelease --latest=false
+      - name: Verify the public download using a fresh offline session
+        run: |
+          set -euo pipefail
+          tag="dictionary-r$(jq -r .revision data/dictionary-release.json)"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
+          dir=$(mktemp -d)
+          for name in dictionary-release.json daily.mswydict daily.tsv dictionary-notices.txt; do
+            curl --fail --location --silent --show-error --retry 4 --retry-all-errors "$url/$name" -o "$dir/$name"
+            cmp "data/$name" "$dir/$name"
+          done
+          target/release/chengyin --dict "$dir/daily.mswydict" --query weixin > "$dir/candidates.txt"
+          grep -E '^1\. 微信 \[' "$dir/candidates.txt"
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$TESTED_SHA" ]]; then
+            # Simulate an older installed data revision and use the real public
+            # subscription transport. Only the temporary directory receives files.
+            python3 - "$dir" <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "platforms/fcitx5")
+          import dictionary_update as updater
+          root = Path(sys.argv[1])
+          state, cache = root / "subscription", root / "cache"
+          revision = json.loads((root / "dictionary-release.json").read_bytes())["revision"]
+          updater.set_state(state, True)
+          def validate(data):
+              inputs = root / "validation.tsv"
+              inputs.write_bytes(data)
+              subprocess.run(["target/release/chengyin", "--compile", inputs, root / "validation.mswydict"], check=True)
+          updater.update(state, cache, revision - 1, 0, updater.fetch, validate)
+          assert updater.state(state)[2] == revision
+          assert (root / "validation.mswydict").read_bytes() == (root / "daily.mswydict").read_bytes()
+          PY
+          fi

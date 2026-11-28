@@ -94,6 +94,8 @@ def build_installer(stage: Path, output: Path, makensis: str, version: str, revi
             lines.append(f'  File "{nsis_quote(str(stage / name))}"')
         lines.extend(["!macroend", "!macro DeletePayload DIR"])
         for name in names:
+            if name == "chengyin_tsf.dll":
+                continue  # RemoveKnown handles the possibly mapped TSF DLL separately.
             lines.append('  Delete /REBOOTOK "${DIR}\\' + name + '"')
         lines.append("!macroend")
         include.write_text("\n".join(lines) + "\n", encoding="utf-8")

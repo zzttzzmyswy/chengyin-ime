@@ -11,5 +11,8 @@ cargo build --release --workspace --locked
 cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/ffi_smoke.c \
     -Ltarget/release -lchengyin_ime -Wl,-rpath,"$PWD/target/release" -o target/ffi-smoke
 target/ffi-smoke
+c++ -std=c++17 -Wall -Wextra -Werror -Iinclude tests/learning_selection.cpp \
+    -Ltarget/release -lchengyin_ime -Wl,-rpath,"$PWD/target/release" -o target/learning-selection
+target/learning-selection
 target/release/chengyin --query nihao
 target/release/chengyin --query "xi'an"

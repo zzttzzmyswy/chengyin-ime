@@ -1,0 +1,190 @@
+name: Official dictionary sources
+on:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'data/**'
+      - '.gitattributes'
+      - 'scripts/import_daily.py'
+      - 'scripts/refresh_dictionary_sources.py'
+      - 'scripts/test_dictionary_sources.py'
+      - 'scripts/review_dictionary_coverage.py'
+      - 'scripts/test_dictionary_coverage.py'
+      - 'scripts/compare_dictionary_latency.py'
+      - 'crates/ime-core/examples/quality_report.rs'
+      - 'crates/ime-core/examples/latency_scenarios.rs'
+      - 'scripts/dictionary_release.py'
+      - 'scripts/test_arch_dictionary.sh'
+      - '.github/workflows/dictionary-sources.yml'
+
+permissions:
+  contents: read
+concurrency:
+  group: dictionary-sources-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Audit current dictionary even when upstream sources are unchanged
+        run: |
+          python3 scripts/test_dictionary_coverage.py
+          cargo build --release --locked -p chengyin-core --example quality_report
+          python3 scripts/review_dictionary_coverage.py --output "$RUNNER_TEMP/coverage"
+          cat "$RUNNER_TEMP/coverage/coverage.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dictionary-coverage
+          path: ${{ runner.temp }}/coverage/
+          if-no-files-found: error
+
+  reproduce:
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'automation/dictionary-'))
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Prevent reuse of an existing revision for different data
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          if git cat-file -e "$BASE_SHA:data/dictionary-release.json"; then
+            git show "$BASE_SHA:data/dictionary-release.json" > "$RUNNER_TEMP/base-dictionary.json"
+            python scripts/dictionary_release.py --against "$RUNNER_TEMP/base-dictionary.json"
+          fi
+      - name: Rebuild offline from pinned bytes
+        run: |
+          python scripts/test_dictionary_sources.py
+          python scripts/import_daily.py --output-dir build/reproduced
+          cmp data/daily.tsv build/reproduced/daily.tsv
+          cmp data/syllables.txt build/reproduced/syllables.txt
+          cargo run --release --locked -p chengyin-cli -- --compile build/reproduced/daily.tsv build/reproduced/daily.mswydict
+          cmp data/daily.mswydict build/reproduced/daily.mswydict
+          python scripts/dictionary_release.py
+          cargo test --release --locked -p chengyin-core --test daily --test first_page_baseline
+      - name: Verify standalone Linux dictionary packages
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/dictionary_release.py --output build/data-packages --deb
+          dpkg-deb -x build/data-packages/*.deb build/data-install
+          cmp data/daily.tsv build/data-install/usr/share/chengyin/official/daily.tsv
+          bash scripts/test_arch_dictionary.sh build/data-packages
+
+  propose:
+    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    concurrency: dictionary-source-proposal
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify pins and check the approved upstream files
+        id: refresh
+        run: |
+          mkdir -p "$RUNNER_TEMP/review"
+          cp data/daily.mswydict "$RUNNER_TEMP/old.mswydict"
+          cp data/daily.tsv "$RUNNER_TEMP/old.tsv"
+          python3 scripts/test_dictionary_sources.py
+          python3 scripts/refresh_dictionary_sources.py | tee "$RUNNER_TEMP/review/sources.txt"
+          if git diff --quiet -- data/sources; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build the candidate and record every word change
+        if: steps.refresh.outputs.changed == 'true'
+        run: |
+          python3 scripts/import_daily.py
+          cargo run --release --locked -p chengyin-cli -- --compile data/daily.tsv data/daily.mswydict
+          python3 scripts/refresh_dictionary_sources.py --diff "$RUNNER_TEMP/old.tsv" data/daily.tsv > "$RUNNER_TEMP/review/words.txt"
+          python3 scripts/dictionary_release.py --refresh
+      - name: Compare baseline and candidate on identical code
+        if: steps.refresh.outputs.changed == 'true'
+        run: |
+          export CHENGYIN_REPORT_DIR="$RUNNER_TEMP/review"
+          export CHENGYIN_BASE_DICTIONARY="$RUNNER_TEMP/old.mswydict"
+          cargo test --release --locked -p chengyin-core --test first_page_baseline -- --ignored --exact review_dictionary_update
+          cargo build --release --locked -p chengyin-core --example quality_report
+          python3 scripts/review_dictionary_coverage.py --baseline-binary "$CHENGYIN_BASE_DICTIONARY" --output "$CHENGYIN_REPORT_DIR/candidate-coverage"
+          cat "$CHENGYIN_REPORT_DIR/candidate-coverage/coverage.md" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/compare_dictionary_latency.py "$CHENGYIN_BASE_DICTIONARY" data/daily.mswydict > "$CHENGYIN_REPORT_DIR/latency.txt"
+          for mode in normal incremental; do
+            args=()
+            if [[ "$mode" == incremental ]]; then args+=(--incremental); fi
+            target/release/examples/quality_report "${args[@]}" --dict "$CHENGYIN_BASE_DICTIONARY" > "$CHENGYIN_REPORT_DIR/old-$mode.txt"
+            target/release/examples/quality_report "${args[@]}" --dict data/daily.mswydict > "$CHENGYIN_REPORT_DIR/new-$mode.txt"
+            diff -u <(tail -n +2 "$CHENGYIN_REPORT_DIR/old-$mode.txt") <(tail -n +2 "$CHENGYIN_REPORT_DIR/new-$mode.txt") > "$CHENGYIN_REPORT_DIR/quality-$mode.diff" || test $? -eq 1
+          done
+          cp "$CHENGYIN_REPORT_DIR/first_page.txt" data/eval/first_page.txt
+          cargo test --release --workspace --locked
+          python3 scripts/dictionary_release.py
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.refresh.outputs.changed == 'true'
+        with:
+          name: dictionary-review
+          path: ${{ runner.temp }}/review/
+      - name: Open a draft for maintainer review
+        if: steps.refresh.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git add -- data/sources data/syllables.txt data/daily.tsv data/daily.mswydict data/eval/first_page.txt data/dictionary-release.json data/dictionary-notices.txt
+          fingerprint=$(git diff --cached --binary | sha256sum | cut -c1-20)
+          branch="automation/dictionary-$fingerprint"
+          state=$(gh pr list --state all --head "$branch" --json state --jq '.[0].state // empty')
+          if [[ "$state" == CLOSED || "$state" == MERGED ]]; then
+            echo 'This exact proposal has already been resolved.'
+            exit 0
+          fi
+          if ! git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git switch -c "$branch"
+            git commit -m 'Refresh pinned official dictionary sources and review candidate changes'
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          {
+            echo "此草案更新固定词源。发布前请逐项审查词条、首页变化与两种模式的质量报告。"
+            echo
+            echo "[下载完整差分和测试报告]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+            echo
+            echo '~~~text'
+            cat "$RUNNER_TEMP/review/sources.txt"
+            grep -E '^(Entries:|added:|removed:|reweighted:)' "$RUNNER_TEMP/review/words.txt"
+            head -n 1 "$RUNNER_TEMP/review/first-page-changes.tsv"
+            wc -l "$RUNNER_TEMP/review/"quality-*.diff
+            echo '~~~'
+          } > "$RUNNER_TEMP/body.md"
+          if [[ "$state" != OPEN ]]; then
+            gh pr create --draft --base "$DEFAULT_BRANCH" --head "$branch" --title '更新官方词库固定来源' --body-file "$RUNNER_TEMP/body.md"
+          fi
+          # A PR created with GITHUB_TOKEN may not trigger PR workflows. Dispatch
+          # the read-only tests on its immutable head; never publish from this ref.
+          sha=$(git ls-remote --exit-code --heads origin "refs/heads/$branch" | cut -f1)
+          for workflow in ci.yml dictionary-sources.yml; do
+            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$sha&per_page=1" --jq .total_count)
+            if [[ "$count" == 0 ]]; then gh workflow run "$workflow" --ref "$branch"; fi
+          done

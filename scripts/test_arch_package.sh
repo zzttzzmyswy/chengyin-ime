@@ -1,83 +1,99 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Exercise the Arch package lifecycle in an isolated pacman root, never on the
-# host. Runtime dependency checks are skipped on purpose: this validates the
-# payload, file tracking and user-data preservation, not dependency resolution
-# or a real desktop session.
+# Build a local sync repository and upgrade in a disposable, unprivileged Docker
+# container. The caller's /etc/pacman.conf, package database and home stay outside.
 set -euo pipefail
+export LC_ALL=C
 
-package=${1:?usage: test_arch_package.sh <package.pkg.tar.zst>}
-package=$(realpath "$package")
-root=$(mktemp -d /tmp/chengyin-arch-test-XXXXXX)
-trap 'rm -rf "$root"' EXIT
-
-db="$root/var/lib/pacman"
-# --root/--dbpath keep every operation inside the throwaway tree. -dd, not -d: a
-# single -d still requires the dependency packages to be present, which this
-# file-only fixture deliberately does not install. Query mode rejects both.
-pacman() { command pacman --root="$root" --dbpath="$db" --noconfirm "$@"; }
-transaction() { pacman -dd "$@"; }
-
-mkdir -p "$db" "$db/../cache/pacman/pkg" "$root/usr/lib/fcitx5"
-# A user configuration and a private lexicon the package must never touch.
-mkdir -p "$root/root/.config/fcitx5/conf"
-printf 'DictionaryPath=/root/private.tsv\n' > "$root/root/.config/fcitx5/conf/chengyin.conf"
-printf "ni'hao\t私有词\t9\n" > "$root/root/private.tsv"
-
-echo "=== metadata ==="
-command pacman -Qip "$package" | grep -E '^(Name|Version|Architecture|Depends On)'
-
-echo "=== install ==="
-transaction -U "$package" >/dev/null
-pacman -Q fcitx5-chengyin
-
-echo "=== payload ==="
-for required in \
-  usr/lib/fcitx5/chengyin.so \
-  usr/share/chengyin/daily.tsv \
-  usr/share/chengyin/licenses/LICENSE.jieba \
-  usr/share/chengyin/licenses/SOURCE.rime-pinyin-simp.json \
-  usr/share/fcitx5/addon/chengyin.conf \
-  usr/share/fcitx5/inputmethod/chengyin.conf \
-  usr/share/doc/fcitx5-chengyin/copyright ; do
-  # pacman prefixes -Ql output with --root, so match the path tail, not an
-  # anchored absolute path.
-  pacman -Ql fcitx5-chengyin 2>/dev/null | grep -q "/$required$" || { echo "MISSING $required" >&2; exit 1; }
-done
-echo "all required files present"
-if pacman -Ql fcitx5-chengyin 2>/dev/null | grep -qi 'Debian'; then
-  echo "Arch package must not carry the Debian install notes" >&2; exit 1
+if [[ ${1:-} != --container ]]; then
+  if [[ $# != 2 ]]; then
+    echo 'usage: test_arch_package.sh old-preview.pkg.tar.zst candidate.pkg.tar.zst' >&2
+    exit 2
+  fi
+  old=$(realpath -e "$1")
+  candidate=$(realpath -e "$2")
+  exec docker run --rm --platform linux/amd64 \
+    --mount "type=bind,src=$old,dst=/fixture/old.pkg.tar.zst,readonly" \
+    --mount "type=bind,src=$candidate,dst=/fixture/candidate.pkg.tar.zst,readonly" \
+    --mount "type=bind,src=$(realpath "$0"),dst=/fixture/test.sh,readonly" \
+    archlinux:base-devel bash /fixture/test.sh --container
 fi
+[[ -f /.dockerenv && -r /fixture/old.pkg.tar.zst && -r /fixture/candidate.pkg.tar.zst ]]
+# Arch's minimized Docker image normally skips documentation at extraction. Use
+# its resolved repositories, keys and policies, but install the complete payload
+# in this disposable test so -Qkk and the README ownership assertion are meaningful.
+fixture_config=/tmp/chengyin-pacman.conf
+pacman-conf | sed -E '/^[[:space:]]*NoExtract[[:space:]]*=/d' > "$fixture_config"
+pacman() { command pacman --config "$fixture_config" "$@"; }
+old=/fixture/old.pkg.tar.zst
+candidate=/fixture/candidate.pkg.tar.zst
+name=fcitx5-chengyin
+old_version=$(pacman -Qp "$old" | cut -d' ' -f2)
+version=$(pacman -Qp "$candidate" | cut -d' ' -f2)
+[[ $(pacman -Qp "$old") == "$name $old_version" ]]
+[[ $(pacman -Qp "$candidate") == "$name $version" ]]
+[[ $(vercmp "$version" "$old_version") == 1 ]]
 
-echo "=== reinstall ==="
-transaction -U "$package" >/dev/null
-pacman -Q fcitx5-chengyin
+# The two packages are built locally from checked immutable inputs. SigLevel
+# is relaxed only for this file:// repository. Standard Arch mirrors still use
+# the system verification policy, and pacman resolves normal runtime dependencies.
+pacman -Syu --noconfirm
+repository=/var/tmp/chengyin-repository
+mkdir -p "$repository"
+printf '\n[chengyin-fixture]\nSigLevel = Never\nServer = file://%s\n' "$repository" >> "$fixture_config"
+publish() {
+  local package=$1 version=$2
+  local artifact="$repository/$name-$version-x86_64.pkg.tar.zst"
+  cp "$package" "$artifact"
+  repo-add "$repository/chengyin-fixture.db.tar.gz" "$artifact"
+  # Old and new databases can share a one-second mtime on a fast runner.
+  pacman -Syy --noconfirm
+}
 
-echo "=== upgrade to a higher pkgver ==="
-# Repack the same payload with a higher version to exercise pacman's upgrade
-# path; building a second makepkg tree here would only re-test makepkg itself.
-upgrade=$(mktemp -d /tmp/chengyin-arch-upgrade-XXXXXX)/upgrade.pkg.tar.zst
-repack=$(mktemp -d /tmp/chengyin-arch-repack-XXXXXX)
-( cd "$repack" && bsdtar xf "$package" && sed -i 's/^pkgver = .*/pkgver = 0.1.0.preview99-1/' .PKGINFO && rm -f .MTREE \
-  && bsdtar --format=gnutar -cf - .PKGINFO usr | zstd -q -o "$upgrade" )
-transaction -U "$upgrade" >/dev/null
-pacman -Q fcitx5-chengyin | grep -q '0.1.0.preview99-1' || { echo "upgrade did not apply" >&2; exit 1; }
-echo "upgraded to $(pacman -Q fcitx5-chengyin)"
-rm -rf "$repack"
+home=/home/chengyin-fixture
+config="$home/.config/fcitx5/conf/chengyin.conf"
+mkdir -p "$(dirname "$config")"
+printf 'DictionaryPath=%s/private.tsv\n' "$home" > "$config"
+printf "ni'hao\t私有词\t9\n" > "$home/private.tsv"
+sha256sum "$config" "$home/private.tsv" > /tmp/private.sha256
+dict=/usr/share/chengyin/daily.tsv
+publish "$old" "$old_version"
+pacman -S --noconfirm "$name"
+[[ $(pacman -Q "$name") == "$name $old_version" ]]
+bsdtar -xOf "$old" "${dict#/}" | cmp - "$dict"
+old_hash=$(sha256sum "$dict")
 
-echo "=== user data after reinstall ==="
-grep -q 'DictionaryPath=/root/private.tsv' "$root/root/.config/fcitx5/conf/chengyin.conf"
-grep -q "私有词" "$root/root/private.tsv"
-echo "user config and private lexicon untouched"
-
-echo "=== remove ==="
-transaction -R fcitx5-chengyin >/dev/null
-if pacman -Q fcitx5-chengyin >/dev/null 2>&1; then echo "package still installed" >&2; exit 1; fi
-for required in usr/lib/fcitx5/chengyin.so usr/share/chengyin/daily.tsv usr/share/fcitx5/addon/chengyin.conf; do
-  if [ -e "$root/$required" ]; then echo "left behind: $required" >&2; exit 1; fi
+publish "$candidate" "$version"
+# No package argument: ALPM must select the candidate by repository version.
+pacman -Su --noconfirm
+[[ $(pacman -Q "$name") == "$name $version" ]]
+bsdtar -xOf "$candidate" "${dict#/}" | cmp - "$dict"
+[[ $(sha256sum "$dict") != "$old_hash" ]]
+grep -Fx $'wei\x27xin\t微信\t288' "$dict"
+pacman -Qkk "$name"
+for path in /usr/lib/fcitx5/chengyin.so /usr/share/fcitx5/addon/chengyin.conf \
+            /usr/share/fcitx5/inputmethod/chengyin.conf /usr/share/doc/"$name"/README.arch \
+            /usr/share/chengyin/daily.mswydict /usr/bin/chengyin-dictionary \
+            /usr/libexec/chengyin-dictionary-validate /usr/lib/systemd/user/chengyin-dictionary-update.timer \
+            /usr/lib/systemd/user/chengyin-dictionary-update.service /usr/share/chengyin/licenses/LICENSE.rime-pinyin-simp; do
+  [[ -f $path && $(pacman -Qoq "$path") == "$name" ]]
 done
-grep -q 'DictionaryPath=/root/private.tsv' "$root/root/.config/fcitx5/conf/chengyin.conf"
-grep -q "私有词" "$root/root/private.tsv"
-echo "package files removed; user config and lexicon kept"
+export XDG_CONFIG_HOME="$home/.config" XDG_CACHE_HOME="$home/.cache"
+cli=/usr/bin/chengyin-dictionary
+"$cli" check
+[[ ! -e "$XDG_CONFIG_HOME/chengyin/dictionary-subscription" ]]
+"$cli" enable --manual
+"$cli" status
+"$cli" rollback
+PATH=/nonexistent "$cli" disable
+"$cli" check
+[[ ! -e "$XDG_CACHE_HOME/chengyin/official" ]]
+grep -Fx '0 0 0 -' "$XDG_CONFIG_HOME/chengyin/dictionary-subscription/state"
+sha256sum --check /tmp/private.sha256
 
-echo "PASS: isolated pacman lifecycle (dependencies intentionally unchecked)"
+pacman -S --noconfirm "$name"
+sha256sum --check /tmp/private.sha256
+pacman -R --noconfirm "$name"
+[[ ! -e $dict && ! -e /usr/lib/fcitx5/chengyin.so ]]
+sha256sum --check /tmp/private.sha256
+echo "PASS: isolated Arch sync repository $old_version -> $version via pacman -Su"

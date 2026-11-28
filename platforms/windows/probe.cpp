@@ -222,7 +222,7 @@ int wmain(int argc, wchar_t **argv) {
             ULONG fetched = 0;
             HRESULT next = S_OK;
             while ((next = enumeration->Next(1, &category, &fetched)) == S_OK && fetched == 1) {
-                restricted |= category == GUID_TFCAT_TIPCAP_SECUREMODE;
+                restricted |= category == chengyin::kSecureModeCategory;
                 immersive |= category == chengyin::kImmersiveCategory;
                 comless |= category == chengyin::kComlessCategory;
                 hostUI |= category == chengyin::kUIElementCategory;

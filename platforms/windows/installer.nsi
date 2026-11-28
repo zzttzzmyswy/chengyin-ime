@@ -126,9 +126,12 @@ Var Mutex
   RMDir "$SMPROGRAMS\${MENU}"
 !macroend
 
-!macro RemoveKnown DIR
+!macro RemoveKnown DIR REMOVE_TSF
   ; Never recursively delete a folder containing unknown or user-created files.
   !insertmacro DeletePayload "${DIR}"
+  !if ${REMOVE_TSF}
+    Delete /REBOOTOK "${DIR}\${NEW_DLL}"
+  !endif
   Delete /REBOOTOK "${DIR}\Uninstall.exe"
   Delete /REBOOTOK "${DIR}\${NEW_MARKER}"
   ; A preview24 or earlier directory still holds the former names.
@@ -315,8 +318,7 @@ Section "输入法" Install
         Goto failed
       ${EndIf}
       DetailPrint "相同版本已安装；文件校验和注册修复完成。"
-      SetErrorLevel 0
-      Goto done
+      Goto updateShortcut
     ${EndIf}
   ${ElseIf} $Registered != ""
     StrCpy $Failure "已有未知注册，未修改系统。"
@@ -373,7 +375,7 @@ Section "输入法" Install
     ${If} $OldMenu != "澄音输入法"
       !insertmacro RemoveLinks "$OldMenu"
     ${EndIf}
-    !insertmacro RemoveKnown "$OldDir"
+    !insertmacro RemoveKnown "$OldDir" 1
     ; RemoveKnown clears the version directory; drop the former-name root too
     ; once it is empty, so an upgraded install leaves no stale product folder.
     ${If} $OldRoot != "${ROOT}"
@@ -386,6 +388,10 @@ Section "输入法" Install
   ${EndIf}
   SetOutPath "$TEMP"
   DetailPrint "安装成功。请注销并重新登录；默认输入法没有被更改。"
+  ; Run as the signed-in user. The settings helper checks that user's opt-out
+  ; before opening any network connection. TSF never launches the updater.
+updateShortcut:
+  CreateShortcut "$SMSTARTUP\澄音官方词库更新.lnk" "$INSTDIR\${NEW_SETTINGS}" "--update-dictionary"
   SetErrorLevel 0
   Goto done
 
@@ -434,7 +440,7 @@ failed:
       StrCpy $Failure "$Failure$\r$\n清理未完成；文件和卸载入口已保留，请重试卸载。"
     ${Else}
       SetOutPath "$TEMP"
-      !insertmacro RemoveKnown "$INSTDIR"
+      !insertmacro RemoveKnown "$INSTDIR" 1
     ${EndIf}
   ${EndIf}
   DetailPrint "$Failure"
@@ -503,6 +509,22 @@ Section "Uninstall"
       StrCpy $Failure "输入服务注销未完成，已保留文件，可稍后重试。"
       Goto un_failed
     ${EndIf}
+    ; A shell process can retain the image after the input host exits. Confirm
+    ; that Windows accepted its deletion before removing the owned retry marker
+    ; and uninstall entry. NSIS 3.11 Delete /REBOOTOK ignores MoveFileEx's result.
+    System::Call 'kernel32::DeleteFileW(w "$INSTDIR\${NEW_DLL}") i.r0 ?e'
+    Pop $1
+    ${If} $0 == 0
+    ${AndIf} $1 != 2
+    ${AndIf} $1 != 3
+      System::Call 'kernel32::MoveFileExW(w "$INSTDIR\${NEW_DLL}", p 0, i 4) i.r0 ?e'
+      Pop $1
+      ${If} $0 == 0
+        StrCpy $Failure "Windows 无法安排删除占用中的输入服务（错误 $1）。请关闭输入应用后重试卸载。"
+        Goto un_failed
+      ${EndIf}
+      SetRebootFlag true
+    ${EndIf}
   ${ElseIf} $0 != ""
     StrCpy $Failure "已注册的输入服务文件缺失，已保留其他文件。"
     Goto un_failed
@@ -516,9 +538,10 @@ Section "Uninstall"
       Goto un_failed
     ${EndIf}
     !insertmacro RemoveLinks "澄音输入法"
+    Delete "$SMSTARTUP\澄音官方词库更新.lnk"
   ${EndIf}
   SetOutPath "$TEMP"
-  !insertmacro RemoveKnown "$INSTDIR"
+  !insertmacro RemoveKnown "$INSTDIR" 0
   RMDir "$PROGRAMFILES64\ChengyinIME"
   DetailPrint "注销完成。应用占用的文件将在重新启动后删除；用户添加的文件予以保留。"
   SetErrorLevel 0

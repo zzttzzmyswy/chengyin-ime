@@ -5,6 +5,7 @@
 #include "keymap.h"
 #include "settings.h"
 #include "dictionary_source.h"
+#include "official_dictionary.h"
 #include "preferences.h"
 #include "learning_writer.h"
 #include "configuration.h"
@@ -32,26 +33,18 @@ ChengyinDictionary *embeddedDictionary() {
     const auto *data = loaded ? static_cast<const uint8_t *>(LockResource(loaded)) : nullptr;
     return data ? chengyin_dictionary_new_binary(data, SizeofResource(module, resource)) : nullptr;
 }
-// Loads the wanted custom vocabulary, or null when it cannot be read/parsed.
-// The caller supplies the built-in base and keeps ownership of it.
-ChengyinDictionary *loadCustomDictionary() {
+ChengyinDictionary *configuredDictionary(bool coldFallback) {
 #ifdef CHENGYIN_FIXED_TEST_VOCABULARY
-    const std::wstring path;
+    (void)coldFallback;
+    return embeddedDictionary();
 #else
-    const auto path = customDictionaryPath(false);
+    return loadConfiguredDictionary(userFile(L"official-index"), customDictionaryPath(false), embeddedDictionary, coldFallback);
 #endif
-    std::vector<uint8_t> bytes;
-    if (path.empty() || !readDictionaryFile(path, bytes))
-        return nullptr;
-    auto *base = embeddedDictionary();
-    auto *result = base ? loadEffectiveDictionary(bytes, base) : nullptr;
-    chengyin_dictionary_free(base);
-    return result;
 }
 DictionarySource &dictionarySource() {
     // Constructed on first use: the loader reads the custom path, and the
     // fallback builds the embedded vocabulary from this module's resource.
-    static DictionarySource source(loadCustomDictionary, embeddedDictionary);
+    static DictionarySource source([] { return configuredDictionary(false); }, [] { return configuredDictionary(true); });
     return source;
 }
 // The custom vocabulary target this process wants, and its on-disk identity. The
@@ -60,7 +53,12 @@ DictionaryStamp customDictionaryStamp() {
 #ifdef CHENGYIN_FIXED_TEST_VOCABULARY
     return {};
 #else
-    return readDictionaryStamp(customDictionaryPath(false));
+    auto custom = readDictionaryStamp(customDictionaryPath(false));
+    const auto official = readDictionaryStamp(userFile(L"official-index"));
+    custom.officialWritten = official.written;
+    custom.officialSize = official.sizeLow;
+    custom.exists = custom.exists || official.exists;
+    return custom;
 #endif
 }
 ChengyinDictionary *acquireDictionary() {
@@ -311,7 +309,8 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
             return E_NOINTERFACE;
 #ifndef CHENGYIN_FIXED_TEST_VOCABULARY
         DWORD observedConfiguration = 0;
-        std::optional<LearningEpoch> configurationEpoch;
+        std::optional<LearningEpoch> configurationEpoch, initialGeneration, initialRevision;
+        std::wstring profilePath;
 #endif
         if (secure_) {
             // Restricted hosts may not grant access to the user's files. Keep
@@ -329,7 +328,17 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
             configurationEpoch.emplace(kConfigurationEpoch);
             observedConfiguration = configurationEpoch->current();
             preferences_ = loadPreferences(userFile(L"preferences.ini"));
-            profile_ = loadProfile(userFile(L"learning.profile"));
+            profilePath = userFile(L"learning.profile");
+            // Tag the initial bytes before reading them, just like the watcher.
+            // Keep both mappings alive until the writer/watcher retain them.
+            // A clear/import or ordinary save during activation must cause the
+            // initial watcher refresh to adopt the newer disk snapshot.
+            initialGeneration.emplace(profileEpochName(profilePath).c_str());
+            initialRevision.emplace(profileRevisionName(profilePath).c_str());
+            learningGeneration_ = initialGeneration->current();
+            learningRevision_ = initialRevision->current();
+            profile_ = loadProfile(profilePath);
+            replaceProfile_ = !profile_;
             if (!profile_)
                 profile_ = chengyin_profile_new(nullptr, 0);
             {
@@ -386,11 +395,6 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
             setInputMode();
 #ifndef CHENGYIN_FIXED_TEST_VOCABULARY
             if (!secure_) {
-                const auto profilePath = userFile(L"learning.profile");
-                LearningEpoch learningEpoch(profileEpochName(profilePath).c_str());
-                learningGeneration_ = learningEpoch.current();
-                LearningEpoch revisionEpoch(profileRevisionName(profilePath).c_str());
-                learningRevision_ = revisionEpoch.current();
                 try {
                     watcher_ = std::make_unique<ConfigurationWatcher>(observedConfiguration, [] {
                         auto snapshot = std::make_shared<ConfigurationUpdate>();
@@ -400,9 +404,12 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
                             snapshot->preferencesValid = true;
                         snapshot->dictionary = acquireDictionary();
                         snapshot->releaseDictionary = releaseDictionary;
-                        snapshot->profile = loadProfile(userFile(L"learning.profile"));
-                        LearningEpoch epoch(profileEpochName(userFile(L"learning.profile")).c_str());
+                        const auto profilePath = userFile(L"learning.profile");
+                        LearningEpoch epoch(profileEpochName(profilePath).c_str());
+                        // Never label bytes read before a clear/import with its newer generation.
                         snapshot->learningGeneration = epoch.current();
+                        snapshot->profile = loadProfile(profilePath);
+                        snapshot->profileReadFailed = !snapshot->profile;
                         return snapshot;
                     }, [this](ConfigurationWatcher::Snapshot snapshot) {
                         Ptr<Service>
@@ -491,6 +498,7 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
         snapshot->preferencesValid = true;
         snapshot->profile = learned;
         snapshot->hasRevision = true;
+        snapshot->learningOnly = true;
         snapshot->learningRevision = revision;
         snapshot->learningGeneration = learningGeneration_;
         receiveConfiguration(std::move(snapshot));
@@ -844,6 +852,7 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
             std::copy_n(preedit.data, preedit.length, output.data + output.length);
             output.length += preedit.length;
         }
+        const DWORD editGeneration = writer_ ? writer_->generation() : learningGeneration_;
         if (FAILED(range->SetText(cookie, 0, output.data, output.length))) {
             // The host still has its previous raw text. Abandon state and let this key through.
             endLocked(cookie);
@@ -881,19 +890,15 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
         if (hasCommit && plan.punctuation)
             punctuation_.accepted(plan.punctuation, !english_ && preferences_.chinesePunctuation);
         if (hasCommit && !plan.punctuation && session_ && same(context_.get(), context) && preferences_.learning) {
-            uint8_t spelling[64] {}, text[CHENGYIN_MAX_TEXT_BYTES + 1] {};
-            const int keySize = chengyin_session_text(session_, CHENGYIN_TEXT_LEARNING_KEY, 0, spelling, sizeof(spelling));
-            const int textSize = chengyin_session_text(session_, CHENGYIN_TEXT_COMMIT, 0, text, sizeof(text));
-            if (chengyin_session_learn_commit(session_) > 0) {
+            const bool learned = writer_ ? writer_->acknowledge(session_, learningGeneration_, editGeneration, sessionMatchingOptions_)
+                                         : chengyin_session_learn_commit(session_) > 0;
+            if (learned) {
                 auto *snapshot = chengyin_session_profile(session_);
                 if (snapshot) {
                     if (profile_)
                         chengyin_profile_free(profile_);
                     profile_ = snapshot;
                 }
-                if (writer_ && keySize > 1 && keySize <= static_cast<int>(sizeof(spelling)) && textSize > 1
-                        && textSize <= static_cast<int>(sizeof(text)))
-                    writer_->enqueue(spelling, static_cast<size_t>(keySize - 1), text, static_cast<size_t>(textSize - 1), sessionMatchingOptions_);
             }
         }
         // Text was changed: even if a later caret/UI operation fails, do not replay this key.
@@ -1303,8 +1308,11 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
         // may discard this service's snapshot. An ordinary learning revision is
         // additive and must not invalidate anything this service has queued.
         replaceProfile_ = replaceProfile_ || !wasLearning || snapshot->learningGeneration != learningGeneration_;
-        revisionOnly_ = !replaceProfile_ && snapshot->hasRevision
-                        && snapshot->learningRevision != learningRevision_;
+        revisionOnly_ = !replaceProfile_ && snapshot->learningOnly && (!pendingConfiguration_ || revisionOnly_);
+        if (pendingConfiguration_ && !snapshot->dictionary && pendingConfiguration_->dictionary) {
+            snapshot->dictionary = std::exchange(pendingConfiguration_->dictionary, nullptr);
+            snapshot->releaseDictionary = pendingConfiguration_->releaseDictionary;
+        }
         pendingConfiguration_ = std::move(snapshot);
         applyPendingConfiguration();
         if (session_ && composition_)
@@ -1315,48 +1323,35 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
     void applyPendingConfiguration() {
         if (!pendingConfiguration_ || composition_)
             return;
-        // A snapshot carrying only a newer ordinary revision is a pure reload of
-        // another application's selections. Adopting it must not retire the active
-        // session, so it never unbinds and never touches the dictionary.
-        if (revisionOnly_) {
-            // The on-disk snapshot is older than a selection this service already
-            // made: either one is still queued, or this service itself published
-            // at least this revision. Adopting it would roll the in-memory profile
-            // back behind a confirmed choice, so it waits for the next revision.
-            if (writer_ && writer_->supersedes(pendingConfiguration_->learningRevision))
-                return;
-            auto next = std::move(pendingConfiguration_);
-            if (next->profile) {
-                if (profile_)
-                    chengyin_profile_free(profile_);
-                profile_ = std::exchange(next->profile, nullptr);
-                // An idle session exists only for post-commit associations; pushing
-                // the merged profile in makes the other application's selection take
-                // effect without discarding that association.
-                if (session_)
-                    chengyin_session_set_profile(session_, profile_);
-            }
-            learningRevision_ = next->learningRevision;
-            revisionOnly_ = false;
-            return;
-        }
         auto next = std::move(pendingConfiguration_);
-        const bool destructive = replaceProfile_;
-        unbind(); // Only idle/association state is retired; raw input is preserved above.
-        if (next->dictionary) {
-            if (dictionary_)
-                releaseDictionary(dictionary_);
-            dictionary_ = std::exchange(next->dictionary, nullptr);
+        // Rebind for real settings/dictionary changes even when the watcher
+        // coalesced them with an ordinary learning revision in the same poll.
+        if (!revisionOnly_) {
+            unbind();
+            if (next->dictionary) {
+                if (dictionary_)
+                    releaseDictionary(dictionary_);
+                dictionary_ = std::exchange(next->dictionary, nullptr);
+            }
         }
-        if (destructive && next->profile) {
+        const bool additive = next->hasRevision && next->learningRevision != learningRevision_;
+        if (next->profile && (replaceProfile_ || additive)) {
+            if (!replaceProfile_ && writer_ && writer_->supersedes(next->learningRevision)) {
+                // Configuration is already current. Retry just the profile part.
+                pendingConfiguration_ = std::move(next);
+                revisionOnly_ = true;
+                return;
+            }
             if (profile_)
                 chengyin_profile_free(profile_);
             profile_ = std::exchange(next->profile, nullptr);
             learningGeneration_ = next->learningGeneration;
+            if (next->hasRevision)
+                learningRevision_ = next->learningRevision;
+            if (session_)
+                chengyin_session_set_profile(session_, profile_);
         }
-        if (next->hasRevision)
-            learningRevision_ = next->learningRevision;
-        replaceProfile_ = false;
+        replaceProfile_ = replaceProfile_ && next->profileReadFailed;
         revisionOnly_ = false;
     }
     void freeDictionary() {

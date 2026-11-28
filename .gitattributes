@@ -1,0 +1,8 @@
+# Vendor bytes are checked against upstream SHA-256, including CR-only input.
+data/sources/** -text
+data/*.tsv text eol=lf
+data/syllables.txt text eol=lf
+data/eval/first_page.txt text eol=lf
+data/eval/modern_holdout_v1.tsv text eol=lf
+data/*.mswydict binary
+packaging/arch/README.arch text eol=lf

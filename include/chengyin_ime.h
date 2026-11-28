@@ -55,7 +55,9 @@ enum {
     CHENGYIN_TEXT_CANDIDATE = 2,
     CHENGYIN_TEXT_CANDIDATE_PINYIN = 3,
     CHENGYIN_TEXT_DISPLAY_PREEDIT = 4,
-    CHENGYIN_TEXT_LEARNING_KEY = 5
+    CHENGYIN_TEXT_LEARNING_KEY = 5,
+    CHENGYIN_TEXT_LEARNING_PHRASE_KEY = 6,
+    CHENGYIN_TEXT_LEARNING_PHRASE = 7
 };
 
 uint32_t chengyin_ime_abi_version(void);
@@ -128,7 +130,9 @@ int32_t chengyin_session_configure_incremental(ChengyinSession *, uint32_t enabl
 int32_t chengyin_session_candidate_marks(const ChengyinSession *, size_t index, uint8_t *, size_t capacity);
 /* Call once only AFTER successful host SetText, before next process/reset.
  * Learns accepted Chinese selections in memory; returns 1/0, or error. Allocates.
- * LEARNING_KEY + COMMIT can also be copied to a platform's background writer. */
+ * For background persistence, copy LEARNING_KEY + COMMIT and the optional
+ * LEARNING_PHRASE_KEY + LEARNING_PHRASE before acknowledgement. Publish the
+ * nonempty pairs together (in that order) only when acknowledgement returns 1. */
 int32_t chengyin_session_learn_commit(ChengyinSession *);
 /* new() uses the small bundled demo dictionary, initialized once per library. */
 ChengyinSession *chengyin_session_new(void);

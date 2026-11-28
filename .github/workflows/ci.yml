@@ -1,15 +1,24 @@
 name: checks
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  arch-package:
+    uses: ./.github/workflows/arch.yml
   msrv:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.82.0
-      - run: cargo test --workspace --locked
+      - run: cargo test --release --workspace --locked
   rust:
     strategy:
       matrix:
@@ -22,13 +31,15 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo test --release --workspace --locked
       - run: cargo build --release --workspace --locked
       - run: cargo run --release -p chengyin-cli -- --query nihao
       - if: runner.os == 'Linux'
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/ffi_smoke.c -Ltarget/release -lchengyin_ime -Wl,-rpath,"$PWD/target/release" -o target/ffi-smoke
           target/ffi-smoke
+          c++ -std=c++17 -Wall -Wextra -Werror -Iinclude tests/learning_selection.cpp -Ltarget/release -lchengyin_ime -Wl,-rpath,"$PWD/target/release" -o target/learning-selection
+          target/learning-selection
       - if: runner.os == 'Windows'
         shell: cmd
         run: |
@@ -62,14 +73,28 @@ jobs:
           python-version: '3.11'
       - run: choco upgrade nsis --version=3.11.0 -y --no-progress
       - name: Build static core, TSF, native tests and single EXE
+        id: build_windows
         shell: powershell
         run: ./platforms/windows/Build.ps1
       - name: Install, upgrade, rollback and uninstall in this isolated runner
+        if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
         shell: powershell
         run: |
           $packageName = python scripts/version.py --print package-name --toolchain msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/test_windows_installer.py --package "build/packages/$packageName" --build-dir build/windows-msvc --makensis (Get-Content -LiteralPath build/nsis-compiler-path.txt -Raw).Trim()
+          $old = Join-Path $env:RUNNER_TEMP 'preview37.exe'
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/zzttzzmyswy/chengyin-ime/releases/download/v0.1.0-preview37/chengyin-windows-x64-0.1.0-preview37-msvc.exe' -OutFile $old
+          if ((Get-FileHash $old).Hash -ne 'bd03b6fd31dca270898ed5a4df0acdf267e84087a030b6b3c91a641c6ac481d7') { throw 'Previous installer checksum mismatch' }
+          python scripts/test_windows_installer.py --previous-package $old --package "build/packages/$packageName" --build-dir build/windows-msvc --makensis (Get-Content -LiteralPath build/nsis-compiler-path.txt -Raw).Trim()
+      - name: Type with the installed input method in Windows Edit and RichEdit
+        if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
+        shell: powershell
+        run: |
+          python scripts/test_windows_pending_deletions.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $packageName = python scripts/version.py --print package-name --toolchain msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/test_windows_installed_host.py --package "build/packages/$packageName" --build-dir build/windows-msvc
       - uses: actions/upload-artifact@v4
         with:
           name: chengyin-windows-x64-msvc-preview
@@ -79,18 +104,69 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y libfcitx5core-dev extra-cmake-modules cmake ninja-build dpkg-dev python3
+      - run: >-
+          sudo apt-get update && sudo apt-get install -y
+          fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev dbus
+          extra-cmake-modules cmake ninja-build dpkg-dev fakeroot python3
+          xvfb xauth openbox xdotool python3-gi gir1.2-gtk-3.0 python3-pyqt5
+          fcitx5-frontend-gtk3 fcitx5-frontend-qt5 weston qtwayland5
       - run: cargo build --release -p chengyin-ffi --locked
-      - run: cmake -S platforms/fcitx5 -B build/fcitx5 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+      - run: cmake -S platforms/fcitx5 -B build/fcitx5 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCHENGYIN_PACKAGED_DATA=ON
       - run: cmake --build build/fcitx5
-      - run: ctest --test-dir build/fcitx5 --output-on-failure
+      - name: Run native Fcitx tests and require the real daemon and instance
+        run: |
+          ctest --test-dir build/fcitx5 --output-on-failure --output-junit results.xml
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          tests = {t.get('name'): t for t in ET.parse('build/fcitx5/results.xml').iter('testcase')}
+          for name in ('fcitx5-instance', 'fcitx5-e2e'):
+              assert name in tests and tests[name].find('skipped') is None, name
+          PY
       - run: DESTDIR="$PWD/build/stage" cmake --install build/fcitx5
+      - run: python3 scripts/test_package_versions.py
       - run: python3 scripts/package_deb.py
-      - run: python3 scripts/test_deb.py build/packages/*.deb
+      - name: Upgrade from the published preview37 Debian package
+        run: |
+          curl --fail --location --retry 3 https://github.com/zzttzzmyswy/chengyin-ime/releases/download/v0.1.0-preview37/fcitx5-chengyin_0.1.0-1_amd64.deb -o "$RUNNER_TEMP/preview37.deb"
+          echo "589b211e638edf7164c7b17d066245fa737a6e605f93c44916e8e59b435426b1  $RUNNER_TEMP/preview37.deb" | sha256sum -c
+          fakeroot python3 scripts/test_deb.py --require-full-lexicon --from-package "$RUNNER_TEMP/preview37.deb" build/packages/*.deb
+      - name: Resolve the real preview upgrade through APT on the isolated runner
+        run: |
+          set -euo pipefail
+          # Use normal dependency resolution and allow APT to choose the new version.
+          repo=$(mktemp -d)
+          chmod 755 "$repo"
+          cp build/packages/*.deb "$repo/"
+          (cd "$repo" && dpkg-scanpackages . /dev/null > Packages)
+          echo "deb [trusted=yes] file:$repo ./" > "$repo/local.list"
+          apt_options=(-o "Dir::Etc::sourcelist=$repo/local.list" -o Dir::Etc::sourceparts=-)
+          sudo apt-get install -y "$RUNNER_TEMP/preview37.deb"
+          mkdir -p "$HOME/.config/fcitx5/conf" "$HOME/.local/share/fcitx5/chengyin"
+          echo 'DictionaryPath=/tmp/chengyin-private.tsv' > "$HOME/.config/fcitx5/conf/chengyin.conf"
+          echo 'fixture learning history' > "$HOME/.local/share/fcitx5/chengyin/profile.bin"
+          sha256sum "$HOME/.config/fcitx5/conf/chengyin.conf" "$HOME/.local/share/fcitx5/chengyin/profile.bin" > "$repo/personal.sha256"
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --only-upgrade fcitx5-chengyin
+          expected=$(python3 scripts/version.py --print deb-version)
+          test "$(dpkg-query -W -f='${Version}' fcitx5-chengyin)" = "$expected"
+          cmp data/daily.tsv /usr/share/chengyin/daily.tsv
+          sha256sum -c "$repo/personal.sha256"
+          timeout 90 dbus-run-session -- xvfb-run -a bash platforms/fcitx5/test_toolkit_hosts.sh
+          timeout 90 dbus-run-session -- xvfb-run -a bash platforms/fcitx5/test_toolkit_hosts.sh wayland
+          sudo apt-get remove -y fcitx5-chengyin
+          sha256sum -c "$repo/personal.sha256"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: linux-toolkit-diagnostics
+          path: ${{ runner.temp }}/chengyin-toolkit.*/**/*.log
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: chengyin-ubuntu-24.04-amd64-preview
           path: build/packages/*.deb
       - run: cmake -S platforms/fcitx5 -B build/fcitx5-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
       - run: cmake --build build/fcitx5-asan
-      - run: ctest --test-dir build/fcitx5-asan --output-on-failure
+      # The distro daemon is tested above; the sanitizer build exercises the
+      # same addon in instrumented processes with ASan loaded from startup.
+      - run: ctest --test-dir build/fcitx5-asan --output-on-failure -E '^fcitx5-e2e$'

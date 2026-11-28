@@ -723,6 +723,10 @@ void runEditTests(ITfKeyEventSink *keys) {
         const char replacement[] = "nihao\t热更新\t100\n";
         require(SUCCEEDED(configuration->Update(5, FALSE, FALSE, FALSE, reinterpret_cast<const uint8_t *>(replacement),
                                                 sizeof(replacement) - 1)), "live configuration accepted during composition");
+        // A simultaneous peer learning pulse must not turn the deferred
+        // dictionary replacement into a profile-only refresh.
+        require(SUCCEEDED(configuration->Revision(reinterpret_cast<const uint8_t *>("hao"), 3,
+                reinterpret_cast<const uint8_t *>("好"), 3, 6)), "peer save during pending dictionary refresh");
         require(live->doc.text == L"ni", "configuration refresh cannot discard raw input");
         type(keys, live.get(), "hao");
         require(key(keys, live.get(), '1')

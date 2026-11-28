@@ -294,3 +294,39 @@ fn a_row_that_does_not_read_character_by_character_stays_off_the_page() {
         }
     }
 }
+
+#[test]
+fn a_skipped_prefix_acknowledgement_cannot_train_a_whole_phrase() {
+    let mut s = session(true, 0, None);
+    input(&mut s, RAW);
+    select(&mut s, "全家");
+    // No acknowledgement: the host declined the first write but retained the
+    // suffix composition. Only its successful suffix write may be learned.
+    select(&mut s, "桶");
+    assert_eq!(s.learning_phrase(), None);
+    assert!(s.learn_commit());
+    assert_eq!(s.profile().entry_count(), 1);
+}
+
+#[test]
+fn only_an_acknowledged_prefix_reranks_the_remaining_input() {
+    let dictionary =
+        Arc::new(Dictionary::from_tsv("ma\t妈\t1000\nma\t马\t990\nma\t吗\t550\n").unwrap());
+    for acknowledge in [false, true] {
+        let mut s = Session::new(Arc::clone(&dictionary));
+        assert!(s.configure(9, true, false));
+        assert!(s.configure_incremental(true));
+        input(&mut s, "mama");
+        select(&mut s, "马");
+        assert_eq!(s.preedit(), "ma");
+        assert_eq!(s.candidate(0).unwrap().text, "妈");
+        if acknowledge {
+            assert!(s.learn_commit());
+        }
+        s.process(Key::Home, Modifiers::default());
+        assert_eq!(
+            s.candidate(0).unwrap().text,
+            if acknowledge { "马" } else { "妈" }
+        );
+    }
+}

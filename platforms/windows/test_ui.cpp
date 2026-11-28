@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Read-only native UI regression. No Save/import/clear action is dispatched.
+// Native UI regression against isolated fixtures. No Save/import/clear action is dispatched.
 #include "settings.h"
 #include <commctrl.h>
 #include <algorithm>
@@ -180,11 +180,37 @@ void CALLBACK inspect(HWND, UINT, UINT_PTR timer, DWORD) {
     require(ChildWindowFromPointEx(window, point, CWP_SKIPINVISIBLE) == pane,
             "content pane stays above tab background");
     if (stage < 8) {
+        if (stage == 6) {
+            const auto index = chengyin::userFile(L"official-index", true);
+            const auto missing = std::to_string(CHENGYIN_DATA_REVISION + 2);
+            const auto state = missing + "\n" + std::to_string(CHENGYIN_DATA_REVISION + 1) + "\n" + missing + "\n";
+            require(chengyin::atomicWrite(index, {state.begin(), state.end()}), "seed the UI fixture with missing cache files");
+        }
         choosePage(window, stage);
         SendMessageW(window, WM_THEMECHANGED, 0, 0);
         checkFonts(window);
         const int expected[] {204, 301, 303, 401, 501, 701, 601, 801};
         require(GetDlgItem(pane, expected[stage]), "all settings groups available");
+        if (stage == 6) {
+            const auto fallback = L"新开应用使用基础词库 r" + std::to_wstring(CHENGYIN_DATA_REVISION) + L"（内置）";
+            bool shown = false;
+            const auto deadline = GetTickCount64() + 5000;
+            do {
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                for (HWND label = nullptr; (label = FindWindowExW(pane, label, L"Static", nullptr));) {
+                    wchar_t text[256]{};
+                    GetWindowTextW(label, text, static_cast<int>(std::size(text)));
+                    if (std::wstring(text).find(fallback) == 0 && std::wcsstr(text, L"无法回退")) shown = true;
+                }
+                if (!shown) Sleep(10);
+            } while (!shown && GetTickCount64() < deadline);
+            require(shown && !IsWindowEnabled(GetDlgItem(pane, 613)), "About shows the embedded fallback and disables unavailable rollback");
+            require(DeleteFileW(chengyin::userFile(L"official-index").c_str()) != FALSE, "remove isolated cache fixture");
+        }
         if (stage == 0) {
             // The mode-hint checkbox lives on the input page and toggles the draft.
             HWND hint = GetDlgItem(pane, 205);

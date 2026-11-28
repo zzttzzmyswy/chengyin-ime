@@ -150,6 +150,8 @@ bool tryLoadPreferences(const std::wstring &path, Preferences &result) {
               && flag(L"ModeHint", p.modeHint)
               && flag(L"CaretFallback", p.caretFallback) && flag(L"ChinesePunctuation", p.chinesePunctuation)
               && flag(L"AutoUpdate", p.autoUpdate);
+    if (!values.count(L"DictionaryUpdates")) p.dictionaryUpdates = p.autoUpdate;
+    ok = ok && flag(L"DictionaryUpdates", p.dictionaryUpdates);
     if (!ok || !validPreferences(p))
         return false;
     if(p.theme>=10 && p.theme<=12) p.skin=builtinSkin(p.theme);
@@ -182,7 +184,8 @@ bool savePreferences(const std::wstring &path, const Preferences &p) {
       p.learning
       << L"\nAssociations=" << p.associations << L"\nDefaultEnglish=" << p.defaultEnglish << L"\nModeHint=" <<
       p.modeHint << L"\nCaretFallback=" <<
-      p.caretFallback << L"\nChinesePunctuation=" << p.chinesePunctuation << L"\nAutoUpdate=" << p.autoUpdate << L"\n";
+      p.caretFallback << L"\nChinesePunctuation=" << p.chinesePunctuation << L"\nAutoUpdate=" << p.autoUpdate
+      << L"\nDictionaryUpdates=" << p.dictionaryUpdates << L"\n";
     const auto text = s.str();
     std::vector<uint8_t> bytes(2 + text.size()*sizeof(wchar_t));
     bytes[0] = 0xff;
@@ -287,6 +290,11 @@ void notifyConfiguration() {
 }
 ProfileUpdate updateProfile(const std::wstring &path, const uint8_t *key, size_t keySize, const uint8_t *text,
                             size_t textSize, const DWORD *expectedEpoch, uint32_t matchingFlags) {
+    DWORD revision = 0;
+    return updateProfile(path, LearningSelection::single(key, keySize, text, textSize), expectedEpoch, matchingFlags, revision);
+}
+ProfileUpdate updateProfile(const std::wstring &path, const LearningSelection &selection, const DWORD *expectedEpoch,
+                            uint32_t matchingFlags, DWORD &writtenRevision) {
     Lock lock;
     if (!lock.held)
         return ProfileUpdate::retry;
@@ -302,8 +310,7 @@ ProfileUpdate updateProfile(const std::wstring &path, const uint8_t *key, size_t
     auto *profile = loadProfile(path);
     if (!profile)
         return ProfileUpdate::retry;
-    const bool ok = chengyin_profile_record_selection(profile, key, keySize, text, textSize, matchingFlags) == 0
-                    && saveProfile(path, profile);
+    const bool ok = selection.record(profile, matchingFlags) && saveProfile(path, profile);
     chengyin_profile_free(profile);
     if (!ok)
         return ProfileUpdate::retry;
@@ -311,8 +318,10 @@ ProfileUpdate updateProfile(const std::wstring &path, const uint8_t *key, size_t
     // destructive generation here is what used to discard other applications'
     // queued events for a merely additive change.
     LearningEpoch revision(profileRevisionName(path).c_str());
-    if (revision.valid())
+    if (revision.valid()) {
         revision.advance();
+        writtenRevision = revision.current(); // still holding the cross-process save lock
+    }
     return ProfileUpdate::saved;
 }
 bool importProfile(const std::wstring &source, const std::wstring &target) {

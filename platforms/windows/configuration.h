@@ -16,11 +16,15 @@ struct ConfigurationUpdate {
     ChengyinDictionary *dictionary = nullptr;
     void (*releaseDictionary)(ChengyinDictionary *) = nullptr;
     ChengyinProfile *profile = nullptr;
+    bool profileReadFailed = false;
     DWORD learningGeneration = 0;
     // Ordinary (non-destructive) learning revision. A newer revision replaces the
     // in-memory snapshot without invalidating anything the service already queued.
     DWORD learningRevision = 0;
     bool hasRevision = false;
+    // Only an ordinary learning pulse; no coincident configuration, dictionary
+    // retry or file change. A later pulse must not cancel a pending full reload.
+    bool learningOnly = false;
     ~ConfigurationUpdate() {
         if (dictionary && releaseDictionary)
             releaseDictionary(dictionary);

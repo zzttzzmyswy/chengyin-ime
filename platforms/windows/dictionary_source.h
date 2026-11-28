@@ -14,13 +14,23 @@ struct DictionaryStamp {
     DWORD sizeLow = 0;
     DWORD sizeHigh = 0;
     FILETIME written{};
+    FILETIME officialWritten{};
+    DWORD officialSize = 0;
     bool same(const DictionaryStamp &other) const {
         return exists == other.exists && sizeLow == other.sizeLow && sizeHigh == other.sizeHigh
                && written.dwLowDateTime == other.written.dwLowDateTime
-               && written.dwHighDateTime == other.written.dwHighDateTime;
+               && written.dwHighDateTime == other.written.dwHighDateTime
+               && officialSize == other.officialSize
+               && officialWritten.dwLowDateTime == other.officialWritten.dwLowDateTime
+               && officialWritten.dwHighDateTime == other.officialWritten.dwHighDateTime;
     }
 };
 DictionaryStamp readDictionaryStamp(const std::wstring &path);
+// The normal loader returns null on a failed read so the caller can retain its
+// existing snapshot. A cold fallback overlays readable personal libraries on
+// the embedded base while the requested revision remains pending.
+ChengyinDictionary *loadConfiguredDictionary(const std::wstring &index, const std::wstring &custom,
+        const std::function<ChengyinDictionary *()> &embedded, bool coldFallback);
 
 // Bounded retry policy for one custom vocabulary that could not be loaded. The
 // accepted stamp is deliberately not advanced on failure, so an unchanged file is
@@ -44,7 +54,7 @@ class DictionarySource {
     // Produces the wanted custom vocabulary, or null when it cannot be read/parsed.
     using Loader = std::function<ChengyinDictionary *()>;
     // Built-in base, used when no custom vocabulary is wanted.
-    using Fallback = ChengyinDictionary *(*)();
+    using Fallback = Loader;
     // Counts only; no path, file name or vocabulary content.
     struct Stats {
         std::uint64_t loaded = 0, transient = 0, exhausted = 0;

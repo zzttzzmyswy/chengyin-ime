@@ -183,6 +183,8 @@ pub struct Session {
     profile: Arc<crate::Profile>,
     history_cache: crate::profile_cache::HistoryCache,
     learning_key: String,
+    // A partial write has not affected suffix ranking until its host confirms it.
+    pending_prefix: Option<u32>,
     phrase: PhraseBuffer,
     page_size: usize,
     learning_enabled: bool,
@@ -289,6 +291,7 @@ impl Session {
             profile: Arc::new(crate::Profile::default()),
             history_cache: crate::profile_cache::HistoryCache::default(),
             learning_key: String::with_capacity(MAX_INPUT_BYTES),
+            pending_prefix: None,
             phrase: PhraseBuffer::new(),
             page_size: MAX_CANDIDATES,
             learning_enabled: true,
@@ -591,6 +594,7 @@ impl Session {
         self.clear_composition();
         self.commit.clear();
         self.learning_key.clear();
+        self.pending_prefix = None;
         self.phrase.clear();
         self.context.clear();
         self.recent_len = 0;
@@ -1700,6 +1704,12 @@ impl Session {
     pub fn learning_key(&self) -> &str {
         &self.learning_key
     }
+    /// Additional whole phrase trained by the next acknowledgement, if any.
+    /// Disk writers must replay it alongside the closing segment, not instead of it.
+    pub fn learning_phrase(&self) -> Option<(&str, &str)> {
+        (self.learning_enabled && !self.learning_key.is_empty() && self.phrase.learnable())
+            .then_some((self.phrase.key.as_str(), self.phrase.text.as_str()))
+    }
     /// Call exactly once after a successful host text write. Allocates; deliberately
     /// separate from process(), so rejected edits cannot train the input method.
     /// A composition that was committed in several segments also trains its whole
@@ -1728,6 +1738,9 @@ impl Session {
         }
         let success = segment || whole;
         if success && self.incremental && !self.raw.is_empty() {
+            if let Some(id) = self.pending_prefix.take() {
+                self.remember_commit(Some(id));
+            }
             self.refresh();
         }
         success
@@ -2057,8 +2070,15 @@ impl Session {
             self.canonicalized,
             self.offset,
             end,
-        )
-        .trim_end_matches('\'');
+        );
+        // The prefix consumes the typed boundary apostrophe as well. Keep that
+        // separator inside the whole key (xi'an != xian); only a genuinely
+        // trailing apostrophe at the end of the composition is discarded.
+        let key = if end == self.raw.len() {
+            key.trim_end_matches('\'')
+        } else {
+            key
+        };
         self.phrase.push(key, text);
         if end == self.raw.len() {
             self.phrase.finish();
@@ -2101,7 +2121,7 @@ impl Session {
                             .trim_end_matches('\''),
                     );
                 }
-                self.remember_commit(Some(item.id()));
+                self.pending_prefix = Some(item.id());
                 self.raw.drain(..consumed);
                 self.offset = 0;
                 self.caret = self.raw.len();
@@ -2186,8 +2206,15 @@ impl Session {
         true
     }
     pub fn process(&mut self, key: Key, modifiers: Modifiers) -> ProcessResult {
+        // A host may abandon an incremental write without resetting the rest of
+        // the composition. Never include its unacknowledged prefix in a later
+        // confirmed phrase. An acknowledged write already cleared learning_key.
+        if !self.learning_key.is_empty() {
+            self.phrase.clear();
+        }
         self.commit.clear();
         self.learning_key.clear();
+        self.pending_prefix = None;
         // A pair is only ever consumed by the `learn_commit` that follows the
         // write it describes, so any buffer still held once no composition is open
         // belongs to a composition the host abandoned. Segment accumulation itself

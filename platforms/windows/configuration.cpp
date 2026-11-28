@@ -32,11 +32,15 @@ ConfigurationWatcher::ConfigurationWatcher(DWORD observed, std::function<Snapsho
     SetWindowLongPtrW(window_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     SetWindowLongPtrW(window_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(procedure));
     try {
-        worker_ = std::thread([this, observed, load = std::move(load), path = std::move(preferencesPath)]() mutable {
+        // Sample before returning the live watcher to its caller. Otherwise a
+        // first save before the worker starts becomes its unobserved baseline.
+        const DWORD initialRevision = revision_.current();
+        worker_ = std::thread([this, observed, initialRevision, load = std::move(load), path = std::move(preferencesPath)]() mutable {
             auto previous = stamp(path);
             bool initial = !path.empty();
-            DWORD observedRevision = revision_.valid() ? revision_.current() : 0;
+            DWORD observedRevision = initialRevision;
             ULONGLONG retryAt = 0;
+            ULONGLONG retryProfileAt = 0;
             while (WaitForSingleObject(stop_, 200) == WAIT_TIMEOUT) {
                 const DWORD next = epoch_.current();
                 const DWORD nextRevision = revision_.valid() ? revision_.current() : 0;
@@ -49,7 +53,9 @@ ConfigurationWatcher::ConfigurationWatcher(DWORD observed, std::function<Snapsho
                 // any generation changed; otherwise an unfulfilled vocabulary would
                 // wait for an unrelated event before it is ever retried (review R09).
                 const bool due = due_ && due_();
-                if ((!initial && next == observed && current == previous && !revised && !due)
+                const auto now = GetTickCount64();
+                const bool retryProfile = retryProfileAt && now >= retryProfileAt;
+                if ((!initial && next == observed && current == previous && !revised && !due && !retryProfile)
                         || GetTickCount64() < retryAt)
                     continue;
                 try {
@@ -58,6 +64,9 @@ ConfigurationWatcher::ConfigurationWatcher(DWORD observed, std::function<Snapsho
                         update->learningRevision = nextRevision;
                         update->hasRevision = revision_.valid();
                         std::lock_guard<std::mutex> guard(mutex_);
+                        update->learningOnly = (revised || retryProfile) && !initial && next == observed && current == previous &&
+                                               !due && (!pending_ || pending_->learningOnly);
+                        retryProfileAt = update->profileReadFailed ? now + 1000 : 0;
                         pending_ = std::move(update);
                         PostMessageW(window_, kReady, 0, 0);
                         if (pending_->preferencesValid || path.empty()) {
