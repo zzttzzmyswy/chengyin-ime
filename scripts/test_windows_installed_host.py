@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Type into Windows Edit and RichEdit using the installed TIP on a clean GitHub-hosted VM."""
 import argparse
+from contextlib import contextmanager
 import ctypes
 import hashlib
 import os
@@ -55,7 +56,8 @@ def pending_deletions() -> list[Path]:
     query.restype = wintypes.LONG
     paths = []
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager") as manager:
-        for name in ("PendingFileRenameOperations", "PendingFileRenameOperations2"):
+        names = [winreg.EnumValue(manager, i)[0] for i in range(winreg.QueryInfoKey(manager)[1])]
+        for name in (value for value in names if value.lower().startswith("pendingfilerenameoperations")):
             size = wintypes.DWORD()
             kind = wintypes.DWORD()
             result = query(int(manager), name, None, ctypes.byref(kind), None, ctypes.byref(size))
@@ -68,13 +70,48 @@ def pending_deletions() -> list[Path]:
             if result:
                 raise ctypes.WinError(result)
             entries = buffer.raw[:size.value].decode("utf-16-le").split("\0")
+            print(f"Windows {name}: {size.value} bytes, {len(entries) // 2} pairs", flush=True)
             for source, destination in zip(entries[::2], entries[1::2]):
+                if "cheng" in source.casefold():
+                    print(f"  {source!r} -> {destination!r}", flush=True)
                 if source and not destination:
-                    paths.append(Path(source.removeprefix("\\??\\")))
+                    paths.append(Path(source.removeprefix("\\??\\").removeprefix("\\\\?\\")))
     return paths
 
 
-def verify_cleanup(installed: Path, owned: dict[Path, bytes]) -> None:
+@contextmanager
+def observe_dll(path: Path):
+    """Keep an attribute-only, delete-sharing handle to the original installed file."""
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                   wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.GetFileInformationByHandleEx.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+    class StandardInfo(ctypes.Structure):
+        _fields_ = [("allocation", ctypes.c_int64), ("size", ctypes.c_int64), ("links", wintypes.DWORD),
+                    ("delete_pending", ctypes.c_byte), ("directory", ctypes.c_byte)]
+
+    handle = kernel.CreateFileW(str(path), 0x80, 7, None, 3, 0, None)  # FILE_READ_ATTRIBUTES; share R/W/DELETE
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    def delete_pending() -> bool:
+        info = StandardInfo()
+        if not kernel.GetFileInformationByHandleEx(handle, 1, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        print(f"Original installed DLL: DeletePending={info.delete_pending}, links={info.links}, bytes={info.size}", flush=True)
+        return bool(info.delete_pending)
+
+    try:
+        yield delete_pending
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def verify_cleanup(installed: Path, owned: dict[Path, bytes], dll_delete_pending: bool) -> None:
     # Real keyboard activation may also map the installed DLL into the runner
     # shell. NSIS explicitly promises deletion after reboot for a mapped file.
     deadline = time.monotonic() + 5
@@ -100,9 +137,21 @@ def verify_cleanup(installed: Path, owned: dict[Path, bytes]) -> None:
             continue
         queued = pending_deletions()
         for path in remaining:
+            if path.name == "chengyin_tsf.dll" and dll_delete_pending:
+                # The held handle belonged to the payload we verified. Windows
+                # removes that object when the final mapped handle is released.
+                try:
+                    if hashlib.sha256(path.read_bytes()).digest() != owned[path]:
+                        raise RuntimeError("a different DLL replaced the delete-pending file")
+                except PermissionError:
+                    pass  # Delete-pending files can reject new opens.
+                print("Verified original installed DLL is delete-pending", flush=True)
+                continue
             if hashlib.sha256(path.read_bytes()).digest() != owned[path]:
                 raise RuntimeError(f"uninstall left a changed file: {path}")
-            if not any(candidate.is_file() and candidate.samefile(path) for candidate in queued):
+            if not any(candidate == path or (candidate.is_file() and candidate.samefile(path)) for candidate in queued):
+                subprocess.run(["tasklist", "/m", "chengyin_tsf.dll", "/fo", "csv"], timeout=20)
+                print(f"Checked {len(queued)} queued deletions, target={path!s}, stat={path.stat()}", flush=True)
                 raise RuntimeError(f"installed file is still present without a verified reboot deletion: {path}")
             print(f"Verified NSIS scheduled the original {path.name} for deletion at reboot", flush=True)
         return
@@ -165,10 +214,12 @@ def main() -> None:
             if set(profile.iterdir()) != {preferences} or preferences.read_bytes() != prefs:
                 raise RuntimeError("typing mutated isolated user data despite disabled learning")
         finally:
-            run(probe, "--uninstall-exe", installed / "Uninstall.exe")
+            with observe_dll(installed / "chengyin_tsf.dll") as deletion_state:
+                run(probe, "--uninstall-exe", installed / "Uninstall.exe")
+                dll_delete_pending = deletion_state()
             if registered(arp, "InstallLocation") or registered(clsid, ""):
                 raise RuntimeError("test package still registered after uninstall")
-            verify_cleanup(installed, owned)
+            verify_cleanup(installed, owned, dll_delete_pending)
     finally:
         if preferences.is_file() and preferences.read_bytes() == prefs:
             preferences.unlink()
