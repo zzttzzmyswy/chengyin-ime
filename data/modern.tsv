@@ -33,3 +33,21 @@ chong'dian'zhan	充电站	1
 deng'ji'pai	登机牌	1
 suo'ping'mi'ma	锁屏密码	1
 dian'shang	电商	1
+# r4. Reusable delivery, food and pharmacy terms.
+qu'jian	取件	1
+shang'men'qu'jian	上门取件	1
+qu'jian'ma	取件码	1
+ji'jian'ren	寄件人	1
+kuai'di'yuan	快递员	1
+yun'dan'hao	运单号	1
+shou'huo'di'zhi	收货地址	1
+shi'cai	食材	2
+qu'bing	去冰	1
+shao'tang	少糖	1
+di'tang	低糖	1
+wu'tang	无糖	2
+qu'yao	取药	1
+# A scheduling phrase. Keep standalone you'yue ranked 优越 before 有约.
+zhou'mo'you'yue	周末有约	1
+# The locked medical source attests 复诊. Keep the existing 佛振 (100) selectable.
+fu'zhen	复诊	101

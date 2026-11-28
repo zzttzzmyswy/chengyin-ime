@@ -25584,6 +25584,7 @@ di'tai	敌台	1
 di'tan	地摊	263
 di'tan	地毯	584
 di'tan'er	地摊儿	1
+di'tang	低糖	1
 di'tang'mi'jian	低糖蜜饯	1
 di'te'lv	底特律	136
 di'tiao'zi	递条子	1
@@ -38682,7 +38683,7 @@ fu'zhao'qing'tai'shang	复照青苔上	1
 fu'zhe	扶着	412
 fu'zhe	覆辙	1
 fu'zhen	佛振	100
-fu'zhen	复诊	1
+fu'zhen	复诊	101
 fu'zhen'bang	傅振邦	5
 fu'zheng	扶正	122
 fu'zheng	斧正	1
@@ -58575,6 +58576,7 @@ ji'jian	肌腱	1
 ji'jian'dui	基建队	1
 ji'jian'gong'zi	计件工资	1
 ji'jian'jian'cha	纪检监察	225
+ji'jian'ren	寄件人	1
 ji'jian'wei	纪检委	1
 ji'jian'yan	肌腱炎	1
 ji'jian'zu	纪检组	2
@@ -73895,6 +73897,7 @@ kuai'di	快递	5917
 kuai'di'fei	快递费	263
 kuai'di'gong'si	快递公司	191
 kuai'di'gui	快递柜	1
+kuai'di'yuan	快递员	1
 kuai'dian	快点	4611
 kuai'du'po'che	快犊破车	1
 kuai'er	块儿	1
@@ -106150,6 +106153,7 @@ qu'ben'qu'mo	去本趋末	1
 qu'bi	趋避	1
 qu'bie	区别	8040
 qu'bie'zhen	曲别针	1
+qu'bing	去冰	1
 qu'bing	曲柄	1
 qu'bing'xue	龋病学	1
 qu'bing'yan'nian	祛病延年	1
@@ -106298,6 +106302,8 @@ qu'jia'wei'ma'huang'jian	去甲伪麻黄碱	1
 qu'jia'wu'yao'jian	去甲乌药碱	1
 qu'jian	区间	1224
 qu'jian	去见	382
+qu'jian	取件	1
+qu'jian'ma	取件码	1
 qu'jiang	曲江	1
 qu'jiang'hai'yang'shi'jie	曲江海洋世界	1
 qu'jiang'lu	曲江路	1
@@ -106557,6 +106563,7 @@ qu'yang'yun'xi	去氧孕烯	1
 qu'yang'zhan'lang	驱羊战狼	1
 qu'yang'zhen	渠洋镇	1
 qu'yang'zhen	灈阳镇	1
+qu'yao	取药	1
 qu'yao'rao'guo	诎要桡腘	1
 qu'ye'zhong'xu'qu	去也终须去	1
 qu'yi	屈轶	1
@@ -113808,6 +113815,7 @@ shang'mei'cun	尚梅村	1
 shang'mei'lin	上梅林	1
 shang'men	上门	2332
 shang'men'fu'wu	上门服务	153
+shang'men'qu'jian	上门取件	1
 shang'mian	上面	19794
 shang'miao	上妙	1
 shang'ming'xiang	上明乡	1
@@ -114566,6 +114574,7 @@ shao'si'gua'yu	少私寡欲	1
 shao'suo	哨所	1
 shao'tan	哨探	1
 shao'tan	烧炭	1
+shao'tang	少糖	1
 shao'tang'shang'ruan'gao	烧烫伤软膏	1
 shao'tian'ya	烧填鸭	1
 shao'tou'que'wei	少头缺尾	1
@@ -117148,6 +117157,7 @@ shi'bu'zhong'wei	食不终味	1
 shi'cai	时才	391
 shi'cai	石材	398
 shi'cai	识才	1
+shi'cai	食材	2
 shi'cai'ao'wu	恃才傲物	1
 shi'cai'zun'xian	识才尊贤	1
 shi'can'lian	市残联	1
@@ -119877,6 +119887,7 @@ shou'hui'zui'bian'hu	受贿罪辩护	1
 shou'huo	售货	1
 shou'huo	收获	3549
 shou'huo	收货	646
+shou'huo'di'zhi	收货地址	1
 shou'huo'ren	收货人	175
 shou'huo'yi	收获蚁	1
 shou'huo'yuan	售货员	201
@@ -140235,6 +140246,7 @@ wu'tan'cun	浯潭村	1
 wu'tan'san'chu	物探三处	1
 wu'tang	吴棠	1
 wu'tang	吴瑭	1
+wu'tang	无糖	2
 wu'tang'cun	五塘村	1
 wu'tang'xin'cun'er'duan	五塘新村二段	1
 wu'tang'xin'cun'yi'duan	五塘新村一段	1
@@ -168426,6 +168438,7 @@ yun'da	韵达	1
 yun'dai'ying	恽代英	1
 yun'dan	运单	1
 yun'dan'feng'qing	云淡风轻	1
+yun'dan'hao	运单号	1
 yun'dang	允当	1
 yun'dao	晕倒	2590
 yun'dao	运到	321
@@ -178350,6 +178363,7 @@ zhou'mian	周冕	1
 zhou'mo	周末	11241
 zhou'mo'feng	周末风	1
 zhou'mo'xiao'gou	周末小狗	1
+zhou'mo'you'yue	周末有约	1
 zhou'mou	周某	141
 zhou'mu	州牧	1
 zhou'mu'lian	周慕莲	1
