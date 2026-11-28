@@ -992,16 +992,17 @@ int main(int argc, char **argv) {
         // arms; a stack-local runner would be destroyed before its own callback
         // fired.
         std::unique_ptr<Runner> runner;
-        instance.eventDispatcher().schedule([&] {
+        auto start = instance.eventLoop().addDeferEvent([&](fcitx::EventSource *) {
             auto *frontend = instance.addonManager().addon("testfrontend", true);
             if (!frontend) {
                 check(false, "testfrontend addon is available");
                 instance.exit();
-                return;
+                return false;
             }
             auto *engine = static_cast<chengyin::Engine *>(instance.inputMethodEngine("chengyin"));
             runner = std::make_unique<Runner>(instance, frontend, harness, engine);
             runner->start();
+            return false;
         });
         instance.exec();
         runner.reset();
