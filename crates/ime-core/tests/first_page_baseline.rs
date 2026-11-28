@@ -140,7 +140,7 @@ fn dictionary() -> Arc<Dictionary> {
 }
 
 /// Produce proposed digests AND the actual old/new visible pages for review.
-/// The committed oracle is never written. A stale reference dictionary fails closed.
+/// Read both dictionaries so the review reproduces after the new oracle is committed.
 #[test]
 #[ignore = "compares an explicit prior dictionary, writes only to CHENGYIN_REPORT_DIR"]
 fn review_dictionary_update() {
@@ -152,30 +152,19 @@ fn review_dictionary_update() {
     let old = Arc::new(Dictionary::from_binary(&std::fs::read(from).unwrap()).unwrap());
     let new = dictionary();
     let corpus = read_corpus();
-    let expected: Vec<_> = BASELINE
-        .lines()
-        .filter(|l| !l.starts_with('#') && !l.is_empty())
-        .collect();
     let mut proposed = BASELINE
         .lines()
         .take_while(|s| s.starts_with('#'))
         .map(str::to_string)
         .collect::<Vec<_>>();
-    assert_eq!(expected.len(), corpus.len() * CONFIGS.len());
     let mut changed = BTreeSet::new();
     let mut count = 0;
-    for (config, (name, flags)) in CONFIGS.iter().enumerate() {
-        for (i, input) in corpus.iter().enumerate() {
-            let new_parts = page_parts(&new, input, *flags);
+    for (name, flags) in CONFIGS {
+        for input in &corpus {
+            let old_parts = page_parts(&old, input, flags);
+            let new_parts = page_parts(&new, input, flags);
             let new_line = format!("{name}\t{input}\t{:016x}", digest(&new_parts));
-            let old_line = expected[config * corpus.len() + i];
-            if old_line != new_line {
-                let old_parts = page_parts(&old, input, *flags);
-                assert_eq!(
-                    old_line,
-                    format!("{name}\t{input}\t{:016x}", digest(&old_parts)),
-                    "wrong old dictionary"
-                );
+            if old_parts != new_parts {
                 let pages = |parts: &[String]| -> Vec<String> {
                     parts
                         .split(|s| s.ends_with('#'))
@@ -202,7 +191,7 @@ fn review_dictionary_update() {
         proposed.join("\n") + "\n",
     )
     .unwrap();
-    let mut report = format!("# {count}/{} configuration/input rows changed; {} distinct visible prefix pages\n# configuration\tprefix\told (text|pinyin|weight)\tnew\n", expected.len(), changed.len());
+    let mut report = format!("# {count}/{} configuration/input rows changed; {} distinct visible prefix pages\n# configuration\tprefix\told (text|pinyin|weight)\tnew\n", corpus.len() * CONFIGS.len(), changed.len());
     for row in changed {
         writeln!(report, "{row}").unwrap();
     }

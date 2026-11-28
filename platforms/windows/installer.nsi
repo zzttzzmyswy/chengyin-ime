@@ -315,8 +315,7 @@ Section "输入法" Install
         Goto failed
       ${EndIf}
       DetailPrint "相同版本已安装；文件校验和注册修复完成。"
-      SetErrorLevel 0
-      Goto done
+      Goto updateShortcut
     ${EndIf}
   ${ElseIf} $Registered != ""
     StrCpy $Failure "已有未知注册，未修改系统。"
@@ -388,6 +387,7 @@ Section "输入法" Install
   DetailPrint "安装成功。请注销并重新登录；默认输入法没有被更改。"
   ; Run as the signed-in user. The settings helper checks that user's opt-out
   ; before opening any network connection. TSF never launches the updater.
+updateShortcut:
   CreateShortcut "$SMSTARTUP\澄音官方词库更新.lnk" "$INSTDIR\${NEW_SETTINGS}" "--update-dictionary"
   SetErrorLevel 0
   Goto done

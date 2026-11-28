@@ -87,6 +87,9 @@ def main() -> None:
     menu_path = read(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders", "Common Programs")
     assert menu_path, "Cannot locate the isolated Start menu"
     menu_root = host_path(menu_path)
+    startup_path = read(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders", "Common Startup")
+    assert startup_path, "Cannot locate the isolated common Startup folder"
+    startup_link = host_path(startup_path) / "澄音官方词库更新.lnk"
 
     assert read(CLASS) is None and read(ARP, "InstallLocation") is None, "Use a clean isolated runner"
     assert not product.exists() or not any(product.iterdir()), "Existing product files must not be touched"
@@ -97,6 +100,15 @@ def main() -> None:
         assert location and host_path(location) == expected, "Uninstall entry points at the wrong directory"
         assert read(CLASS) == location + "\\chengyin_tsf.dll", "COM path does not match install entry"
         assert (expected / "chengyin-install.txt").read_text().strip() == version
+        assert startup_link.is_file(), "Login dictionary updater shortcut missing"
+        if os.name == "nt":
+            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:CHENGYIN_TEST_LINK); "
+                            "if ($s.TargetPath -ne $env:CHENGYIN_TEST_SETTINGS -or "
+                            "$s.Arguments -ne '--update-dictionary') { exit 1 }"],
+                           env={**os.environ, "CHENGYIN_TEST_LINK": str(startup_link),
+                                "CHENGYIN_TEST_SETTINGS": str(expected / "chengyin_settings.exe")},
+                           check=True, timeout=30)
         actual_name = read(ARP, "DisplayName")
         assert actual_name == product_name, (
             f"Installed Apps product name mismatch: {ascii(actual_name)} != {ascii(product_name)}")
@@ -112,6 +124,7 @@ def main() -> None:
         # code. The normal Apps & Features entry uses NSIS's temporary copy.
         run(driver, "--uninstall-exe", folder / "Uninstall.exe")
         assert read(CLASS) is None and read(ARP, "InstallLocation") is None
+        assert not startup_link.exists(), "Uninstall left the dictionary updater shortcut behind"
         if menu_root:
             menu = menu_root / "澄音输入法"
             assert not any((menu / (name + ".lnk")).exists() for name in ["输入测试", "设置", "使用说明", "卸载"]), "Owned Start menu actions must be removed"
