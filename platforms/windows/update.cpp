@@ -303,7 +303,7 @@ bool updateOfficialDictionary(const std::wstring &index, std::wstring &message, 
         message = L"已校验本地官方词库 r" + std::to_wstring(revision) + L"，无需更新。";
         return true;
     }
-    if (!activateOfficialDictionary(index, revision, binary, notices)) return false;
+    if (!activateOfficialDictionary(index, revision, binary, notices, checkActive)) return false;
     message = (checkActive ? L"已修复官方词库 r" : L"已启用官方词库 r") + std::to_wstring(revision) + L"，当前组合结束后采用。";
     return true;
 }

@@ -34,6 +34,6 @@ class OfficialDictionaryProbe {
 };
 ChengyinDictionary *loadOfficialDictionary(const std::wstring &index, uint32_t revision);
 bool activateOfficialDictionary(const std::wstring &index, uint32_t revision,
-                                const std::vector<uint8_t> &binary, const std::vector<uint8_t> &notices);
+                                const std::vector<uint8_t> &binary, const std::vector<uint8_t> &notices, bool repairOnly);
 bool rollbackOfficialDictionary(const std::wstring &index);
 }

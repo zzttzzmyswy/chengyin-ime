@@ -297,6 +297,17 @@ int wmain(int argc, wchar_t **argv) try {
     require(rollbackOfficialDictionary(index), "rollback to offline installer data");
     auto initial = compose(current(CHENGYIN_DATA_REVISION).get());
     require(!selectFirstPage(initial, "微信") && selectFirstPage(initial, "维新"), "embedded data selected after final rollback");
+    const auto resetIndex = (folder.path / L"reset-index").wstring();
+    require(updateOfficialDictionary(resetIndex, message, newer.reader()), "seed an index that will be reset");
+    const auto resetBinary = resetIndex + L"." + std::to_wstring(latest) + L".mswydict";
+    require(DeleteFileW(resetBinary.c_str()), "remove the damaged binary before a repair");
+    auto resetFetch = newer.reader();
+    auto clearDuringRepair = [&](const std::wstring &url, Bytes &out, size_t limit) {
+        if (url == newer.dictionaryUrl) require(DeleteFileW(resetIndex.c_str()), "clear the index during the asset fetch");
+        return resetFetch(url, out, limit);
+    };
+    require(!updateOfficialDictionary(resetIndex, message, clearDuringRepair) && !fs::exists(resetIndex) && !fs::exists(resetBinary),
+            "a repair cannot become a fresh installation when its index disappears during download");
     require(read(custom) == privateVocabulary && read(profile) == privateProfile, "user dictionaries and learning are byte-identical");
     std::puts("PASS: offline update promotion, rejection, opt-out, two rollbacks and private file preservation");
     return 0;

@@ -105,7 +105,7 @@ ChengyinDictionary *loadOfficialDictionary(const std::wstring &index, uint32_t r
         ? chengyin_dictionary_new_binary(bytes.data(), bytes.size()) : nullptr;
 }
 bool activateOfficialDictionary(const std::wstring &index, uint32_t revision,
-                                const std::vector<uint8_t> &binary, const std::vector<uint8_t> &notices) {
+                                const std::vector<uint8_t> &binary, const std::vector<uint8_t> &notices, bool repairOnly) {
     if (notices.empty() || binary.empty() || revision <= CHENGYIN_DATA_REVISION) return false;
     auto *verified = chengyin_dictionary_new_binary(binary.data(), binary.size());
     if (!verified) return false;
@@ -127,7 +127,9 @@ bool activateOfficialDictionary(const std::wstring &index, uint32_t revision,
             return false;
         return publish(index, state); // wake pending hosts, preserving both rollback revisions
     }
-    if (revision <= state.highest || !atomicWrite(noticeFile, notices) || !atomicWrite(binaryFile, binary)) return false;
+    // A reset index is an empty state. A download started as a repair cannot
+    // turn that explicit reset into an installation.
+    if (repairOnly || revision <= state.highest || !atomicWrite(noticeFile, notices) || !atomicWrite(binaryFile, binary)) return false;
     const auto retired = state.previous;
     if (!publish(index, {revision, state.current, revision})) return false;
     if (retired && retired != state.current) {
