@@ -10,6 +10,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
+from urllib.parse import urlencode
 from zipfile import ZipFile
 
 from version import load
@@ -44,6 +46,57 @@ def verify_assets(assets, names):
     if any(a["state"] != "uploaded" or a["size"] <= 0 or
            not re.fullmatch(r"sha256:[0-9a-f]{64}", a.get("digest") or "") for a in assets):
         raise ValueError("Incomplete release asset or missing GitHub SHA-256")
+
+
+def verify_release(release, tag, sha, draft=True, release_id=None):
+    marker = f"<!-- chengyin-preview source={sha} -->"
+    if (type(release.get("id")) is not int or release["id"] <= 0
+            or (release_id is not None and release["id"] != release_id)
+            or release.get("tag_name") != tag or release.get("target_commitish") != sha
+            or release.get("draft") is not draft or release.get("prerelease") is not True
+            or marker not in (release.get("body") or "").splitlines()):
+        raise ValueError(f"Release {tag} does not match the expected source or publication state")
+
+
+def create_draft(repo, tag, sha, notes_file):
+    release = api(f"repos/{repo}/releases", "--method", "POST", "-f", f"tag_name={tag}",
+                  "-f", f"target_commitish={sha}", "-f", f"name=澄音输入法 {tag}",
+                  "-F", f"body=@{notes_file}", "-F", "draft=true", "-F", "prerelease=true",
+                  "-f", "make_latest=false")
+    verify_release(release, tag, sha)
+    return release
+
+
+def wait_for_assets(repo, release_id, tag, sha, expected):
+    # A successful upload can precede the release endpoint's view of its assets.
+    # Retry absent records/digests; a conflicting nonempty record is definitive.
+    for delay in (0, 1, 2, 4, 8, 15, 30):
+        if delay:
+            time.sleep(delay)
+        try:
+            release = api(f"repos/{repo}/releases/{release_id}")
+        except subprocess.CalledProcessError:
+            if delay == 30:
+                raise
+            continue
+        verify_release(release, tag, sha, release_id=release_id)
+        visible, ready = set(), set()
+        for asset in release["assets"]:
+            name = asset["name"]
+            if name not in expected or name in visible:
+                raise ValueError(f"Unexpected or duplicate draft asset: {name}")
+            visible.add(name)
+            if asset["state"] == "starter" and asset["size"] == 0 and not asset.get("digest"):
+                continue
+            size, checksum = expected[name]
+            if (asset["state"] != "uploaded" or asset["size"] != size
+                    or (asset.get("digest") and asset["digest"] != checksum)):
+                raise ValueError(f"Release upload differs from CI: {name}")
+            if asset.get("digest"):
+                ready.add(name)
+        if ready == set(expected):
+            return
+    raise ValueError(f"Release {release_id} did not expose all uploaded assets and SHA-256 digests in time")
 
 
 def unpack(archive, expected_name, output):
@@ -126,8 +179,8 @@ def publish(needs_assets):
         print(f"{tag} is already published from {tag_commit}; keeping its assets.")
         return 10 if needs_assets else 0
     marker = f"<!-- chengyin-preview source={sha} -->"
-    if release and (release["target_commitish"] != sha or marker not in (release["body"] or "")):
-        raise ValueError(f"Draft {tag} belongs to another source; rerun the release job for its original commit")
+    if release:
+        verify_release(release, tag, sha)
     existing = subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/tags/{tag}"])
     if existing.returncode not in (0, 1):
         raise ValueError("Cannot inspect the release tag")
@@ -157,32 +210,39 @@ def publish(needs_assets):
                 notes += "\n\n" + section.group(1).strip()
             notes_file = dest / "preview-notes.md"
             notes_file.write_text(notes, encoding="utf-8")
-            subprocess.run(["gh", "release", "create", tag, "--draft", "--prerelease", "--latest=false",
-                            "--target", sha, "--title", f"澄音输入法 {tag}", "--notes-file", str(notes_file)], check=True)
-            release = find_release(repo, tag)
-        if not release or not release["draft"] or release["target_commitish"] != sha:
-            raise ValueError("Cannot identify the draft for this commit")
+            release = create_draft(repo, tag, sha, notes_file)
+        release_id = release["id"]
+        expected = {name: ((dest / name).stat().st_size, digest(dest / name)) for name in names}
         previous = {a["name"]: a for a in release["assets"]}
-        if set(previous) - set(names):
-            raise ValueError("The draft contains unexpected assets")
+        if len(previous) != len(release["assets"]) or set(previous) - set(expected):
+            raise ValueError("The draft contains unexpected or duplicate assets")
+        for name, old in previous.items():
+            if old["state"] == "starter" and old["size"] == 0 and not old.get("digest"):
+                continue
+            if old["state"] != "uploaded" or (old["size"], old.get("digest")) != expected[name]:
+                raise ValueError(f"Refusing to replace a conflicting draft asset: {name}")
         for name in names:
             old = previous.get(name)
-            if old and old["state"] == "starter" and old["size"] == 0:
+            if old and old["state"] == "starter":
                 # A failed upload can leave this empty placeholder in our own draft.
+                live = api(f"repos/{repo}/releases/assets/{old['id']}")
+                if live["id"] != old["id"] or live["name"] != name:
+                    raise ValueError(f"Unexpected draft asset identity: {name}")
+                if live["state"] == "uploaded" and (live["size"], live.get("digest")) == expected[name]:
+                    continue
+                if live["state"] != "starter" or live["size"] != 0 or live.get("digest"):
+                    raise ValueError(f"Refusing to delete a changed draft asset: {name}")
                 subprocess.run(["gh", "api", "--method", "DELETE",
                                 f"repos/{repo}/releases/assets/{old['id']}"], check=True)
             elif old:
-                if old["state"] != "uploaded" or old.get("digest") != digest(dest / name):
-                    raise ValueError(f"Refusing to replace a conflicting draft asset: {name}")
                 continue
-            subprocess.run(["gh", "release", "upload", tag, str(dest / name)], check=True)
-        draft = api(f"repos/{repo}/releases/{release['id']}")
-        verify_assets(draft["assets"], names)
-        for asset in draft["assets"]:
-            file = dest / asset["name"]
-            if asset["digest"] != digest(file) or asset["size"] != file.stat().st_size:
-                raise ValueError(f"Release upload differs from CI: {file.name}")
-        subprocess.run(["gh", "release", "edit", tag, "--draft=false", "--prerelease", "--latest=false"], check=True)
+            upload = f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets?" + urlencode({"name": name})
+            api(upload, "--method", "POST", "-H", "Content-Type: application/octet-stream",
+                "-H", f"Content-Length: {expected[name][0]}", "--input", str(dest / name))
+        wait_for_assets(repo, release_id, tag, sha, expected)
+        published = api(f"repos/{repo}/releases/{release_id}", "--method", "PATCH", "-F", "draft=false",
+                        "-F", "prerelease=true", "-f", "make_latest=false")
+        verify_release(published, tag, sha, draft=False, release_id=release_id)
         print(f"Published {tag} from checks run {run_id} at {sha}")
     return 0
 

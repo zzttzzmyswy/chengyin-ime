@@ -18,6 +18,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.82.0
+      - name: Check preview publication against delayed GitHub responses
+        run: python3 scripts/test_publish_preview.py
       - run: cargo test --release --workspace --locked
   rust:
     strategy:
