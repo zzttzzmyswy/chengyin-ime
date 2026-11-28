@@ -5,6 +5,8 @@ include(GNUInstallDirs)
 include(CTest)
 find_package(Fcitx5Core 5.1 REQUIRED)
 find_package(Threads REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(CHENGYIN_GLIB REQUIRED IMPORTED_TARGET glib-2.0)
 # Modern StandardPaths SDK headers use std::span even for consumers which
 # only call the older subset of the API.
 if(Fcitx5Core_VERSION VERSION_GREATER_EQUAL 5.1.13 AND
@@ -44,12 +46,14 @@ set(CHENGYIN_TEST_DICTIONARY "${CHENGYIN_ROOT}/data/daily.tsv")
 add_library(chengyin-engine STATIC engine.cpp profile_store.cpp "${CHENGYIN_COMMON_DIR}/dictionary_loader.cpp")
 set_target_properties(chengyin-engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(chengyin-engine PUBLIC cxx_std_17)
+target_link_libraries(chengyin-engine PUBLIC PkgConfig::CHENGYIN_GLIB)
 target_include_directories(chengyin-engine PUBLIC "${CHENGYIN_ROOT}/include" "${CHENGYIN_COMMON_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(chengyin-engine PRIVATE CHENGYIN_FCITX_VERSION=${CHENGYIN_FCITX_VERSION})
 set(CHENGYIN_DICTIONARY_RELEASE "${CHENGYIN_ROOT}/data/dictionary-release.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CHENGYIN_DICTIONARY_RELEASE}")
 file(READ "${CHENGYIN_DICTIONARY_RELEASE}" CHENGYIN_RELEASE_JSON)
 string(JSON CHENGYIN_BUNDLED_DICTIONARY_REVISION GET "${CHENGYIN_RELEASE_JSON}" revision)
+string(JSON CHENGYIN_PACKAGED_BINARY_SHA256 GET "${CHENGYIN_RELEASE_JSON}" files "daily.mswydict" sha256)
 target_compile_definitions(chengyin-engine PRIVATE
   CHENGYIN_BUNDLED_DICTIONARY_REVISION=${CHENGYIN_BUNDLED_DICTIONARY_REVISION})
 # Packaging mode. A distribution install ships the full lexicon and compiles its
@@ -62,13 +66,25 @@ set(CHENGYIN_PACKAGED_DATA OFF CACHE BOOL
 if(CHENGYIN_PACKAGED_DATA)
   set(CHENGYIN_LEXICON_DIR "${CMAKE_INSTALL_DATADIR}/chengyin")
   set(CHENGYIN_DEFAULT_DICTIONARY_PATH "${CMAKE_INSTALL_FULL_DATADIR}/chengyin/daily.tsv")
+  set(CHENGYIN_PACKAGED_BINARY_PATH "${CMAKE_INSTALL_FULL_DATADIR}/chengyin/daily.mswydict")
+  foreach(_file daily.tsv daily.mswydict)
+    string(JSON _expected GET "${CHENGYIN_RELEASE_JSON}" files "${_file}" sha256)
+    file(SHA256 "${CHENGYIN_ROOT}/data/${_file}" _actual)
+    if(NOT _actual STREQUAL _expected)
+      message(FATAL_ERROR "Packaged ${_file} does not match the dictionary release")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CHENGYIN_ROOT}/data/${_file}")
+  endforeach()
 else()
   set(CHENGYIN_DEFAULT_DICTIONARY_PATH "")
+  set(CHENGYIN_PACKAGED_BINARY_PATH "")
 endif()
 # PUBLIC, not PRIVATE: the default argument lives in engine.h, so every unit that
 # includes it - including factory.cpp, which builds the addon - must see the same
 # value. A PRIVATE definition would leave the plugin on the demo default.
 target_compile_definitions(chengyin-engine PUBLIC
+  "CHENGYIN_PACKAGED_BINARY_SHA256=\"${CHENGYIN_PACKAGED_BINARY_SHA256}\""
+  "CHENGYIN_PACKAGED_BINARY_PATH=\"${CHENGYIN_PACKAGED_BINARY_PATH}\""
   "CHENGYIN_DEFAULT_DICTIONARY_PATH=\"${CHENGYIN_DEFAULT_DICTIONARY_PATH}\"")
 target_compile_options(chengyin-engine PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(chengyin-engine PUBLIC Fcitx5::Core Fcitx5::Config "${CHENGYIN_RUST_LIBRARY}" Threads::Threads ${CMAKE_DL_LIBS} m)
@@ -89,7 +105,7 @@ if(CHENGYIN_DEBIAN_README)
   install(FILES "${CHENGYIN_ROOT}/packaging/debian/README.Debian" DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/fcitx5-chengyin")
 endif()
 if(CHENGYIN_PACKAGED_DATA)
-  install(FILES "${CHENGYIN_ROOT}/data/daily.tsv"
+  install(FILES "${CHENGYIN_ROOT}/data/daily.tsv" "${CHENGYIN_ROOT}/data/daily.mswydict"
           DESTINATION "${CHENGYIN_LEXICON_DIR}")
   install(FILES "${CHENGYIN_ROOT}/data/README.md"
           DESTINATION "${CHENGYIN_LEXICON_DIR}" RENAME DICTIONARY.md)
@@ -110,7 +126,24 @@ if(CHENGYIN_PACKAGED_DATA)
   endif()
 endif()
 
+if(CHENGYIN_PACKAGED_DATA)
+  configure_file(dictionary_update.py chengyin-dictionary @ONLY)
+  configure_file(chengyin-dictionary-update.service.in chengyin-dictionary-update.service @ONLY)
+  add_executable(chengyin-dictionary-validate dictionary_validate.cpp)
+  target_include_directories(chengyin-dictionary-validate PRIVATE "${CHENGYIN_ROOT}/include")
+  target_link_libraries(chengyin-dictionary-validate PRIVATE "${CHENGYIN_RUST_LIBRARY}" Threads::Threads ${CMAKE_DL_LIBS} m)
+  install(TARGETS chengyin-dictionary-validate RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}")
+  install(PROGRAMS "${CMAKE_CURRENT_BINARY_DIR}/chengyin-dictionary" DESTINATION "${CMAKE_INSTALL_BINDIR}")
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/chengyin-dictionary-update.service" chengyin-dictionary-update.timer
+          DESTINATION lib/systemd/user)
+endif()
+
 if(BUILD_TESTING)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  if(TARGET chengyin-dictionary-validate)
+    set(_subscription_validator "$<TARGET_FILE:chengyin-dictionary-validate>")
+  endif()
+  add_test(NAME fcitx5-dictionary-subscription COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_subscription.py" ${_subscription_validator})
   add_executable(chengyin-fcitx5-test test_engine.cpp)
   target_link_libraries(chengyin-fcitx5-test PRIVATE chengyin-engine)
   target_compile_options(chengyin-fcitx5-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)

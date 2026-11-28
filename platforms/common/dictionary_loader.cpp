@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <fcntl.h>
+#include <glib.h>
 #include <iterator>
 #include <stdexcept>
 #include <sys/stat.h>
@@ -168,11 +169,42 @@ size_t enabledCount(const std::vector<DictionarySource> &entries) {
     return static_cast<size_t>(std::count_if(entries.begin(), entries.end(),
                                              [](const DictionarySource &entry) { return entry.enabled; }));
 }
+
+bool matchesSha256(const std::string &bytes, const std::string &digest) {
+    auto *actual = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+        reinterpret_cast<const guchar *>(bytes.data()), bytes.size());
+    const bool matches = actual && digest == actual;
+    g_free(actual);
+    return matches;
+}
 } // namespace
 
 DictionaryLoader::DictionaryLoader(Publish publish, PreferredBase preferredBase)
     : publish_(std::move(publish)), preferredBase_(std::move(preferredBase)), worker_([this] { run(); }) {}
 DictionaryLoader::~DictionaryLoader() { stop(); }
+
+DictionaryPtr DictionaryLoader::packagedBase(const std::string &tsv, const std::string &binary,
+                                             const std::string &digest) {
+    const std::atomic<bool> stopping{false};
+    const std::atomic<uint64_t> generation{0};
+    for (const bool compiled : {true, false}) {
+        try {
+            const auto input = readBytes(compiled ? binary : tsv, stopping, generation, 0);
+            if (compiled && !matchesSha256(input.bytes, digest)) { continue; }
+            const auto *data = reinterpret_cast<const uint8_t *>(input.bytes.data());
+            Owned base(compiled ? chengyin_dictionary_new_binary(data, input.bytes.size())
+                                : chengyin_dictionary_new_tsv(data, input.bytes.size()));
+            if (!base.get()) { continue; }
+            auto snapshot = std::make_shared<DictionarySnapshot>(nullptr, tsv,
+                    std::vector<DictionarySource>{}, 0, chengyin_dictionary_entry_count(base.get()));
+            snapshot->dictionary.reset(base.release());
+            return snapshot;
+        } catch (const ReadError &) {
+            // A missing/corrupt compiled file does not invalidate the packaged TSV.
+        }
+    }
+    return {};
+}
 
 void DictionaryLoader::stop() {
     {
@@ -208,17 +240,19 @@ DictionaryPtr DictionaryLoader::load(const Request &request) {
     if (request.path.empty()) {
         base = Owned(chengyin_dictionary_new_demo());
     } else {
-        const auto loadBase = [&](const std::string &path) {
+        const auto loadBase = [&](const std::string &path, const std::string &digest = {}) {
             const auto read = readBytes(path, stopping_, latest_, request.generation);
             if (read.cancelled) { return Owned{}; }
+            if (!digest.empty() && !matchesSha256(read.bytes, digest)) { return Owned{}; }
             return Owned(chengyin_dictionary_new_tsv(reinterpret_cast<const uint8_t *>(read.bytes.data()),
                                                      read.bytes.size()));
         };
-        const auto preferred = preferredBase_ ? preferredBase_(request.path) : std::string{};
-        if (!preferred.empty()) {
-            // A data package can be absent, partially upgraded or incompatible.
-            // The bundled base remains usable in all three cases.
-            try { base = loadBase(preferred); } catch (const ReadError &) {}
+        if (preferredBase_) {
+            for (const auto &entry : preferredBase_(request.path)) {
+                if (stopping_.load() || latest_.load() != request.generation) { return {}; }
+                try { base = loadBase(entry.path, entry.sha256); } catch (const ReadError &) {}
+                if (base.get()) { break; }
+            }
         }
         if (stopping_.load() || latest_.load() != request.generation) { return {}; }
         try {

@@ -4,7 +4,7 @@
 from pathlib import Path
 import sys
 
-toolkit, directory = sys.argv[1:]
+toolkit, directory, backend = sys.argv[1:]
 output = Path(directory)
 title = f"Chengyin {toolkit} editor"
 
@@ -23,6 +23,10 @@ if toolkit == "GTK3":
     from gi.repository import Gdk, Gtk
 
     window = Gtk.Window(title=title)
+    display_type = window.get_display().__gtype__.name
+    observe("backend", display_type)
+    if display_type != {"x11": "GdkX11Display", "wayland": "GdkWaylandDisplay"}[backend]:
+        raise RuntimeError(f"Unexpected GTK display {display_type}")
     entry = Gtk.Entry()
     entry.connect("changed", lambda field: observe("text", field.get_text()))
     entry.connect("preedit-changed", lambda _field, text: observe("preedit", text))
@@ -57,6 +61,9 @@ elif toolkit == "Qt5":
             super().inputMethodEvent(event)
 
     app = QApplication([title])
+    observe("backend", app.platformName())
+    if app.platformName() != {"x11": "xcb", "wayland": "wayland"}[backend]:
+        raise RuntimeError(f"Unexpected Qt platform {app.platformName()}")
     entry = Editor()
     entry.setWindowTitle(title)
     entry.textChanged.connect(lambda text: observe("text", text))

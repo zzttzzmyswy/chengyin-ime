@@ -59,6 +59,7 @@ def refresh(check):
             print(f'{source}: current {old}')
             continue
         print(f'{source}: https://github.com/{repository}/compare/{old}...{latest}')
+        changed = False
         for name, expected in record['files'].items():
             raw = fetch(source, repository, latest, name)
             actual = fingerprint(raw)
@@ -67,8 +68,12 @@ def refresh(check):
             if name in ('LICENSE', 'README.md'):
                 raise ValueError(f'{source}/{name} changed at {latest}; review licensing and provenance before updating')
             record['files'][name] = actual
+            changed = True
             pending[directory / name] = raw
             print(f'  {name}: {expected["bytes"]} -> {actual["bytes"]} bytes, sha256={actual["sha256"]}')
+        if not changed:
+            print(f'{source}: approved files unchanged; retaining {old}')
+            continue
         record[field] = latest
         pending[metadata] = (json.dumps(record, ensure_ascii=False, indent=2) + '\n').encode()
     if pending and not check:

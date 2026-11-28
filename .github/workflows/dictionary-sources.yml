@@ -44,7 +44,7 @@ jobs:
           if-no-files-found: error
 
   reproduce:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'automation/dictionary-'))
     strategy:
       matrix:
         os: [ubuntu-24.04, windows-2022]
@@ -58,6 +58,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Prevent reuse of an existing revision for different data
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          if git cat-file -e "$BASE_SHA:data/dictionary-release.json"; then
+            git show "$BASE_SHA:data/dictionary-release.json" > "$RUNNER_TEMP/base-dictionary.json"
+            python scripts/dictionary_release.py --against "$RUNNER_TEMP/base-dictionary.json"
+          fi
       - name: Rebuild offline from pinned bytes
         run: |
           python scripts/test_dictionary_sources.py
@@ -82,6 +92,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      actions: write
     concurrency: dictionary-source-proposal
     defaults:
       run:
@@ -143,8 +154,9 @@ jobs:
           git add -- data/sources data/syllables.txt data/daily.tsv data/daily.mswydict data/eval/first_page.txt data/dictionary-release.json data/dictionary-notices.txt
           fingerprint=$(git diff --cached --binary | sha256sum | cut -c1-20)
           branch="automation/dictionary-$fingerprint"
-          if [[ -n $(gh pr list --state all --head "$branch" --json number --jq '.[0].number // empty') ]]; then
-            echo 'A proposal for these exact changes already exists.'
+          state=$(gh pr list --state all --head "$branch" --json state --jq '.[0].state // empty')
+          if [[ "$state" == CLOSED || "$state" == MERGED ]]; then
+            echo 'This exact proposal has already been resolved.'
             exit 0
           fi
           if ! git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
@@ -166,4 +178,13 @@ jobs:
             wc -l "$RUNNER_TEMP/review/"quality-*.diff
             echo '~~~'
           } > "$RUNNER_TEMP/body.md"
-          gh pr create --draft --base "$DEFAULT_BRANCH" --head "$branch" --title '更新官方词库固定来源' --body-file "$RUNNER_TEMP/body.md"
+          if [[ "$state" != OPEN ]]; then
+            gh pr create --draft --base "$DEFAULT_BRANCH" --head "$branch" --title '更新官方词库固定来源' --body-file "$RUNNER_TEMP/body.md"
+          fi
+          # A PR created with GITHUB_TOKEN may not trigger PR workflows. Dispatch
+          # the read-only tests on its immutable head; never publish from this ref.
+          sha=$(git ls-remote --exit-code --heads origin "refs/heads/$branch" | cut -f1)
+          for workflow in ci.yml dictionary-sources.yml; do
+            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$sha&per_page=1" --jq .total_count)
+            if [[ "$count" == 0 ]]; then gh workflow run "$workflow" --ref "$branch"; fi
+          done

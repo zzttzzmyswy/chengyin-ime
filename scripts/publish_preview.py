@@ -150,8 +150,15 @@ def publish(needs_assets):
             notes = (f"{marker}\nWindows x64 安装器、Ubuntu 24.04 amd64 和 Arch x86_64 软件包来自"
                      f"[同一次通过的 CI](https://github.com/{repo}/actions/runs/{run_id})。"
                      "下载后可用 SHA256SUMS 核对文件。")
+            changelog = Path("platforms/windows/CHANGELOG.md").read_text(encoding="utf-8")
+            section = re.search(r"^## " + re.escape(version.tag) + r"[^\n]*\n(.*?)(?=^## |\Z)",
+                                changelog, re.MULTILINE | re.DOTALL)
+            if section:
+                notes += "\n\n" + section.group(1).strip()
+            notes_file = dest / "preview-notes.md"
+            notes_file.write_text(notes, encoding="utf-8")
             subprocess.run(["gh", "release", "create", tag, "--draft", "--prerelease", "--latest=false",
-                            "--target", sha, "--title", f"澄音输入法 {tag}", "--notes", notes], check=True)
+                            "--target", sha, "--title", f"澄音输入法 {tag}", "--notes-file", str(notes_file)], check=True)
             release = find_release(repo, tag)
         if not release or not release["draft"] or release["target_commitish"] != sha:
             raise ValueError("Cannot identify the draft for this commit")

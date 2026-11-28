@@ -19,7 +19,7 @@ public:
                                                          chengyin::Engine::DefaultProfilePath(),
                                                          chengyin::LearningRetryPolicy{},
                                                          &instance->userInterfaceManager());
-        engine->reloadConfig();
+        engine->initializeConfig(CHENGYIN_PACKAGED_BINARY_PATH);
         return engine.release();
     }
 };

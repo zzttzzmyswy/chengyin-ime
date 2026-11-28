@@ -152,6 +152,12 @@ jobs:
           sudo apt-get remove -y fcitx5-chengyin
           sha256sum -c "$repo/personal.sha256"
       - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: linux-toolkit-diagnostics
+          path: ${{ runner.temp }}/chengyin-toolkit.*/**/*.log
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
         with:
           name: chengyin-ubuntu-24.04-amd64-preview
           path: build/packages/*.deb

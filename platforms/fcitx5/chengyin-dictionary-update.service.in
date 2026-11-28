@@ -1,0 +1,8 @@
+[Unit]
+Description=Check the subscribed Chengyin official dictionary
+
+[Service]
+Type=oneshot
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/chengyin-dictionary check
+NoNewPrivileges=yes
+UMask=0077

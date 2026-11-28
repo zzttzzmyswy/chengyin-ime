@@ -66,6 +66,7 @@ int main() {
     assert(::setenv("XDG_CONFIG_HOME", (directory.path + "/config").c_str(), 1) == 0);
     assert(::setenv("FCITX_CONFIG_HOME", (directory.path + "/config/fcitx5").c_str(), 1) == 0);
     assert(::setenv("XDG_DATA_HOME", (directory.path + "/data").c_str(), 1) == 0);
+    assert(::setenv("XDG_CACHE_HOME", (directory.path + "/cache").c_str(), 1) == 0);
 
     const auto full = directory.path + "/full.tsv";
     const auto custom = directory.path + "/custom.tsv";
@@ -76,6 +77,8 @@ int main() {
     const std::string shipped = CHENGYIN_TEST_DICTIONARY;
     assert(!shipped.empty());
     std::filesystem::copy_file(shipped, full);
+    const auto compiled = directory.path + "/full.mswydict";
+    std::filesystem::copy_file(std::filesystem::path(shipped).replace_extension(".mswydict"), compiled);
     writeFile(custom, "peng'you\t朋友朋友\t900\n");
     const auto configFile = directory.path + "/config/fcitx5/conf/chengyin.conf";
 
@@ -126,7 +129,12 @@ int main() {
     steps.push_back([&] {
         // The addon factory runs reloadConfig on a profile that has never saved a
         // configuration: the packaged lexicon must be adopted, not the demo.
-        engine.reloadConfig();
+        engine.initializeConfig(compiled);
+        assert(engine.reloadState() == chengyin::Engine::ReloadState::Ready);
+        assert(engine.dictionaryRequests() == 1 && engine.loadedRequest() == 1);
+        type("weixin");
+        assert(a.inputPanel().candidateList()->candidate(0).text().toString() == "微信");
+        escape();
     });
     steps.push_back([&] {
         assert(engine.reloadState() == chengyin::Engine::ReloadState::Ready);
@@ -212,6 +220,61 @@ int main() {
         engine.reloadConfig();
     });
     steps.push_back([&] { assert(fullLexiconLoaded()); });
+    const std::string userTsv = "peng'you\t友鹏\t900\n";
+    const std::string digest = "d2861b07fafaac9a5c7fda7e261eb55f174df75963d0dae69446c2e7897145a4";
+    const auto stateDir = directory.path + "/config/chengyin/dictionary-subscription";
+    const auto cacheDir = directory.path + "/cache/chengyin/official/r100002-" + digest;
+    const auto activate = [&] {
+        writeFile(stateDir + "/new", "1 100002 100002 " + digest + "\n");
+        std::filesystem::rename(stateDir + "/new", stateDir + "/state");
+    };
+    steps.push_back([&] {
+        std::filesystem::create_directories(stateDir);
+        std::filesystem::create_directories(cacheDir);
+        writeFile(cacheDir + "/daily.tsv", userTsv);
+        writeFile(officialDir + "/revision", "100001\n");
+        chengyin::DictionaryEntryConfig attached;
+        attached.name.setValue("fixture");
+        attached.path.setValue(custom);
+        chengyin::EngineConfig withAttachment(full);
+        withAttachment.dictionaries.setValue({attached});
+        fcitx::RawConfig config;
+        withAttachment.save(config);
+        engine.setConfig(config);
+    });
+    steps.push_back([&] {
+        type("peng");
+        activate();
+        engine.checkDictionarySubscription();
+    });
+    steps.push_back([&] {
+        type("you");
+        assert(has("友朋") && !has("友鹏"));  // composition holds the previous snapshot
+        escape();
+        type("pengyou");
+        assert(has("友鹏") && has("朋友朋友") && !has("友朋"));
+        escape();
+        writeFile(officialDir + "/revision", "100002\n");
+        engine.checkDictionarySubscription();
+    });
+    steps.push_back([&] {
+        type("pengyou");
+        assert(has("友朋") && !has("友鹏"));  // system wins a tie
+        escape();
+        configure(custom);
+    });
+    steps.push_back([&] {
+        writeFile(officialDir + "/revision", "100001\n");
+        engine.checkDictionarySubscription();
+        type("pengyou");
+        assert(has("朋友朋友") && !has("友鹏"));  // explicit path remains selected
+        escape();
+        std::filesystem::remove(configFile);
+        writeFile(stateDir + "/state", "0 0 0 -\n");
+        writeFile(officialDir + "/revision", "0\n");
+        engine.reloadConfig();
+    });
+    steps.push_back([&] { assert(fullLexiconLoaded()); });
     // A packaged lexicon missing from disk is the fresh-install failure mode: the
     // error must be observable and input must stay usable on the demo.
     fcitx::InputContextManager brokenManager;
@@ -251,5 +314,58 @@ int main() {
         });
     loop.exec();
     assert(step == steps.size());
+    // A partial package upgrade with an unreadable snapshot can still start on
+    // the full TSV. A valid snapshot can initialize without parsing the TSV.
+    writeFile(directory.path + "/bad.mswydict", "invalid binary");
+    const auto fallback = chengyin::DictionaryLoader::packagedBase(custom, directory.path + "/bad.mswydict",
+                                                                 CHENGYIN_PACKAGED_BINARY_SHA256);
+    assert(fallback && fallback->baseCount == 1 && fallback->path == custom);
+    assert(!chengyin::DictionaryLoader::packagedBase(missing, compiled, std::string(64, '0')));
+    const auto binaryOnly = chengyin::DictionaryLoader::packagedBase(missing, compiled, CHENGYIN_PACKAGED_BINARY_SHA256);
+    assert(binaryOnly && binaryOnly->baseCount == engine.baseEntryCount());
+
+    // A valid-looking modified cache must fail its byte digest even on cold
+    // start, when there is no earlier user snapshot to fall back to.
+    activate();
+    writeFile(cacheDir + "/daily.tsv", "peng'you\t篡改\t900\n");
+    writeFile(officialDir + "/revision", "100001\n");
+    {
+        fcitx::InputContextManager coldManager;
+        fcitx::EventLoop coldLoop;
+        chengyin::Engine cold(coldManager, coldLoop, full);
+        cold.initializeConfig(compiled);
+        Context coldContext(coldManager);
+        bool checked = false;
+        auto coldTimer = coldLoop.addTimeEvent(CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC), 0,
+            [&](fcitx::EventSourceTime *source, uint64_t) {
+                if (cold.reloadState() == chengyin::Engine::ReloadState::Loading) {
+                    source->setNextInterval(1000);
+                    source->setOneShot();
+                    return true;
+                }
+                assert(cold.reloadState() == chengyin::Engine::ReloadState::Ready);
+                for (char key : std::string("pengyou")) {
+                    fcitx::KeyEvent event(&coldContext, fcitx::Key(static_cast<fcitx::KeySym>(key)));
+                    cold.keyEvent(entry, event);
+                }
+                assert(coldContext.inputPanel().candidateList()->candidate(0).text().toString() == "友朋");
+                checked = true;
+                coldLoop.exit();
+                return true;
+            });
+        coldLoop.exec();
+        assert(checked);
+    }
+
+    // A saved, explicit custom or empty path must never activate this binary.
+    for (const auto &requested : {custom, std::string{}}) {
+        writeFile(configFile, "DictionaryPath=" + requested + "\n");
+        fcitx::InputContextManager customManager;
+        fcitx::EventLoop customLoop;
+        chengyin::Engine customEngine(customManager, customLoop, full);
+        customEngine.initializeConfig(compiled);
+        assert(customEngine.reloadState() == chengyin::Engine::ReloadState::Loading);
+        assert(customEngine.loadedRequest() == 0);
+    }
     std::cout << "Fcitx5 packaged default dictionary test passed (" << steps.size() << " stages)\n";
 }

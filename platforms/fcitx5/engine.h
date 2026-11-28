@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <fcitx-utils/event.h>
 #include <fcitx-utils/eventdispatcher.h>
 #include <fcitx/action.h>
 #include <fcitx/inputcontextmanager.h>
@@ -152,9 +153,11 @@ public:
                     LearningRetryPolicy policy = {}, fcitx::UserInterfaceManager *uiManager = nullptr);
     ~Engine() override;
     void reloadConfig() override;
+    void initializeConfig(const std::string &packagedBinary);
     const fcitx::Configuration *getConfig() const override { return &config_; }
     void setConfig(const fcitx::RawConfig &config) override;
     ReloadState reloadState() const { return reloadState_; }
+    void checkDictionarySubscription();
     const std::string &dictionaryError() const { return dictionaryError_; }
     // The attached list the lexicon actually in use was built from, disabled entries
     // included, and the two row counts that describe it: the base lexicon alone and
@@ -324,6 +327,8 @@ private:
     // list so a damaged stored file is known before the first key arrives.
     std::string profileWarning_;
     fcitx::EventDispatcher dispatcher_;
+    std::unique_ptr<fcitx::EventSourceTime> subscriptionTimer_;
+    std::string subscriptionMarker_;
     std::unique_ptr<DictionaryLoader> loader_;
     fcitx::FactoryFor<State> factory_;
 };

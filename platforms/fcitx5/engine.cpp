@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <sstream>
 #include <fcntl.h>
 #include <stdexcept>
 #include <string>
@@ -276,26 +277,67 @@ uint32_t mapKey(fcitx::KeySym sym) {
 // Called on the dictionary worker. Only the packaged default has a sibling
 // independently versioned dictionary. Its TSV is validated by the regular
 // base loader; custom paths, the demo, and attached entries keep their meaning.
-static std::string newerOfficialBase(const std::string &requested, const std::string &bundled) {
-    if (bundled.empty() || requested != bundled) { return {}; }
-    const auto directory = std::filesystem::path(bundled).parent_path() / "official";
-    const int fd = ::open((directory / "revision").c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+static std::string readMarker(const std::filesystem::path &path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) { return {}; }
     struct stat info {};
-    std::array<char, 21> marker{}; // uint64_t decimal + newline
+    std::array<char, 160> marker{};
     const bool regular = ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
                          info.st_size >= 2 && static_cast<uint64_t>(info.st_size) <= marker.size();
     const auto n = regular ? ::read(fd, marker.data(), marker.size()) : -1;
     ::close(fd);
     if (n < 2 || n != info.st_size || marker[n - 1] != '\n') { return {}; }
-    uint64_t revision = 0;
-    const auto end = marker.data() + n - 1;
-    const auto parsed = std::from_chars(marker.data(), end, revision);
-    if (parsed.ec != std::errc{} || parsed.ptr != end || revision > INT32_MAX ||
-        revision <= CHENGYIN_BUNDLED_DICTIONARY_REVISION) {
-        return {};
+    return {marker.data(), static_cast<size_t>(n - 1)};
+}
+
+static std::filesystem::path xdgDirectory(const char *variable, const char *fallback) {
+    const char *value = std::getenv(variable);
+    if (value && *value == '/') { return value; }
+    const char *home = std::getenv("HOME");
+    return home && *home == '/' ? std::filesystem::path(home) / fallback : std::filesystem::path{};
+}
+
+static std::string subscriptionState() {
+    const auto root = xdgDirectory("XDG_CONFIG_HOME", ".config");
+    return root.empty() ? std::string{} : readMarker(root / "chengyin/dictionary-subscription/state");
+}
+
+static std::string subscriptionMarker(const std::string &bundled) {
+    // Atomic replacement can repair damaged bytes at the same revision.
+    const auto version = [](const std::filesystem::path &path) {
+        struct stat status {};
+        return ::lstat(path.c_str(), &status) == 0 ? std::to_string(status.st_ino) + ":" +
+            std::to_string(status.st_mtim.tv_sec) + ":" + std::to_string(status.st_mtim.tv_nsec) : std::string{};
+    };
+    const auto root = xdgDirectory("XDG_CONFIG_HOME", ".config");
+    return (root.empty() ? std::string{} : version(root / "chengyin/dictionary-subscription/state")) + "/" +
+        version(std::filesystem::path(bundled).parent_path() / "official/revision");
+}
+
+static std::vector<DictionaryLoader::Alternative> officialBases(const std::string &requested, const std::string &bundled) {
+    if (bundled.empty() || requested != bundled) { return {}; }
+    const auto directory = std::filesystem::path(bundled).parent_path() / "official";
+    const auto marker = readMarker(directory / "revision");
+    uint32_t system = 0;
+    const auto parsed = std::from_chars(marker.data(), marker.data() + marker.size(), system);
+    if (parsed.ec != std::errc{} || parsed.ptr != marker.data() + marker.size() || system > INT32_MAX) { system = 0; }
+    std::vector<DictionaryLoader::Alternative> choices;
+    std::istringstream index(subscriptionState());
+    std::string digest, extra;
+    uint32_t enabled = 0, high = 0, active = 0;
+    if ((index >> enabled >> high >> active >> digest) && !(index >> extra) && enabled == 1 && high <= INT32_MAX &&
+        active <= high && active > CHENGYIN_BUNDLED_DICTIONARY_REVISION &&
+        digest.size() == 64 && digest.find_first_not_of("0123456789abcdef") == std::string::npos) {
+        const auto root = xdgDirectory("XDG_CACHE_HOME", ".cache");
+        if (!root.empty()) {
+            choices.push_back({(root / "chengyin/official" / ("r" + std::to_string(active) + "-" + digest) / "daily.tsv").string(), digest});
+        }
     }
-    return (directory / "daily.tsv").string();
+    if (system > CHENGYIN_BUNDLED_DICTIONARY_REVISION) {
+        DictionaryLoader::Alternative packaged{(directory / "daily.tsv").string(), {}};
+        choices.insert(system >= active ? choices.begin() : choices.end(), std::move(packaged));
+    }
+    return choices;
 }
 
 std::string Engine::DefaultProfilePath() {
@@ -354,16 +396,42 @@ Engine::Engine(fcitx::InputContextManager &manager, fcitx::EventLoop &loop, std:
             loaded(request, std::move(dictionary), std::move(error));
         });
     }, [bundled = config_.dictionaryPath.defaultValue()](const std::string &path) {
-        return newerOfficialBase(path, bundled);
+        return officialBases(path, bundled);
     });
+    if (!config_.dictionaryPath.defaultValue().empty()) {
+        subscriptionMarker_ = subscriptionMarker(config_.dictionaryPath.defaultValue());
+        constexpr uint64_t interval = 30 * 1000000;
+        subscriptionTimer_ = loop.addTimeEvent(CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + interval, 0,
+            [this](fcitx::EventSourceTime *source, uint64_t) {
+                checkDictionarySubscription();
+                source->setNextInterval(30 * 1000000);
+                source->setOneShot();
+                return true;
+            });
+    }
+}
+
+void Engine::checkDictionarySubscription() {
+    if (reloadState_ == ReloadState::Loading) { return; }
+    const auto marker = subscriptionMarker(config_.dictionaryPath.defaultValue());
+    if (marker == subscriptionMarker_) { return; }
+    subscriptionMarker_ = marker;
+    if (!dictionary_->path.empty() && dictionary_->path == config_.dictionaryPath.defaultValue()) {
+        loadDictionary(dictionary_->path, dictionary_->entries, false);
+    }
 }
 
 Engine::~Engine() {
+    subscriptionTimer_.reset();
     loader_->stop(); // no more callbacks can be scheduled after the join
     dispatcher_.detach(); // queued callbacks are discarded when dispatcher is destroyed
 }
 
 void Engine::reloadConfig() {
+    initializeConfig({});
+}
+
+void Engine::initializeConfig(const std::string &packagedBinary) {
     // Seed with this build's packaged lexicon, so a profile that never saved a
     // configuration keeps it instead of resolving to the empty (demo) default.
     EngineConfig config(config_.dictionaryPath.defaultValue());
@@ -388,7 +456,21 @@ void Engine::reloadConfig() {
     // disk profile, ordinary configuration reload keeps pending learning.
     adoptReloadedProfile();
     if (adoptSettings()) { synchronizeAll(); }
-    loadDictionary(*config.dictionaryPath, config.dictionarySources(), false);
+    const auto &path = *config.dictionaryPath;
+    auto entries = config.dictionarySources();
+    if (!request_ && !packagedBinary.empty() && path == config_.dictionaryPath.defaultValue() && !path.empty()) {
+        const auto start = fcitx::now(CLOCK_MONOTONIC);
+        if (auto base = DictionaryLoader::packagedBase(path, packagedBinary, CHENGYIN_PACKAGED_BINARY_SHA256)) {
+            ++request_;
+            loaded(request_, std::move(base), {});
+            FCITX_INFO() << "Chengyin packaged dictionary ready: " << mergedEntryCount() << " entries in "
+                         << fcitx::now(CLOCK_MONOTONIC) - start << " us";
+            // A plain packaged installation is fully ready; avoid parsing its
+            // TSV a second time. Official updates and addons stay on the worker.
+            if (entries.empty() && officialBases(path, path).empty()) { return; }
+        }
+    }
+    loadDictionary(path, std::move(entries), false);
 }
 
 void Engine::setConfig(const fcitx::RawConfig &config) {

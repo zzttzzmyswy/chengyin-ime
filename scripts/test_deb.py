@@ -8,6 +8,7 @@ Run with fakeroot on an unprivileged host, so dpkg can simulate file ownership.
 """
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -23,6 +24,11 @@ BASE_FILES = {
 }
 LEXICON_FILES = {
     "usr/share/chengyin/daily.tsv",
+    "usr/share/chengyin/daily.mswydict",
+    "usr/bin/chengyin-dictionary",
+    "usr/libexec/chengyin-dictionary-validate",
+    "usr/lib/systemd/user/chengyin-dictionary-update.service",
+    "usr/lib/systemd/user/chengyin-dictionary-update.timer",
     "usr/share/chengyin/DICTIONARY.md",
 } | {
     f"usr/share/chengyin/licenses/{filename}"
@@ -74,9 +80,21 @@ def test_package(package, require_full_lexicon=False, previous=None):
         assert paths == BASE_FILES | modules | (LEXICON_FILES if includes_lexicon else set()), paths
         assert includes_lexicon or not require_full_lexicon, "daily vocabulary is missing"
         if includes_lexicon:
-            assert (extracted / "usr/share/chengyin/daily.tsv").read_bytes() == (
-                Path(__file__).resolve().parents[1] / "data/daily.tsv"
-            ).read_bytes()
+            for name in ("daily.tsv", "daily.mswydict"):
+                assert (extracted / "usr/share/chengyin" / name).read_bytes() == (
+                    Path(__file__).resolve().parents[1] / "data" / name
+                ).read_bytes()
+            assert "python3" in metadata and "ca-certificates" in metadata
+            cli = extracted / "usr/bin/chengyin-dictionary"
+            validator = extracted / "usr/libexec/chengyin-dictionary-validate"
+            assert os.access(cli, os.X_OK) and os.access(validator, os.X_OK)
+            # Hide systemctl and give the fixture a dedicated config/cache.
+            env = dict(os.environ, PATH=str(work / "no-programs"), XDG_CONFIG_HOME=str(work / "config"),
+                       XDG_CACHE_HOME=str(work / "cache"))
+            for arguments in (["check"], ["enable", "--manual"], ["status"], ["rollback"], ["disable"], ["check"]):
+                subprocess.run([str(cli), *arguments], env=env, check=True)
+            assert not (work / "cache").exists()
+            assert (work / "config/chengyin/dictionary-subscription/state").read_text() == "0 0 0 -\n"
         version = run(["dpkg-deb", "--field", str(package), "Version"]).strip()
         if require_full_lexicon:
             assert version == load_version().deb_version

@@ -25,11 +25,10 @@ license=('GPL-3.0-or-later' 'Apache-2.0' 'MIT')
 # Runtime links come from the built module: libFcitx5{Core,Config,Utils} belongs
 # to fcitx5, libstdc++/libgcc_s to gcc-libs, and libc/libm to glibc. The Rust
 # core is linked statically, so no separate chengyin shared library is required.
-depends=('fcitx5' 'gcc-libs' 'glibc')
-# python is used in prepare() to re-derive pkgver from the single version source.
-# glib2 (gio) builds the D-Bus end-to-end test client; dbus supplies the private
-# session bus that test runs on.
-makedepends=('cargo' 'cmake' 'python' 'glib2')
+depends=('fcitx5' 'gcc-libs' 'glibc' 'glib2' 'python' 'ca-certificates')
+optdepends=('systemd: daily user timer for opt-in dictionary subscriptions')
+# The updater uses Python and the addon uses GLib to verify cached data.
+makedepends=('cargo' 'cmake')
 checkdepends=('dbus')
 options=('!debug')
 # Pin the reviewed preview38 candidate even before its release tag exists.

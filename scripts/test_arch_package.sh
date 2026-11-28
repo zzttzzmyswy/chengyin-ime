@@ -73,9 +73,22 @@ grep -Fx $'wei\x27xin\t微信\t288' "$dict"
 pacman -Qkk "$name"
 for path in /usr/lib/fcitx5/chengyin.so /usr/share/fcitx5/addon/chengyin.conf \
             /usr/share/fcitx5/inputmethod/chengyin.conf /usr/share/doc/"$name"/README.arch \
-            /usr/share/chengyin/licenses/LICENSE.rime-pinyin-simp; do
+            /usr/share/chengyin/daily.mswydict /usr/bin/chengyin-dictionary \
+            /usr/libexec/chengyin-dictionary-validate /usr/lib/systemd/user/chengyin-dictionary-update.timer \
+            /usr/lib/systemd/user/chengyin-dictionary-update.service /usr/share/chengyin/licenses/LICENSE.rime-pinyin-simp; do
   [[ -f $path && $(pacman -Qoq "$path") == "$name" ]]
 done
+export XDG_CONFIG_HOME="$home/.config" XDG_CACHE_HOME="$home/.cache"
+cli=/usr/bin/chengyin-dictionary
+"$cli" check
+[[ ! -e "$XDG_CONFIG_HOME/chengyin/dictionary-subscription" ]]
+"$cli" enable --manual
+"$cli" status
+"$cli" rollback
+PATH=/nonexistent "$cli" disable
+"$cli" check
+[[ ! -e "$XDG_CACHE_HOME/chengyin/official" ]]
+grep -Fx '0 0 0 -' "$XDG_CONFIG_HOME/chengyin/dictionary-subscription/state"
 sha256sum --check /tmp/private.sha256
 
 pacman -S --noconfirm "$name"

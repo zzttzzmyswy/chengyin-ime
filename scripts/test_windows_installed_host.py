@@ -7,6 +7,40 @@ from pathlib import Path
 import subprocess
 
 
+def type_with_installed_profile(host: Path, dll: Path) -> None:
+    # The stock Windows Server image has en-US only. Registering the COM TIP
+    # does not itself add Chinese to the signed-in runner's enabled languages.
+    # Scope the language and input-method preference to this disposable test.
+    configure = r"""
+$ErrorActionPreference = 'Stop'
+$original = Get-WinUserLanguageList
+$requested = Get-WinUserLanguageList
+$override = Get-WinDefaultInputMethodOverride
+$tip = '0804:{65C32A54-219A-4F0A-B44C-B963D7BA532F}{E4F616AA-8696-4378-9B9E-7498786A2940}'
+$chinese = $requested | Where-Object { $_.LanguageTag -in 'zh-CN','zh-Hans-CN' } | Select-Object -First 1
+if (-not $chinese) {
+    $chinese = (New-WinUserLanguageList 'zh-CN')[0]
+    $requested.Add($chinese)
+}
+if ($chinese.InputMethodTips -notcontains $tip) { $chinese.InputMethodTips.Add($tip) }
+try {
+    Set-WinUserLanguageList $requested -Force
+    Set-WinDefaultInputMethodOverride -InputTip $tip
+    Get-WinUserLanguageList | Select-Object LanguageTag,InputMethodTips | Format-List | Out-Host
+    & $env:CHENGYIN_TEST_HOST $env:CHENGYIN_TEST_DLL
+    $result = $LASTEXITCODE
+} finally {
+    Set-WinUserLanguageList $original -Force
+    if ($override -and $override.InputMethodTip) {
+        Set-WinDefaultInputMethodOverride -InputTip $override.InputMethodTip
+    } else { Set-WinDefaultInputMethodOverride }
+}
+exit $result
+"""
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", configure], check=True, timeout=120,
+                   env={**os.environ, "CHENGYIN_TEST_HOST": str(host), "CHENGYIN_TEST_DLL": str(dll)})
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
@@ -56,7 +90,7 @@ def main() -> None:
         probe = build / "Release/chengyin_probe.exe"
         try:
             run(probe, "--verify-files", installed, installed / "SHA256SUMS.txt")
-            run(build / "Release/windows_installed_host_test.exe", installed / "chengyin_tsf.dll")
+            type_with_installed_profile(build / "Release/windows_installed_host_test.exe", installed / "chengyin_tsf.dll")
             if set(profile.iterdir()) != {preferences} or preferences.read_bytes() != prefs:
                 raise RuntimeError("typing mutated isolated user data despite disabled learning")
         finally:

@@ -33,6 +33,11 @@ class UpdateTest(unittest.TestCase):
         self.enterContext(patch.object(updater.subprocess, 'check_output', return_value=self.new_head + '\tHEAD\n'))
         self.fetch = self.enterContext(patch.object(updater, 'fetch', side_effect=lambda s, r, rev, name: self.source_files[name]))
 
+    def test_unrelated_upstream_commit_keeps_the_existing_revision(self):
+        previous = self.manifest.read_bytes()
+        self.assertFalse(updater.refresh(check=False))
+        self.assertEqual(self.manifest.read_bytes(), previous)
+
     def test_check_then_update_then_repeat(self):
         self.source_files['dict.txt'] = b'changed text\n'
         self.assertTrue(updater.refresh(check=True))

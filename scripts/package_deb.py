@@ -61,6 +61,9 @@ def build(args):
             f"Package: {PACKAGE}\nArchitecture: any\nDescription: Chengyin pinyin development preview\n"
         )
         command = ["dpkg-shlibdeps", "-O", "--warnings=0", "-e" + str(modules[0])]
+        validator = stage / "usr/libexec/chengyin-dictionary-validate"
+        if validator.is_file():
+            command.append("-e" + str(validator))
         command.extend("-l" + str(path.resolve()) for path in args.library_dir)
         if args.shlibs_local:
             command.append("-L" + str(args.shlibs_local.resolve()))
@@ -80,10 +83,11 @@ def build(args):
             if (stage / "usr/share/chengyin/daily.tsv").is_file()
             else " Includes only the small demonstration vocabulary.\n"
         )
+        subscriptions = ", python3, ca-certificates" if (stage / "usr/bin/chengyin-dictionary").is_file() else ""
         (control_dir / "control").write_text(
             f"Package: {PACKAGE}\nVersion: {version}\nArchitecture: {architecture}\n"
             f"Maintainer: {args.maintainer}\nSection: utils\nPriority: optional\n"
-            f"Installed-Size: {installed_size}\nDepends: fcitx5 (>= 5.1), {match[1]}\n"
+            f"Installed-Size: {installed_size}\nDepends: fcitx5 (>= 5.1), {match[1]}{subscriptions}\n"
             "Recommends: fcitx5-config-qt\nHomepage: https://github.com/zzttzzmyswy/chengyin-ime\n"
             "Description: Chengyin full-pinyin Fcitx 5 development preview\n"
             " Shared Rust input core with background custom TSV dictionary loading.\n"
@@ -97,7 +101,9 @@ def build(args):
         for directory in [stage, *[p for p in stage.rglob("*") if p.is_dir()]]:
             directory.chmod(0o755)
         for path in files + list(control_dir.iterdir()):
-            path.chmod(0o755 if path == modules[0] else 0o644)
+            executable = path == modules[0] or path in (stage / "usr/bin/chengyin-dictionary",
+                                                        stage / "usr/libexec/chengyin-dictionary-validate")
+            path.chmod(0o755 if executable else 0o644)
         run(["dpkg-deb", "--root-owner-group", "-Zxz", "--build", str(stage), str(output)])
     print(output)
     return output

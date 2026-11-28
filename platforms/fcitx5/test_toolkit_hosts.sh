@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Called inside a private Xvfb and session bus, after a real Debian package upgrade.
 set -euo pipefail
+backend=${1:-x11}
+case "$backend" in x11|wayland) ;; *) echo "usage: $0 [x11|wayland]" >&2; exit 2 ;; esac
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/chengyin-toolkit.XXXXXX")
 export XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data" XDG_CACHE_HOME="$work/cache" XDG_RUNTIME_DIR="$work/run"
 export GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx QT_QPA_PLATFORM=xcb GDK_BACKEND=x11
@@ -9,7 +11,7 @@ export LC_ALL=C.UTF-8
 unset WAYLAND_DISPLAY
 mkdir -p "$XDG_CONFIG_HOME/fcitx5" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
-cat > "$XDG_CONFIG_HOME/fcitx5/profile" <<'PROFILE'
+cat > "$work/profile" <<'PROFILE'
 [Groups/0]
 Name=Default
 Default Layout=us
@@ -26,10 +28,10 @@ Name=chengyin
 PROFILE
 openbox >"$work/wm.log" 2>&1 &
 wm=$!
-fcitx5 -D --disable=all --enable=dbus,dbusfrontend,xcb,keyboard,chengyin >"$work/daemon.log" 2>&1 &
-daemon=$!
+daemon=
 editor=
 monitor=
+compositor=
 cleanup() {
     status=$?
     set +e
@@ -46,12 +48,24 @@ cleanup() {
     fi
     if [[ -n "$monitor" ]]; then kill "$monitor" 2>/dev/null || true; fi
     if [[ -n "$editor" ]]; then kill "$editor" 2>/dev/null || true; fi
-    kill "$daemon" "$wm" 2>/dev/null || true
+    if [[ -n "$daemon" ]]; then kill "$daemon" 2>/dev/null || true; fi
+    if [[ -n "$compositor" ]]; then kill "$compositor" 2>/dev/null || true; fi
+    kill "$wm" 2>/dev/null || true
     wait || true
     if (( status == 0 )); then rm -rf "$work"; fi
 }
 trap cleanup EXIT
-gdbus wait --session --timeout 10 org.fcitx.Fcitx5
+if [[ "$backend" == wayland ]]; then
+    # The outer X display receives XTEST events. Weston forwards those over
+    # its Wayland seat to the real client running inside its kiosk shell.
+    export WAYLAND_DISPLAY=chengyin-test-wayland
+    weston --backend=x11-backend.so --shell=kiosk-shell.so --socket="$WAYLAND_DISPLAY" \
+        --width=640 --height=480 --use-pixman --no-config --idle-time=0 >"$work/weston.log" 2>&1 &
+    compositor=$!
+    window=$(timeout 15 xdotool search --sync --onlyvisible --name 'Weston Compositor' | head -n 1)
+    timeout 10 xdotool windowactivate --sync "$window"
+    export GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland
+fi
 
 wait_field() {
     local field=$1 expected=$2
@@ -66,14 +80,23 @@ wait_field() {
 
 for toolkit in GTK3 Qt5; do
     dir="$work/$toolkit"
-    mkdir "$dir"
+    # Each toolkit is the first client of a newly started daemon, with a
+    # separate configuration, vocabulary load and empty learning file.
+    export XDG_CONFIG_HOME="$dir/config" XDG_DATA_HOME="$dir/data" XDG_CACHE_HOME="$dir/cache"
+    mkdir -p "$XDG_CONFIG_HOME/fcitx5" "$XDG_DATA_HOME"
+    cp "$work/profile" "$XDG_CONFIG_HOME/fcitx5/profile"
+    fcitx5 -D --disable=all --enable=dbus,dbusfrontend,xcb,keyboard,chengyin >"$dir/daemon.log" 2>&1 &
+    daemon=$!
+    gdbus wait --session --timeout 10 org.fcitx.Fcitx5
     dbus-monitor --session "interface='org.fcitx.Fcitx.InputContext1'" >"$dir/bus.log" 2>&1 &
     monitor=$!
-    /usr/bin/python3 platforms/fcitx5/test_toolkit_editor.py "$toolkit" "$dir" >"$dir/editor.log" 2>&1 &
+    /usr/bin/python3 platforms/fcitx5/test_toolkit_editor.py "$toolkit" "$dir" "$backend" >"$dir/editor.log" 2>&1 &
     editor=$!
-    window=$(timeout 20 xdotool search --sync --onlyvisible --name "^Chengyin $toolkit editor$")
-    timeout 10 xdotool windowactivate --sync "$window"
-    xdotool mousemove --window "$window" 30 12 click 1
+    if [[ "$backend" == x11 ]]; then
+        window=$(timeout 20 xdotool search --sync --onlyvisible --name "^Chengyin $toolkit editor$")
+        timeout 10 xdotool windowactivate --sync "$window"
+        xdotool mousemove --window "$window" 30 12 click 1
+    fi
     wait_field focus in
     # A visible, focused widget can still be waiting for its D-Bus IM context.
     # Switching the daemon at that point can address its fallback context.
@@ -93,34 +116,23 @@ for toolkit in GTK3 Qt5; do
     fcitx5-remote -s chengyin
     fcitx5-remote -o
     test "$(fcitx5-remote -n)" = chengyin
-    # The addon starts with its embedded demo while the packaged dictionary
-    # loads on a worker. A composition already started on the demo can select
-    # only a prefix. Cancel that unfinished attempt before retrying on the
-    # loaded dictionary. A wrong committed value is always a test failure.
-    for attempt in {1..8}; do
-        xdotool key --delay 60 w e i x i n
-        wait_field preedit weixin
-        wait_field text ''
-        xdotool key space
-        for _ in {1..40}; do
-            if [[ -s "$dir/text" || $(< "$dir/preedit") != weixin ]]; then break; fi
-            sleep 0.05
-        done
-        if [[ -s "$dir/text" ]]; then break; fi
-        partial=$(< "$dir/preedit")
-        if [[ -z "$partial" || "$partial" == weixin ]]; then break; fi
-        echo "$toolkit attempt $attempt selected a prefix '$partial' while loading" >&2
-        xdotool key Escape
-        wait_field preedit ''
-        wait_field text ''
-    done
+    # The very first composition after activating the packaged addon must
+    # already use its full dictionary. A temporary demo result fails here.
+    xdotool key --delay 60 w e i x i n
+    wait_field preedit weixin
+    wait_field text ''
+    xdotool key space
     wait_field text 微信
     wait_field preedit ''
-    echo "$toolkit accepted a raw key, displayed preedit weixin and committed 微信 in the focused editor"
+    echo "$toolkit ($backend) accepted a raw key, displayed preedit weixin and committed 微信 in its first composition"
     kill "$editor"
     wait "$editor" || true
     editor=
     kill "$monitor"
     wait "$monitor" || true
     monitor=
+    grep -F 'Chengyin packaged dictionary ready:' "$dir/daemon.log"
+    fcitx5-remote -e
+    wait "$daemon"
+    daemon=
 done

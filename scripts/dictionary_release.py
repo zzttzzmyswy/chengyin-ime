@@ -36,6 +36,14 @@ def describe(files):
             for name, blob in files.items()}
 
 
+def verify_transition(previous, candidate):
+    previous_data = {k: v for k, v in previous.items() if k != "revision"}
+    candidate_data = {k: v for k, v in candidate.items() if k != "revision"}
+    expected = previous["revision"] + int(previous_data != candidate_data)
+    if candidate["revision"] != expected:
+        raise ValueError(f"Expected revision {expected} relative to the base branch, got {candidate['revision']}")
+
+
 def update_manifest(refresh):
     files = artifacts()
     old = json.loads(MANIFEST.read_text(encoding="utf-8")) if MANIFEST.exists() else {}
@@ -111,12 +119,15 @@ def deb_package(out, revision, files):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--refresh", action="store_true")
+    parser.add_argument("--against", type=Path, help="verify revision ordering against the base commit's manifest")
     parser.add_argument("--output", type=Path, help="write verified release payloads")
     parser.add_argument("--deb", action="store_true", help="also build the data-only Debian package")
     args = parser.parse_args()
     if args.deb and not args.output:
         parser.error("--deb requires --output")
     manifest, files = update_manifest(args.refresh)
+    if args.against:
+        verify_transition(json.loads(args.against.read_bytes()), manifest)
     if args.output:
         out = args.output
         out.mkdir(parents=True, exist_ok=True)

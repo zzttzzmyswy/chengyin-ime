@@ -184,15 +184,41 @@ int wmain(int argc, wchar_t **argv) try {
         LANGID language{};
         check(languages->GetCurrentLanguage(&language), "read current input language");
         std::printf("Initial input language=%04x; target=%04x\n", static_cast<unsigned>(language), static_cast<unsigned>(kLanguage));
-        if (language != kLanguage) check(languages->ChangeCurrentLanguage(kLanguage), "switch runner to zh-CN");
+        if (language != kLanguage) {
+            const auto queued = host.profiles->ActivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, kLanguage, kService, kProfile,
+                nullptr, TF_IPPMF_FORPROCESS | TF_IPPMF_ENABLEPROFILE | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE);
+            const auto changed = languages->ChangeCurrentLanguage(kLanguage);
+            host.dispatch(200);
+            check(languages->GetCurrentLanguage(&language), "read language after switching");
+            std::printf("Activate on language switch=%08lx ChangeCurrentLanguage=%08lx resulting language=%04x\n",
+                        static_cast<unsigned long>(queued), static_cast<unsigned long>(changed), static_cast<unsigned>(language));
+            if (language != kLanguage) {
+                // Select the installed Chinese layout for this foreground host
+                // before requiring immediate activation of its specific TIP.
+                std::array<HKL, 128> layouts{};
+                const auto count = GetKeyboardLayoutList(static_cast<int>(layouts.size()), layouts.data());
+                HKL chinese = nullptr;
+                for (int i = 0; i < count; ++i)
+                    if (LOWORD(reinterpret_cast<ULONG_PTR>(layouts[i])) == kLanguage) { chinese = layouts[i]; break; }
+                if (!chinese) chinese = LoadKeyboardLayoutW(L"00000804", KLF_ACTIVATE);
+                if (chinese) {
+                    ActivateKeyboardLayout(chinese, 0);
+                    SendMessageW(host.window, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(chinese));
+                    host.dispatch(200);
+                }
+                std::printf("Loaded layouts=%d selected zh-CN HKL=%p active HKL=%p\n", count, static_cast<void *>(chinese),
+                            static_cast<void *>(GetKeyboardLayout(0)));
+            }
+        }
         check(host.profiles->ActivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, kLanguage, kService, kProfile, nullptr,
-                                              TF_IPPMF_FORPROCESS), "activate installed keyboard profile");
+                                              TF_IPPMF_FORPROCESS | TF_IPPMF_ENABLEPROFILE), "activate installed keyboard profile");
         host.dispatch(400);
         TF_INPUTPROCESSORPROFILE active{};
         check(host.profiles->GetActiveProfile(GUID_TFCAT_TIP_KEYBOARD, &active), "read active keyboard profile");
         std::printf("Active input language=%04x CLSID.Data1=%08lx profile.Data1=%08lx\n", static_cast<unsigned>(active.langid),
                     active.clsid.Data1, active.guidProfile.Data1);
-        require(active.clsid == kService && active.guidProfile == kProfile, "wrong installed profile active");
+        require(active.langid == kLanguage && active.clsid == kService && active.guidProfile == kProfile,
+                "wrong installed profile active");
         host.test(edit, "Edit", systemInput);
         std::array<wchar_t, 32768> modulePath{};
         HMODULE loaded = GetModuleHandleW(L"chengyin_tsf.dll");

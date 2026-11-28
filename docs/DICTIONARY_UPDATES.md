@@ -12,6 +12,20 @@ preview38 内置 r2，空白学习档案输入 `weixin` 或 `wei'xin` 即可首�
 
 使用发行包的默认词库时，可从对应的 GitHub Releases 数据版本安装 `chengyin-dictionary_<修订>-1_all.deb` 或 `chengyin-dictionary-<修订>-1-any.pkg.tar.zst`，Arch 也提供同版 PKGBUILD。安装后使用 `fcitx5-remote -r` 重载，或下次启动 Fcitx 生效。程序比较独立包和内置版的修订号，校验 TSV，并保留正在使用的快照。可用包管理器降级或移除独立数据包回到随插件提供的版本。显式指定的自定义 TSV 路径继续优先。
 
+直接下载引擎包的用户可以按需开启无人值守订阅。默认由包管理器管理词库。
+
+```sh
+chengyin-dictionary enable    # 启用当前用户的 systemd 每日定时器，并立即检查一次
+chengyin-dictionary status    # 查看已安装、已缓存和已见过的修订
+chengyin-dictionary check     # 立即检查并验证；只在已启用时联网
+chengyin-dictionary rollback  # 回到包管理版本，等待严格更高的新修订
+chengyin-dictionary disable   # 清除订阅选择并停用定时器
+```
+
+没有 systemd 用户会话时可执行 `chengyin-dictionary enable --manual`，再用现有调度器定期运行 `chengyin-dictionary check`。订阅器从 GitHub 获取签名验证有效的 `main` 提交，按提交固定清单，核验兼容格式、修订、文件大小及 SHA-256，用引擎解析器校验 TSV 后切换。网络或校验失败时保留可用版本。下载仅含官方 TSV 和许可，存于 `$XDG_CACHE_HOME/chengyin/official`（默认 `~/.cache/chengyin/official`），订阅状态位于 `$XDG_CONFIG_HOME/chengyin/dictionary-subscription`（默认 `~/.config/chengyin/dictionary-subscription`）。订阅器只访问这些专用路径及系统词库修订。
+
+Fcitx 每 30 秒检查本地修订变化。使用默认路径时选择高修订，同修订优先使用已安装的软件包。用户缓存内容损坏时回退到可用的包管理词库。当前组合沿用原快照直到完成或取消，此后的输入采用新词库。自定义基础路径、附加词库和个人学习设置继续有效。
+
 ## 维护流程
 
 1. 每周一 04:23 UTC（北京时间 12:23），仓库检查四个获准词源。仅当固定文件有变更才生成草案 PR。现代词和需要复核的读音分别维护在 [modern.tsv](../data/modern.tsv) 与 [review-hold.tsv](../data/review-hold.tsv)。
