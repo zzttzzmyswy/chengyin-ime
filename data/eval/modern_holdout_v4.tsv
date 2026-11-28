@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: MIT
+# 八个场景各自拟定两个两字和四个较长的全拼目标。场景只供解释，不传给解码器。
+# 冻结前只与既有质量样本和输入前缀语料查重。
+# category / split / flags / input / expected / train / bucket / note
+摄影外拍	test	0	guangquan	光圈		摄影外拍	调节镜头进光量
+摄影外拍	test	0	jiaoju	焦距		摄影外拍	查看镜头参数
+摄影外拍	test	0	sanjiaojia	三脚架		摄影外拍	固定相机
+摄影外拍	test	0	tiaodibaoguang	调低曝光		摄影外拍	减少画面亮度
+摄影外拍	test	0	duizhunshanjian	对准山尖		摄影外拍	给山顶构图
+摄影外拍	test	0	baocunyuanpian	保存原片		摄影外拍	保留相机原始照片
+乘车换站	test	0	yuetai	月台		乘车换站	提示等车位置
+乘车换站	test	0	wudian	误点		乘车换站	提醒列车延迟
+乘车换站	test	0	jianpiaokou	检票口		乘车换站	查找进站查票的位置
+乘车换站	test	0	gaiqianchepiao	改签车票		乘车换站	变更乘车日期
+乘车换站	test	0	zhaohuanchengtongdao	找换乘通道		乘车换站	换车时辨认路线
+乘车换站	test	0	kanqingzhanming	看清站名		乘车换站	辨认下车站
+旅馆住宿	test	0	biaojian	标间		旅馆住宿	选双床房
+旅馆住宿	test	0	tuifang	退房		旅馆住宿	结束入住
+旅馆住宿	test	0	fangkadai	房卡袋		旅馆住宿	装房卡的纸套
+旅馆住宿	test	0	xuzhuyiwan	续住一晚		旅馆住宿	延迟一天离店
+旅馆住宿	test	0	jicunxingli	寄存行李		旅馆住宿	离店后寄放箱子
+旅馆住宿	test	0	jiayichuangbeizi	加一床被子		旅馆住宿	请求添被
+宠物照料	test	0	maoliang	猫粮		宠物照料	准备宠物主食
+宠物照料	test	0	qianyin	牵引		宠物照料	带狗出门时牵好
+宠物照料	test	0	maoshapen	猫砂盆		宠物照料	清理猫的便盆
+宠物照料	test	0	genghuanyinshui	更换饮水		宠物照料	添干净的水
+宠物照料	test	0	jianchajiaozhua	检查脚爪		宠物照料	查看脚掌有无伤口
+宠物照料	test	0	shulimaofa	梳理毛发		宠物照料	用梳子给宠物顺毛
+分类回收	test	0	feizhi	废纸		分类回收	整理旧作业本
+分类回收	test	0	boli	玻璃		分类回收	选择瓶子的材质
+分类回收	test	0	huishouzhan	回收站		分类回收	查询废品收集地点
+分类回收	test	0	yabiansuliaoping	压扁塑料瓶		分类回收	减小瓶子体积
+分类回收	test	0	fenkaicunfang	分开存放		分类回收	区分不同材质
+分类回收	test	0	qingkongbaozhuang	清空包装		分类回收	倒净盒中残余
+河口观潮	test	0	chaoxi	潮汐		河口观潮	留意海岸水位
+河口观潮	test	0	hetan	河滩		河口观潮	确认河边的浅滩
+河口观潮	test	0	guanchaoqu	观潮区		河口观潮	寻找指定看潮位置
+河口观潮	test	0	chakanchaobiao	查看潮表		河口观潮	确认涨退潮时刻
+河口观潮	test	0	yuanlihulan	远离护栏		河口观潮	在划定的位置观赏
+河口观潮	test	0	dengdaizhangchao	等待涨潮		河口观潮	等待水位升高
+绘画装裱	test	0	yanliao	颜料		绘画装裱	准备绘画材料
+绘画装裱	test	0	huabu	画布		绘画装裱	选择作画底材
+绘画装裱	test	0	tiaosepan	调色盘		绘画装裱	摊开不同颜色
+绘画装裱	test	0	miaochulunkuo	描出轮廓		绘画装裱	轻画外形
+绘画装裱	test	0	liuchubaibian	留出白边		绘画装裱	装框前预留边缘
+绘画装裱	test	0	dengdaigantou	等待干透		绘画装裱	晾置刚完成的画作
+家庭烘焙	test	0	jiaomu	酵母		家庭烘焙	发酵面团
+家庭烘焙	test	0	kaopan	烤盘		家庭烘焙	承托面包入炉
+家庭烘焙	test	0	fangliangjia	放凉架		家庭烘焙	让出炉的点心散热
+家庭烘焙	test	0	yurekaoxiang	预热烤箱		家庭烘焙	提前升温
+家庭烘焙	test	0	chengliangmianfen	称量面粉		家庭烘焙	按比例备料
+家庭烘焙	test	0	qiepianzhuangdai	切片装袋		家庭烘焙	面包放凉后打包
