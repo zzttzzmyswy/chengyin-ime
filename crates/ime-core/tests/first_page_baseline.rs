@@ -139,18 +139,22 @@ fn dictionary() -> Arc<Dictionary> {
     Arc::new(Dictionary::from_binary(include_bytes!("../../../data/daily.mswydict")).unwrap())
 }
 
+fn review_inputs() -> (Arc<Dictionary>, Arc<Dictionary>, std::path::PathBuf) {
+    let from = std::env::var_os("CHENGYIN_BASE_DICTIONARY").expect("old binary dictionary path");
+    let destination =
+        std::path::PathBuf::from(std::env::var_os("CHENGYIN_REPORT_DIR").expect("report path"));
+    std::fs::create_dir_all(&destination).unwrap();
+    let old = Arc::new(Dictionary::from_binary(&std::fs::read(from).unwrap()).unwrap());
+    (old, dictionary(), destination)
+}
+
 /// Produce proposed digests AND the actual old/new visible pages for review.
 /// Read both dictionaries so the review reproduces after the new oracle is committed.
 #[test]
 #[ignore = "compares an explicit prior dictionary, writes only to CHENGYIN_REPORT_DIR"]
 fn review_dictionary_update() {
     use std::collections::BTreeSet;
-    use std::path::PathBuf;
-    let from = std::env::var("CHENGYIN_BASE_DICTIONARY").expect("old binary dictionary path");
-    let destination = PathBuf::from(std::env::var("CHENGYIN_REPORT_DIR").expect("report path"));
-    std::fs::create_dir_all(&destination).unwrap();
-    let old = Arc::new(Dictionary::from_binary(&std::fs::read(from).unwrap()).unwrap());
-    let new = dictionary();
+    let (old, new, destination) = review_inputs();
     let corpus = read_corpus();
     let mut proposed = BASELINE
         .lines()
@@ -197,6 +201,9 @@ fn review_dictionary_update() {
     }
     std::fs::write(destination.join("first-page-changes.tsv"), report).unwrap();
 }
+
+#[path = "first_page_baseline/selectable_segments.rs"]
+mod selectable_segments;
 
 /// Regenerate the baseline. Run only on the revision being frozen.
 #[test]
