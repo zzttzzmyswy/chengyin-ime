@@ -1,10 +1,6 @@
 name: Arch package upgrade
 on:
-  pull_request:
-    paths: ['packaging/arch/**', 'scripts/test_arch_package.sh', '.github/workflows/arch.yml', 'version.json']
-  push:
-    branches: [main]
-    paths: ['packaging/arch/**', 'scripts/test_arch_package.sh', '.github/workflows/arch.yml', 'version.json']
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read

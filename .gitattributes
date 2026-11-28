@@ -4,3 +4,4 @@ data/*.tsv text eol=lf
 data/syllables.txt text eol=lf
 data/eval/first_page.txt text eol=lf
 data/*.mswydict binary
+packaging/arch/README.arch text eol=lf

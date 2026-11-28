@@ -73,7 +73,7 @@ def fetch_packages(repo, run_id, expected, dest):
         archive.unlink()
 
 
-def check_versions(exe, deb, version):
+def check_versions(exe, deb, arch, version):
     import pefile
 
     with pefile.PE(str(exe)) as image:
@@ -87,6 +87,10 @@ def check_versions(exe, deb, version):
     metadata = run("dpkg-deb", "--show", "--showformat=${Package}\t${Version}\t${Architecture}", str(deb))
     if metadata != f"fcitx5-chengyin\t{version.deb_version}\tamd64":
         raise ValueError(f"Unexpected Debian control metadata: {metadata}")
+    fields = run("bsdtar", "-xOf", str(arch), ".PKGINFO").splitlines()
+    expected = {"pkgname = fcitx5-chengyin", f"pkgver = {version.arch_pkgver}-1", "arch = x86_64"}
+    if not expected.issubset(fields):
+        raise ValueError("Arch package metadata differs from version.json")
 
 
 def publish(needs_assets):
@@ -99,7 +103,9 @@ def publish(needs_assets):
     ci_deb = f"fcitx5-chengyin_{version.deb_version}_amd64.deb"
     # A URL-safe release filename; dpkg's internal upgrade ordering still uses '~'.
     deb = f"fcitx5-chengyin_{version.tag}_amd64.deb"
-    names = [exe, deb, "SHA256SUMS"]
+    arch = f"fcitx5-chengyin-{version.arch_pkgver}-1-x86_64.pkg.tar.zst"
+    packages = [exe, deb, arch]
+    names = [*packages, "SHA256SUMS"]
     release = find_release(repo, tag)
     if release and not release["draft"]:
         verify_assets(release["assets"], names)
@@ -114,7 +120,7 @@ def publish(needs_assets):
         sums = assets["SHA256SUMS"]
         body = subprocess.check_output(["gh", "api", "-H", "Accept: application/octet-stream",
                                         f"repos/{repo}/releases/assets/{sums['id']}"])
-        expected = "".join(f"{assets[n]['digest'][7:]}  {n}\n" for n in (exe, deb)).encode("ascii")
+        expected = "".join(f"{assets[n]['digest'][7:]}  {n}\n" for n in packages).encode("ascii")
         if body != expected or "sha256:" + hashlib.sha256(body).hexdigest() != sums["digest"]:
             raise ValueError("Published checksums do not match the release assets")
         print(f"{tag} is already published from {tag_commit}; keeping its assets.")
@@ -135,12 +141,13 @@ def publish(needs_assets):
         fetch_packages(repo, run_id, [
             ("chengyin-windows-x64-msvc-preview", exe, exe),
             ("chengyin-ubuntu-24.04-amd64-preview", ci_deb, deb),
+            ("chengyin-arch-x86_64", arch, arch),
         ], dest)
-        check_versions(dest / exe, dest / deb, version)
+        check_versions(dest / exe, dest / deb, dest / arch, version)
         (dest / "SHA256SUMS").write_text("".join(
-            f"{digest(dest / name)[7:]}  {name}\n" for name in (exe, deb)), encoding="ascii", newline="\n")
+            f"{digest(dest / name)[7:]}  {name}\n" for name in packages), encoding="ascii", newline="\n")
         if not release:
-            notes = (f"{marker}\nWindows x64 安装器与 Ubuntu 24.04 amd64 软件包来自"
+            notes = (f"{marker}\nWindows x64 安装器、Ubuntu 24.04 amd64 和 Arch x86_64 软件包来自"
                      f"[同一次通过的 CI](https://github.com/{repo}/actions/runs/{run_id})。"
                      "下载后可用 SHA256SUMS 核对文件。")
             subprocess.run(["gh", "release", "create", tag, "--draft", "--prerelease", "--latest=false",
