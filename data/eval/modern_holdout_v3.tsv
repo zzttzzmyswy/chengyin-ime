@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: MIT
+# 独立拟定的八个日常场景，每组含三个两字目标和三个三字以上目标，共 24 + 24 条。
+# 冻结前只与历史 580 条质量样本、v1、v2 的输入和目标查重。场景备注说明预期词义，不进入解码器。
+# category / split / flags / input / expected / train / bucket / note
+图书借阅	test	0	xujie	续借		图书借阅	延长手里这本书的期限
+图书借阅	test	0	suoyin	索引		图书借阅	从书后查一个术语出现在哪页
+图书借阅	test	0	qikan	期刊		图书借阅	寻找定期出版的杂志
+图书借阅	test	0	jieshuzheng	借书证		图书借阅	出示借阅凭证
+图书借阅	test	0	guancangchaxun	馆藏查询		图书借阅	查找哪家分馆有这本书
+图书借阅	test	0	huanshuriqi	还书日期		图书借阅	查看最迟何时归还
+徒步观测	test	0	lubiao	路标		徒步观测	留意岔路口的指示牌
+徒步观测	test	0	haiba	海拔		徒步观测	记录山顶相对海平面的高度
+徒步观测	test	0	chenwu	晨雾		徒步观测	描述清早的山间景色
+徒步观测	test	0	zhinanzhen	指南针		徒步观测	借一件辨别方向的工具
+徒步观测	test	0	yanyuanlufanhui	沿原路返回		徒步观测	告诉同行者下山走来时的路
+徒步观测	test	0	daishangyuyi	带上雨衣		徒步观测	给同行的人发天气提醒
+衣物洗护	test	0	ganxi	干洗		衣物洗护	询问大衣所需的清洗方式
+衣物洗护	test	0	xiukou	袖口		衣物洗护	说明污迹所在的位置
+衣物洗护	test	0	suoshui	缩水		衣物洗护	描述毛衣洗后变小
+衣物洗护	test	0	qumaoqiu	去毛球		衣物洗护	整理毛衣表面的绒球
+衣物洗护	test	0	fengshangniukou	缝上纽扣		衣物洗护	把衬衫掉下来的扣子缝好
+衣物洗护	test	0	danduqingxi	单独清洗		衣物洗护	深色面料的水洗说明
+音乐排练	test	0	jiepai	节拍		音乐排练	跟上鼓手给出的拍子
+音乐排练	test	0	yinse	音色		音乐排练	描述两种乐器声音的区别
+音乐排练	test	0	hexian	和弦		音乐排练	问下一小节要按哪组音
+音乐排练	test	0	jiepaiqi	节拍器		音乐排练	练琴时设定每分钟拍数
+音乐排练	test	0	mansulianxi	慢速练习		音乐排练	合奏前把难的小节弹慢些
+音乐排练	test	0	congfugekaishi	从副歌开始		音乐排练	通知乐手从哪一段开始排
+社区办事	test	0	huzhu	户主		社区办事	填写户口名册首页的人名
+社区办事	test	0	zhengben	正本		社区办事	区分证明原件与副本
+社区办事	test	0	gaizhang	盖章		社区办事	给申请表加上公章
+社区办事	test	0	fuyinjian	复印件		社区办事	准备需留存的材料副本
+社区办事	test	0	banlijuzhuzheng	办理居住证		社区办事	向社区窗口说明办事目的
+社区办事	test	0	buquancailiao	补全材料		社区办事	提示申请人补充缺少的文件
+游泳场馆	test	0	yongdao	泳道		游泳场馆	问自由泳可以在哪条道练习
+游泳场馆	test	0	shuiwen	水温		游泳场馆	询问泳池的温度
+游泳场馆	test	0	huanqi	换气		游泳场馆	练习游泳时的呼吸动作
+游泳场馆	test	0	gengyishi	更衣室		游泳场馆	寻找换泳衣的地方
+游泳场馆	test	0	qianshuiqu	浅水区		游泳场馆	提醒孩子留在水浅的区域
+游泳场馆	test	0	daihaoyongmao	戴好泳帽		游泳场馆	下水前的场馆提示
+校园事务	test	0	jiangyi	讲义		校园事务	向同学借老师发的授课材料
+校园事务	test	0	bandu	伴读		校园事务	活动报名时说明陪伴孩子阅读
+校园事务	test	0	xuefen	学分		校园事务	核对修课所得的分数
+校园事务	test	0	ketangbiji	课堂笔记		校园事务	复习上课时记下的内容
+校园事务	test	0	tijiaozuoye	提交作业		校园事务	提醒小组成员交练习
+校园事务	test	0	kaoshizuowei	考试座位		校园事务	查询自己在考场的位置
+阳台园艺	test	0	wenshi	温室		阳台园艺	把怕冷的花移进保温空间
+阳台园艺	test	0	jianzhi	剪枝		阳台园艺	修剪时切下枝条
+阳台园艺	test	0	huanpen	换盆		阳台园艺	给长大的植株更换容器
+阳台园艺	test	0	penshuihu	喷水壶		阳台园艺	给叶面喷雾用的水壶
+阳台园艺	test	0	getianjiaoshui	隔天浇水		阳台园艺	给照看植物的室友留说明
+阳台园艺	test	0	songyisongtu	松一松土		阳台园艺	说明花盆泥土板结时的处理方法
