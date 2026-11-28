@@ -14,10 +14,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Prepare the published preview37 recipe and candidate recipe
+      - name: Prepare the published preview38 recipe and candidate recipe
         run: |
           mkdir -p build/arch/{old,new,packages}
-          git show 7826a0386b62c0d9235bbf24285cc72387438693:packaging/arch/PKGBUILD > build/arch/old/PKGBUILD
+          for file in PKGBUILD README.arch; do
+            git show b03a1f1d6eea071490f968af41d8be976a0c54d3:packaging/arch/"$file" > build/arch/old/"$file"
+          done
           cp packaging/arch/{PKGBUILD,README.arch} build/arch/new/
       - name: Build both complete packages in Arch
         run: |
@@ -40,7 +42,7 @@ jobs:
             cp /home/builder/old/fcitx5-chengyin-*.pkg.tar.zst /recipes/packages/old.pkg.tar.zst
             cp /home/builder/new/fcitx5-chengyin-*.pkg.tar.zst /recipes/packages/
           '
-      - name: Upgrade preview37 from a sync repository with pacman -Su
+      - name: Upgrade preview38 from a sync repository with pacman -Su
         run: bash scripts/test_arch_package.sh build/arch/packages/old.pkg.tar.zst build/arch/packages/fcitx5-chengyin-*.pkg.tar.zst
       - uses: actions/upload-artifact@v4
         with:

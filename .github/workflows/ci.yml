@@ -84,9 +84,9 @@ jobs:
         run: |
           $packageName = python scripts/version.py --print package-name --toolchain msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $old = Join-Path $env:RUNNER_TEMP 'preview37.exe'
-          Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/zzttzzmyswy/chengyin-ime/releases/download/v0.1.0-preview37/chengyin-windows-x64-0.1.0-preview37-msvc.exe' -OutFile $old
-          if ((Get-FileHash $old).Hash -ne 'bd03b6fd31dca270898ed5a4df0acdf267e84087a030b6b3c91a641c6ac481d7') { throw 'Previous installer checksum mismatch' }
+          $old = Join-Path $env:RUNNER_TEMP 'preview38.exe'
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/zzttzzmyswy/chengyin-ime/releases/download/v0.1.0-preview38/chengyin-windows-x64-0.1.0-preview38-msvc.exe' -OutFile $old
+          if ((Get-FileHash $old).Hash -ne 'fde6feaa2b8bd6a5e055b7e4917798c00a98dab03503a0319eddba424f9aa5b9') { throw 'Previous installer checksum mismatch' }
           python scripts/test_windows_installer.py --previous-package $old --package "build/packages/$packageName" --build-dir build/windows-msvc --makensis (Get-Content -LiteralPath build/nsis-compiler-path.txt -Raw).Trim()
       - name: Type with the installed input method in Windows Edit and RichEdit
         if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
@@ -127,11 +127,11 @@ jobs:
       - run: DESTDIR="$PWD/build/stage" cmake --install build/fcitx5
       - run: python3 scripts/test_package_versions.py
       - run: python3 scripts/package_deb.py
-      - name: Upgrade from the published preview37 Debian package
+      - name: Upgrade from the published preview38 Debian package
         run: |
-          curl --fail --location --retry 3 https://github.com/zzttzzmyswy/chengyin-ime/releases/download/v0.1.0-preview37/fcitx5-chengyin_0.1.0-1_amd64.deb -o "$RUNNER_TEMP/preview37.deb"
-          echo "589b211e638edf7164c7b17d066245fa737a6e605f93c44916e8e59b435426b1  $RUNNER_TEMP/preview37.deb" | sha256sum -c
-          fakeroot python3 scripts/test_deb.py --require-full-lexicon --from-package "$RUNNER_TEMP/preview37.deb" build/packages/*.deb
+          curl --fail --location --retry 3 https://github.com/zzttzzmyswy/chengyin-ime/releases/download/v0.1.0-preview38/fcitx5-chengyin_0.1.0-preview38_amd64.deb -o "$RUNNER_TEMP/preview38.deb"
+          echo "414cc59a7cd4f48b021a045c14ffc30e951410c0d25c6cc8589f7b95c0544157  $RUNNER_TEMP/preview38.deb" | sha256sum -c
+          fakeroot python3 scripts/test_deb.py --require-full-lexicon --from-package "$RUNNER_TEMP/preview38.deb" build/packages/*.deb
       - name: Resolve the real preview upgrade through APT on the isolated runner
         run: |
           set -euo pipefail
@@ -142,7 +142,7 @@ jobs:
           (cd "$repo" && dpkg-scanpackages . /dev/null > Packages)
           echo "deb [trusted=yes] file:$repo ./" > "$repo/local.list"
           apt_options=(-o "Dir::Etc::sourcelist=$repo/local.list" -o Dir::Etc::sourceparts=-)
-          sudo apt-get install -y "$RUNNER_TEMP/preview37.deb"
+          sudo apt-get install -y "$RUNNER_TEMP/preview38.deb"
           mkdir -p "$HOME/.config/fcitx5/conf" "$HOME/.local/share/fcitx5/chengyin"
           echo 'DictionaryPath=/tmp/chengyin-private.tsv' > "$HOME/.config/fcitx5/conf/chengyin.conf"
           echo 'fixture learning history' > "$HOME/.local/share/fcitx5/chengyin/profile.bin"
@@ -153,7 +153,7 @@ jobs:
           test "$(dpkg-query -W -f='${Version}' fcitx5-chengyin)" = "$expected"
           cmp data/daily.tsv /usr/share/chengyin/daily.tsv
           sha256sum -c "$repo/personal.sha256"
-          export CHENGYIN_TEST_COMPOUNDS=1
+          export CHENGYIN_TEST_COMPOUNDS=1 CHENGYIN_TEST_CONTEXT=1
           timeout 90 dbus-run-session -- xvfb-run -a bash platforms/fcitx5/test_toolkit_hosts.sh
           timeout 90 dbus-run-session -- xvfb-run -a bash platforms/fcitx5/test_toolkit_hosts.sh wayland
           sudo apt-get remove -y fcitx5-chengyin

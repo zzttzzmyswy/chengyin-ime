@@ -20,6 +20,7 @@ struct Group {
 }
 struct Index {
     rows: Vec<Link>,
+    split_objects: Vec<&'static str>,
     groups: Vec<Group>,
     /// Longest context in scalars. Zero disables the index path.
     width: usize,
@@ -133,8 +134,28 @@ fn build(mut rows: Vec<Link>) -> Index {
     // Scalar pair gate. `None` means the gate is disabled (an empty side would
     // match every probe), never that nothing can pass.
     let gate = Gate::build(&rows);
+    // A complete authored object may be decoded as two exact character
+    // edges only when the table independently witnesses their internal link.
+    let mut split_objects: Vec<_> = rows
+        .iter()
+        .map(|row| row.next)
+        .filter(|object| {
+            let mut chars = object.chars();
+            let Some(first) = chars.next() else {
+                return false;
+            };
+            if chars.next().is_none() || chars.next().is_some() {
+                return false;
+            }
+            let (a, b) = object.split_at(first.len_utf8());
+            rows.iter().any(|link| link.context == a && link.next == b)
+        })
+        .collect();
+    split_objects.sort_unstable();
+    split_objects.dedup();
     Index {
         rows,
+        split_objects,
         groups,
         width,
         gate,
@@ -187,6 +208,19 @@ pub(crate) fn pair_may_match(last: u32, first: u32) -> bool {
         .gate
         .as_ref()
         .is_none_or(|gate| gate.scalar_may_match(last, first))
+}
+/// A composed two-character object has lexical support when both its
+/// character boundary and the complete object occur in the authored links.
+pub(crate) fn is_linked_object(text: &str) -> bool {
+    index().split_objects.binary_search(&text).is_ok()
+}
+pub(crate) fn split_object_bonus(context: &str, first: &str, second: &str) -> f32 {
+    let table = index();
+    table
+        .split_objects
+        .iter()
+        .find(|object| object.strip_prefix(first) == Some(second))
+        .map_or(0.0, |object| lookup(table, context, object))
 }
 /// Longest context suffix the association table can hold, as probed by the
 /// original scan. The index covers suffixes up to `width`; anything longer
@@ -271,6 +305,15 @@ mod tests {
     }
 
     /// The shipped table plus every pair of its rows, checked exhaustively.
+    #[test]
+    fn composed_object_requires_the_entire_authored_pair_in_context() {
+        assert!(is_linked_object("泳帽"));
+        assert!(split_object_bonus("戴好", "泳", "帽") > 0.0);
+        assert_eq!(split_object_bonus("戴好", "泳", "衣"), 0.0);
+        assert_eq!(split_object_bonus("提交", "泳", "帽"), 0.0);
+        assert_eq!(split_object_bonus("戴好", "泳", ""), 0.0);
+    }
+
     #[test]
     fn index_path_matches_the_whole_table_scan_on_the_shipped_table() {
         let index = index();

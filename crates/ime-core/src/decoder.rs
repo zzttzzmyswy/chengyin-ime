@@ -88,6 +88,12 @@ pub(crate) struct Word {
     pub id: u32,
     pub consumed: u8,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuffixCheck {
+    None,
+    Terminal,
+    LinkedObject,
+}
 #[derive(Clone, Copy)]
 struct Pair {
     left: u32,
@@ -96,7 +102,7 @@ struct Pair {
     allowed: bool,
     unsupported: bool,
     exact_only: bool,
-    terminal_only: bool,
+    suffix: SuffixCheck,
 }
 impl Default for Pair {
     fn default() -> Self {
@@ -107,7 +113,7 @@ impl Default for Pair {
             allowed: true,
             unsupported: false,
             exact_only: false,
-            terminal_only: false,
+            suffix: SuffixCheck::None,
         }
     }
 }
@@ -191,7 +197,7 @@ impl Decoder {
                 allowed: !a_single && !b_single,
                 unsupported: true,
                 exact_only: false,
-                terminal_only: false,
+                suffix: SuffixCheck::None,
             };
             self.pairs[at] = pair;
             return pair;
@@ -228,10 +234,37 @@ impl Decoder {
             allowed,
             unsupported,
             exact_only: grammar && !lexical && !pronoun_frame,
-            terminal_only: particle && !lexical,
+            suffix: if particle && !lexical {
+                SuffixCheck::Terminal
+            } else if !allowed
+                && !a_single
+                && b_single
+                && crate::language::pair_may_match(a_meta.last, b_meta.first)
+            {
+                SuffixCheck::LinkedObject
+            } else {
+                SuffixCheck::None
+            },
         };
         self.pairs[at] = pair;
         pair
+    }
+    // An explicitly linked two-character object can itself be composed from
+    // two linked characters. Verify both written characters before allowing
+    // this exact path, so a shared first character never supports another noun.
+    fn split_object_bonus(&self, d: &Dictionary, left: u32, first: Path, size: usize) -> f32 {
+        if first.next as usize >= size || first.corrected || first.abbreviated || first.predicted {
+            return 0.0;
+        }
+        let second = self.paths[first.next as usize][first.rank as usize].id;
+        if !d.entry_meta(second).is_single() {
+            return 0.0;
+        }
+        crate::language::split_object_bonus(
+            d.entry(left).text,
+            d.entry(first.id).text,
+            d.entry(second).text,
+        )
     }
     fn insert(&mut self, start: usize, item: Path) {
         let len = self.lengths[start] as usize;
@@ -317,11 +350,19 @@ impl Decoder {
                     0.0
                 };
                 for rank in 0..self.lengths[end] as usize {
-                    let pair = if end < size {
+                    let mut pair = if end < size {
                         self.transition(d, id, self.paths[end][rank].id)
                     } else {
                         Pair::default()
                     };
+                    if pair.suffix == SuffixCheck::LinkedObject {
+                        let bonus = self.split_object_bonus(d, id, self.paths[end][rank], size);
+                        if bonus > 0.0 {
+                            pair.allowed = true;
+                            pair.unsupported = false;
+                            pair.bonus = bonus;
+                        }
+                    }
                     let unsupported =
                         self.paths[end][rank].unsupported + u8::from(pair.unsupported);
                     // The character fallback may join two characters with no
@@ -330,7 +371,8 @@ impl Decoder {
                     // the ordinary -6.0 unattested penalty, so such a sentence
                     // ranks below every attested one.
                     if !(pair.allowed || characters_only)
-                        || (pair.terminal_only && self.paths[end][rank].next as usize != size)
+                        || (pair.suffix == SuffixCheck::Terminal
+                            && self.paths[end][rank].next as usize != size)
                         || (pair.exact_only
                             && (self.paths[end][rank].corrected
                                 || self.paths[end][rank].abbreviated
@@ -366,7 +408,7 @@ impl Decoder {
                     };
                     if !pair.allowed
                         || pair.exact_only
-                        || pair.terminal_only
+                        || pair.suffix == SuffixCheck::Terminal
                         || pair.unsupported
                         || self.paths[end][rank].unsupported != 0
                     {
@@ -415,7 +457,7 @@ impl Decoder {
                         };
                         if !pair.allowed
                             || pair.exact_only
-                            || pair.terminal_only
+                            || pair.suffix == SuffixCheck::Terminal
                             || pair.unsupported
                             || self.paths[end][rank].unsupported != 0
                         {

@@ -868,19 +868,10 @@ impl Session {
                     }
                     Ok(None) => self.phase = 19,
                 },
-                // The legacy adapter's prefix lane runs last, after its own
-                // whole-input candidates are exhausted, so its page can only grow.
-                // `next_prefix` drains `prefix_ends`, so the next pass finds the
-                // guard false and finishes the pipeline.
-                19 => {
-                    if !self.prefix_lane_after_legacy() {
-                        return None;
-                    }
-                    if let Some(prefix) = self.next_prefix() {
-                        return Some(prefix);
-                    }
-                    self.phase = 0;
-                }
+                // The last cursor belongs to a prefix. Exhaustion ends the query:
+                // restarting the whole-word phase would consume that cursor's
+                // unrelated subtree with the full input span.
+                19 if !self.incremental => return self.next_prefix(),
                 _ => return None,
             }
         }
@@ -1039,12 +1030,6 @@ impl Session {
                 _ => return None,
             }
         }
-    }
-    /// The legacy adapter reads the prefix lane only in its final phase (19), and
-    /// only when `refresh` collected prefix ends for it: the incremental adapter
-    /// already drained the lane in phases 3 and 13.
-    fn prefix_lane_after_legacy(&self) -> bool {
-        !self.incremental && (self.prefix_ends != 0 || self.prefix_end != 0)
     }
     fn completion_in_line(&self, id: u32) -> bool {
         if !self.word_line && !self.character_line {
@@ -1900,6 +1885,10 @@ impl Session {
             let unsupported_join = u8::from(
                 r.sentence()
                     && self.matching_options != 0
+                    && !(self.decoder.sentences[r.id() as usize].exact
+                        && crate::language::is_linked_object(
+                            self.decoder.sentences[r.id() as usize].text(),
+                        ))
                     && !self.dictionary.attests(
                         self.decoder.sentences[r.id() as usize].text(),
                         query_spelling(

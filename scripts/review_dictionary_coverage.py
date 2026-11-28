@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Audit dictionary families, v1/v2 targeted regressions and the independent v3 sample."""
+"""Audit dictionary families, targeted v1–v3 regressions and the independent v4 sample."""
 import argparse
 import csv
 import hashlib
@@ -15,7 +15,8 @@ EVAL = ROOT / "data/eval"
 CORPORA = (
     (EVAL / "modern_holdout_v1.tsv", "v1 定向回归", "modern-ranks.tsv"),
     (EVAL / "modern_holdout_v2.tsv", "v2 定向回归", "modern-ranks-v2.tsv"),
-    (EVAL / "modern_holdout_v3.tsv", "v3 独立留出", "modern-ranks-v3.tsv"),
+    (EVAL / "modern_holdout_v3.tsv", "v3 定向回归", "modern-ranks-v3.tsv"),
+    (EVAL / "modern_holdout_v4.tsv", "v4 独立留出", "modern-ranks-v4.tsv"),
 )
 
 
@@ -209,10 +210,10 @@ def main():
     report.extend(["", "## 测量条件", "",
                    "每条使用新会话、连续全拼、空白学习档案与关闭的模糊音及错键设置。每页 9 项，最多翻页 200 次。"
                    "名次按完整候选文字匹配，场景提示不传给解码器。两种模式分别计数。",
-                   "v1 和 v2 用于定向回归。v3 独立冻结，八个场景各有三条两字词和三条较长输入。"
-                   "三个样本在暂存、增量模式下分别比较首选、前九、可达数。长度分层帮助检查短词和长输入的表现。"
+                   "v1 至 v3 用于定向回归。v4 独立冻结，八个场景各有两条两字词和四条较长输入。"
+                   "四个样本在暂存、增量模式下分别比较首选、前九、可达数。长度分层帮助检查短词和长输入的表现。"
                    "各场景等额自拟，结果不能估算实际用户输入的整体命中率。"
-                   "若后续依据 v3 调整词典或解码器，需另行冻结样本评估泛化。"])
+                   "若后续依据 v4 调整词典或解码器，需另行冻结样本评估泛化。"])
     if args.baseline_binary:
         report.append(f"箭头表示基线 → 候选；基线二进制 SHA-256 `{sha(args.baseline_binary)}`。")
         report.append(f"基线评测程序 SHA-256 `{sha(args.baseline_reporter or args.reporter)}`；"

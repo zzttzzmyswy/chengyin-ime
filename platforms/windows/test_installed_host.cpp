@@ -146,9 +146,11 @@ bool environmentIs(const wchar_t *name, const wchar_t *expected) {
 int wmain(int argc, wchar_t **argv) try {
     using namespace chengyin;
     if (argc == 4 && !std::wcscmp(argv[1], L"--verify-shortcut")) return verifyShortcut(argv[2], argv[3]);
-    bool compounds = false, updatedDictionary = false;
+    bool compounds = false, contextual = false, libraryTerms = false, updatedDictionary = false;
     for (int i = 2; i < argc; ++i) {
         if (std::wcscmp(argv[i], L"--compounds") == 0) compounds = true;
+        else if (std::wcscmp(argv[i], L"--library-terms") == 0) libraryTerms = true;
+        else if (std::wcscmp(argv[i], L"--context") == 0) contextual = true;
         else if (std::wcscmp(argv[i], L"--updated-dictionary") == 0) updatedDictionary = true;
         else throw std::runtime_error("unknown installed-host test option");
     }
@@ -244,6 +246,13 @@ int wmain(int argc, wchar_t **argv) try {
         if (compounds) {
             host.test(edit, "Edit", systemInput, L"GENGGAISHOUHUODIZHI2", L"更改", true);
             host.test(rich, "RichEdit", systemInput, L"GENGGAISHOUHUODIZHI21", L"更改收货地址");
+        }
+        if (contextual) {
+            host.test(edit, "Edit", systemInput, L"DANDUQINGXI1", L"单独清洗");
+        }
+        if (libraryTerms) {
+            host.test(edit, "Edit", systemInput, L"HUANSHURIQI2", L"还书", true);
+            host.test(rich, "RichEdit", systemInput, L"HUANSHURIQI21", L"还书日期");
         }
         DestroyWindow(host.window);
         check(host.profiles->DeactivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, kLanguage, kService, kProfile, nullptr,

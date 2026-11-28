@@ -106,3 +106,21 @@
 联系	方式	1000
 现在	开始	1000
 现在	可以	900
+# Exact word transitions for everyday instructions. Weights are authored,
+# on the same scale as the other links; standalone homophones keep their order.
+带上	雨衣	800
+带上	雨伞	800
+缝上	纽扣	800
+缝上	补丁	800
+单独	清洗	800
+分开	清洗	800
+慢速	练习	800
+分段	练习	800
+从	副歌	800
+副歌	开始	800
+补全	材料	800
+补全	信息	800
+戴好	泳帽	800
+戴好	头盔	800
+考试	座位	800
+泳	帽	800

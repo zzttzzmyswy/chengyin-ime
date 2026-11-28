@@ -6,13 +6,13 @@ Fcitx、不写用户主目录、不设置全局环境变量。
 ## 安装
 
 ```sh
-sudo pacman -U ./fcitx5-chengyin-0.1.0.preview38-1-x86_64.pkg.tar.zst
+sudo pacman -U ./fcitx5-chengyin-0.1.0.preview39-1-x86_64.pkg.tar.zst
 ```
 
 配置了提供本包的仓库后，按 Arch 常规用 `sudo pacman -Syu` 更新。手动下载的安装包仍可通过 `pacman -U` 安装或回退。
 
 维护者构建时使用本目录的 PKGBUILD 和 README.arch。配方从固定提交下载源码，校验归档 SHA-256，构建共享核心与 Fcitx 插件，再运行原生 CTest。
-升级 CI 通过 preview37 已发布的配方重建旧包，和候选包先后放入隔离容器的同一个同步仓库。测试用无包名的 `pacman -Su` 选中候选版本，核对词库内容、包文件归属以及合成的个人词库和配置。
+升级 CI 通过 preview38 已发布的配方重建旧包，和候选包先后放入隔离容器的同一个同步仓库。测试用无包名的 `pacman -Su` 选中候选版本，核对词库内容、包文件归属以及合成的个人词库和配置。
 
 正式版发布前，维护者须核对 AUR 上最高已发预览版，并确认
 `vercmp <正式包版本> <最高预览包版本>` 返回 `1`。例如现有

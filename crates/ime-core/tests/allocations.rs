@@ -56,6 +56,7 @@ fn initialized_key_path_does_not_allocate() {
         "zhsng",
         "zhaang",
         "nizhnaghao",
+        "daihaoyongmao",
         "yingshe",
         "yinshe",
         "yin'she",
