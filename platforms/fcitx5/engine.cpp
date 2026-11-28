@@ -3,12 +3,14 @@
 // fcitx-config/configuration.h, whose own headers need the Utils stack (flags.h
 // among them) to have been seen already, so engine.h is included last.
 #include <array>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fcntl.h>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -271,6 +273,31 @@ uint32_t mapKey(fcitx::KeySym sym) {
 }
 } // namespace
 
+// Called on the dictionary worker. Only the packaged default has a sibling
+// independently versioned dictionary. Its TSV is validated by the regular
+// base loader; custom paths, the demo, and attached entries keep their meaning.
+static std::string newerOfficialBase(const std::string &requested, const std::string &bundled) {
+    if (bundled.empty() || requested != bundled) { return {}; }
+    const auto directory = std::filesystem::path(bundled).parent_path() / "official";
+    const int fd = ::open((directory / "revision").c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) { return {}; }
+    struct stat info {};
+    std::array<char, 21> marker{}; // uint64_t decimal + newline
+    const bool regular = ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+                         info.st_size >= 2 && static_cast<uint64_t>(info.st_size) <= marker.size();
+    const auto n = regular ? ::read(fd, marker.data(), marker.size()) : -1;
+    ::close(fd);
+    if (n < 2 || n != info.st_size || marker[n - 1] != '\n') { return {}; }
+    uint64_t revision = 0;
+    const auto end = marker.data() + n - 1;
+    const auto parsed = std::from_chars(marker.data(), end, revision);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || revision > INT32_MAX ||
+        revision <= CHENGYIN_BUNDLED_DICTIONARY_REVISION) {
+        return {};
+    }
+    return (directory / "daily.tsv").string();
+}
+
 std::string Engine::DefaultProfilePath() {
     // StandardPaths rather than reading XDG_DATA_HOME by hand, so the file lands
     // beside everything else this package owns and honours the same overrides. An
@@ -326,6 +353,8 @@ Engine::Engine(fcitx::InputContextManager &manager, fcitx::EventLoop &loop, std:
         dispatcher_.schedule([this, request, dictionary = std::move(dictionary), error = std::move(error)]() mutable {
             loaded(request, std::move(dictionary), std::move(error));
         });
+    }, [bundled = config_.dictionaryPath.defaultValue()](const std::string &path) {
+        return newerOfficialBase(path, bundled);
     });
 }
 
@@ -355,10 +384,8 @@ void Engine::reloadConfig() {
     // option carries none, which reads back as the empty list and is exactly the
     // "base lexicon only" behaviour this platform had before.
     config_.dictionaries.setValue(*config.dictionaries);
-    // Every path that re-reads settings also re-reads the profile: this is the one
-    // entry point for `fcitx5-remote -r`, which is how a user clears learning (by
-    // deleting the file) or imports one (by replacing it), even though the config
-    // tool never displays either action.
+    // fcitx5-remote -r also checks for a staged clear/import. With an unchanged
+    // disk profile, ordinary configuration reload keeps pending learning.
     adoptReloadedProfile();
     if (adoptSettings()) { synchronizeAll(); }
     loadDictionary(*config.dictionaryPath, config.dictionarySources(), false);
@@ -440,6 +467,7 @@ void Engine::applySettings(State &state) {
     // The panel is built at the width the core now pages at, so the two cannot
     // disagree about which row a digit selects.
     state.pageSize = settings_.pageSize;
+    state.matching = settings_.matching;
     // The 中文标点 switch is re-seeded from the option on every settings change.
     // The status-area action is an override that lives until the next save, which
     // is what makes the option authoritative when the user actually presses Apply.
@@ -548,11 +576,14 @@ void Engine::applyProfile(State &state) {
 void Engine::adoptReloadedProfile() {
     if (!store_) { return; }
     std::vector<uint8_t> adopted;
-    // reload() drops whatever was still queued as well, so a selection confirmed
-    // before the user deleted or replaced the file can never be replayed onto the
-    // new content. The state the call returns is therefore the whole of what the
-    // engine now knows about learning.
-    store_->reload(adopted);
+    // The live master may contain confirmed selections that are still queued.
+    // Replace it only when a different profile was actually adopted.
+    bool changed = false;
+    store_->reload(adopted, changed);
+    if (!changed) {
+        profileWarning_ = store_->warning();
+        return;
+    }
     auto replacement = std::unique_ptr<ChengyinProfile, decltype(&chengyin_profile_free)>(
         chengyin_profile_new(adopted.empty() ? nullptr : adopted.data(), adopted.size()),
         chengyin_profile_free);
@@ -626,7 +657,7 @@ bool Engine::learn(fcitx::InputContext *ic, State &state) {
     if (snapshot) {
         master_ = std::move(snapshot);
     } else if (chengyin_profile_record_selection(master_.get(), key, keyLength, committed, textLength,
-                                                 settings_.matching) != 0) {
+                                                 state.matching) != 0) {
         // The fallback also covers a snapshot that simply could not be taken; it is
         // the same pair either way.
         //
@@ -640,7 +671,7 @@ bool Engine::learn(fcitx::InputContext *ic, State &state) {
     ++profileRevision_;
     // Queueing is best-effort: a full queue or an unusable store drops the event
     // rather than delaying the keystroke. The selection is already in memory.
-    store_->enqueue(key, keyLength, committed, textLength, settings_.matching);
+    store_->enqueue(key, keyLength, committed, textLength, state.matching);
     return true;
 }
 

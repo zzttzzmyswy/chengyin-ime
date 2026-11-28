@@ -5,6 +5,13 @@ include(GNUInstallDirs)
 include(CTest)
 find_package(Fcitx5Core 5.1 REQUIRED)
 find_package(Threads REQUIRED)
+# Modern StandardPaths SDK headers use std::span even for consumers which
+# only call the older subset of the API.
+if(Fcitx5Core_VERSION VERSION_GREATER_EQUAL 5.1.13 AND
+   (NOT CMAKE_CXX_STANDARD OR CMAKE_CXX_STANDARD LESS 20))
+  set(CMAKE_CXX_STANDARD 20)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+endif()
 
 # Fcitx exports no version macro to the preprocessor, so the source cannot tell
 # the two incompatible StandardPath generations apart on its own. Encode the
@@ -39,6 +46,12 @@ set_target_properties(chengyin-engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(chengyin-engine PUBLIC cxx_std_17)
 target_include_directories(chengyin-engine PUBLIC "${CHENGYIN_ROOT}/include" "${CHENGYIN_COMMON_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(chengyin-engine PRIVATE CHENGYIN_FCITX_VERSION=${CHENGYIN_FCITX_VERSION})
+set(CHENGYIN_DICTIONARY_RELEASE "${CHENGYIN_ROOT}/data/dictionary-release.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CHENGYIN_DICTIONARY_RELEASE}")
+file(READ "${CHENGYIN_DICTIONARY_RELEASE}" CHENGYIN_RELEASE_JSON)
+string(JSON CHENGYIN_BUNDLED_DICTIONARY_REVISION GET "${CHENGYIN_RELEASE_JSON}" revision)
+target_compile_definitions(chengyin-engine PRIVATE
+  CHENGYIN_BUNDLED_DICTIONARY_REVISION=${CHENGYIN_BUNDLED_DICTIONARY_REVISION})
 # Packaging mode. A distribution install ships the full lexicon and compiles its
 # installed location in as the default, so a fresh user needs no manual step. Both
 # halves derive from this one switch, so the path the module loads and the file

@@ -6,8 +6,20 @@
 # or a real desktop session.
 set -euo pipefail
 
-package=${1:?usage: test_arch_package.sh <package.pkg.tar.zst>}
+package=${1:?usage: test_arch_package.sh <preview.pkg.tar.zst> [proposed-stable-version]}
 package=$(realpath "$package")
+version=$(command pacman -Qp "$package" | cut -d' ' -f2)
+if [[ ! "$version" =~ ^([0-9]+:)?([0-9]+\.[0-9]+\.[0-9]+)\.preview([0-9]+)-([0-9]+)$ ]]; then
+  echo "Expected a released preview package, got version '$version'" >&2
+  exit 1
+fi
+next="${BASH_REMATCH[1]}${BASH_REMATCH[2]}.preview$((10#${BASH_REMATCH[3]} + 1))-1"
+upgrade_version=${2:-$next}
+if [[ ! "$upgrade_version" =~ ^([0-9]+:)?[0-9]+(\.[[:alnum:]]+)*-[0-9]+(\.[0-9]+)?$ ]] ||
+   [[ $(vercmp "$upgrade_version" "$version") != 1 ]]; then
+  echo "Candidate '$upgrade_version' does not sort above '$version'" >&2
+  exit 1
+fi
 root=$(mktemp -d /tmp/chengyin-arch-test-XXXXXX)
 trap 'rm -rf "$root"' EXIT
 
@@ -56,12 +68,13 @@ pacman -Q fcitx5-chengyin
 echo "=== upgrade to a higher pkgver ==="
 # Repack the same payload with a higher version to exercise pacman's upgrade
 # path; building a second makepkg tree here would only re-test makepkg itself.
-upgrade=$(mktemp -d /tmp/chengyin-arch-upgrade-XXXXXX)/upgrade.pkg.tar.zst
-repack=$(mktemp -d /tmp/chengyin-arch-repack-XXXXXX)
-( cd "$repack" && bsdtar xf "$package" && sed -i 's/^pkgver = .*/pkgver = 0.1.0.preview99-1/' .PKGINFO && rm -f .MTREE \
+upgrade="$root/upgrade.pkg.tar.zst"
+repack="$root/repack"
+mkdir "$repack"
+( cd "$repack" && bsdtar xf "$package" && sed -i "s/^pkgver = .*/pkgver = $upgrade_version/" .PKGINFO && rm -f .MTREE \
   && bsdtar --format=gnutar -cf - .PKGINFO usr | zstd -q -o "$upgrade" )
 transaction -U "$upgrade" >/dev/null
-pacman -Q fcitx5-chengyin | grep -q '0.1.0.preview99-1' || { echo "upgrade did not apply" >&2; exit 1; }
+[[ $(pacman -Q fcitx5-chengyin) == "fcitx5-chengyin $upgrade_version" ]] || { echo "upgrade did not apply" >&2; exit 1; }
 echo "upgraded to $(pacman -Q fcitx5-chengyin)"
 rm -rf "$repack"
 

@@ -386,6 +386,9 @@ Section "输入法" Install
   ${EndIf}
   SetOutPath "$TEMP"
   DetailPrint "安装成功。请注销并重新登录；默认输入法没有被更改。"
+  ; Run as the signed-in user. The settings helper checks that user's opt-out
+  ; before opening any network connection. TSF never launches the updater.
+  CreateShortcut "$SMSTARTUP\澄音官方词库更新.lnk" "$INSTDIR\${NEW_SETTINGS}" "--update-dictionary"
   SetErrorLevel 0
   Goto done
 
@@ -516,6 +519,7 @@ Section "Uninstall"
       Goto un_failed
     ${EndIf}
     !insertmacro RemoveLinks "澄音输入法"
+    Delete "$SMSTARTUP\澄音官方词库更新.lnk"
   ${EndIf}
   SetOutPath "$TEMP"
   !insertmacro RemoveKnown "$INSTDIR"

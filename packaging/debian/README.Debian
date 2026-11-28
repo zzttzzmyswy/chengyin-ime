@@ -1,14 +1,17 @@
 Chengyin IM — development preview
 ==============================
 
-This package installs only the Fcitx 5 module, its two registration files and
-documentation. It does not change the active input method, restart Fcitx, edit
+This package installs the Fcitx 5 module, its two registration files,
+documentation and, in full builds, the daily vocabulary with source licenses.
+It does not change the active input method, restart Fcitx, edit
 environment variables or install files into a user's home directory.
 
 After installation, restart Fcitx using your desktop's normal service controls.
-In the Fcitx configuration tool, add "Chengyin 全拼（原型）". Its configuration accepts
-an absolute UTF-8 TSV dictionary path. An empty path selects the 98-entry demo.
-The file is a replacement vocabulary, not an overlay on the demo vocabulary.
+In the Fcitx configuration tool, add "澄音输入法（全拼原型）" (English:
+"Chengyin Pinyin (Prototype)"). With no existing configuration, the full build
+uses the packaged daily vocabulary; the demo-only build uses the embedded
+98-entry dictionary. An explicitly empty path selects the embedded demo.
+An absolute UTF-8 TSV dictionary path selects a replacement vocabulary.
 
 TSV columns: apostrophe-separated lowercase pinyin, text, positive frequency.
 Use literal TAB separators. Example: ni'hao<TAB>你好<TAB>3000
@@ -28,7 +31,11 @@ with your package manager. User settings and custom vocabularies are preserved.
 This is a test package built for its build distribution/architecture. Dependency
 minimum versions are extracted from the linked libraries; it is not a portable
 binary for all Debian/Ubuntu releases. No maintainer scripts are installed.
-Desktop X11/Wayland validation and production vocabulary/whole-sentence decoding
-are still pending. Keep an existing input method available during testing.
+Desktop X11/Wayland validation is still pending. Keep an existing input method
+available during testing.
+
+New preview builds use version.json to derive Debian versions such as
+0.1.0-2~preview38. These sort after the legacy 0.1.0-1, in preview order, and
+before a future 0.1.0-2 stable package. Already published packages are unchanged.
 
 Project: https://github.com/zzttzzmyswy/chengyin-ime

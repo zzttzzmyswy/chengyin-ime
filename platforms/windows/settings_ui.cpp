@@ -3,6 +3,7 @@
 #include "settings.h"
 #include "preferences.h"
 #include "update.h"
+#include "official_dictionary.h"
 #include "theme_art.h"
 #include <commdlg.h>
 #include <commctrl.h>
@@ -20,6 +21,7 @@ namespace chengyin {
 namespace {
 constexpr UINT kImported = WM_APP + 31;
 constexpr UINT kUpdateReady = WM_APP + 32, kUpdateDownloaded = WM_APP + 33;
+constexpr UINT kDictionaryUpdated = WM_APP + 56;
 constexpr int kSave = 100, kDefaults = 101;
 const wchar_t *kNames[] {L"输入", L"候选", L"主题", L"词库", L"学习", L"输入测试", L"关于", L"模糊音"};
 struct Control {
@@ -67,6 +69,7 @@ class Settings {
     void copyDiagnostics();
     void testFields(int &);
     void checkUpdate(bool download = false);
+    void updateDictionary(bool rollback);
     void saveDraftSkin(const Skin &);
     void stageSkin(const Skin &);
     Skin editableSkin() const;
@@ -86,6 +89,7 @@ class Settings {
     ReleaseUpdate release_;
     ReleaseUpdate pendingRelease_;
     std::wstring updateMessage_ = L"尚未检查更新。", updatePath_;
+    std::wstring dictionaryMessage_, pendingDictionaryMessage_;
     bool updating_ = false;
     std::vector<DictionaryEntry> dictionaries_;
     std::atomic<bool> importing_{false};
@@ -453,6 +457,20 @@ void Settings::buildPage() {
         EnableWindow(GetDlgItem(pane_, 610), !updating_ && release_.available);
         y += 40;
         end();
+        begin(L"官方基础词库");
+        {
+            OfficialState state;
+            readOfficialState(userFile(L"official-index"), state);
+            paragraph((L"当前基础词库 r" + std::to_wstring(activeOfficialRevision(state))).c_str());
+            checkbox(611, L"登录 Windows 时自动更新官方词库", draft_.dictionaryUpdates);
+            if (!dictionaryMessage_.empty()) paragraph(dictionaryMessage_.c_str());
+            control(L"BUTTON", L"检查并更新词库", WS_TABSTOP | BS_PUSHBUTTON, 612, 20, y, 150, 30);
+            control(L"BUTTON", L"回退词库", WS_TABSTOP | BS_PUSHBUTTON, 613, 190, y, 150, 30);
+            EnableWindow(GetDlgItem(pane_, 612), !updating_);
+            EnableWindow(GetDlgItem(pane_, 613), !updating_ && state.current > CHENGYIN_DATA_REVISION);
+            y += 40;
+        }
+        end();
         begin(L"诊断与数据目录");
         paragraph(
             L"诊断信息包含版本、架构、字体、配置和注册路径，不包含输入正文或候选词。");
@@ -621,6 +639,9 @@ void Settings::collect(int id) {
     case 608:
         draft_.autoUpdate = checked(id);
         break;
+    case 611:
+        draft_.dictionaryUpdates = checked(id);
+        break;
     default:
         return;
     }
@@ -678,6 +699,29 @@ void Settings::finishImport(bool ok) {
     notify(ok ? L"词库列表已更新。正在输入的拼音完成后自动使用新词库。" :
            L"导入未完成：格式、容量或保存校验失败；原词库保留。", !ok);
     buildPage();
+}
+void Settings::updateDictionary(bool rollback) {
+    if (updating_) return;
+    if (updateWorker_.joinable()) updateWorker_.join();
+    updating_ = true;
+    dictionaryMessage_ = rollback ? L"正在回退词库…" : L"正在检查和验证官方词库…";
+    if (page_ == 6) buildPage();
+    try {
+        updateWorker_ = std::thread([this, rollback] {
+            try {
+                const auto index = userFile(L"official-index", true);
+                if (rollback)
+                    pendingDictionaryMessage_ = rollbackOfficialDictionary(index) ? L"已回退基础词库。" : L"无法回退基础词库。";
+                else
+                    updateOfficialDictionary(index, pendingDictionaryMessage_);
+            } catch (...) { pendingDictionaryMessage_ = L"操作失败，继续使用当前词库。"; }
+            PostMessageW(window_, kDictionaryUpdated, 0, 0);
+        });
+    } catch (...) {
+        updating_ = false;
+        dictionaryMessage_ = L"未能启动后台词库更新。";
+        if (page_ == 6) buildPage();
+    }
 }
 void Settings::checkUpdate(bool download) {
     if (updating_ || (download && !release_.available)) return;
@@ -789,7 +833,7 @@ void Settings::command(int id, int event) {
         return;
     }
     if ((event == CBN_SELCHANGE && (id == 200 || id == 201 || (id >= 302 && id <= 305))) || (event == BN_CLICKED
-            && (id == 202 || id == 203 || id == 204 || id == 205 || id == 306 || id == 307 || id == 501 || id == 601 || id == 608
+            && (id == 202 || id == 203 || id == 204 || id == 205 || id == 306 || id == 307 || id == 501 || id == 601 || id == 608 || id == 611
                 || (id>=801 && id<=811) || (id>=820 && id<=823)))) {
         collect(id);
         return;
@@ -976,6 +1020,7 @@ void Settings::command(int id, int event) {
         return;
     }
     if (id == 609 || id == 610) { checkUpdate(id == 610); return; }
+    if (id == 612 || id == 613) { updateDictionary(id == 613); return; }
     if (id == 502) {
         std::wstring target;
         if (chooseFile(target, true, L"澄音学习备份\0*.chengyinuser;*.myswyuser\0所有文件\0*.*\0\0")) {
@@ -1210,6 +1255,13 @@ LRESULT Settings::message(HWND hwnd, UINT message, WPARAM w, LPARAM l, bool pane
         return 0;
     case kImported:
         finishImport(w != 0);
+        return 0;
+    case kDictionaryUpdated:
+        if (updateWorker_.joinable()) updateWorker_.join();
+        updating_ = false;
+        dictionaryMessage_ = std::move(pendingDictionaryMessage_);
+        if (closing_ && !importing_) DestroyWindow(window_);
+        else if (page_ == 6) buildPage();
         return 0;
     case kUpdateReady:
     case kUpdateDownloaded:

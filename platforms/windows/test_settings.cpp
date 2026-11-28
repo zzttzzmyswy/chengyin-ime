@@ -30,8 +30,76 @@ void write(const std::wstring &path, const char *text) {
     require(WriteFile(file, text, size, &written, nullptr) && written == size, "write fixture");
     CloseHandle(file);
 }
-// R07 at the consumer boundary: two already-running applications must both adopt
-// an ordinary selection saved by a third one, on the revision channel only.
+enum class LearningBoundary { none, clearBetweenSegments, importDuringWrite };
+
+void testPhraseWriter(const std::wstring &path, LearningBoundary boundary) {
+    const char source[] = "quan'jia\t全家\t900\ntong\t桶\t800\n";
+    auto *dictionary = chengyin_dictionary_new_tsv(reinterpret_cast<const uint8_t *>(source), sizeof(source) - 1);
+    auto *session = chengyin_session_new_with_dictionary(dictionary);
+    require(session && chengyin_session_configure(session, 9, 1) == 0 &&
+            chengyin_session_configure_incremental(session, 1) == 0, "segmented learning fixture");
+    const auto choose = [&](const char *word) {
+        for (;;) {
+            for (int i = 0; i < chengyin_session_candidate_count(session); ++i) {
+                uint8_t candidate[CHENGYIN_MAX_TEXT_BYTES + 1]{};
+                require(chengyin_session_text(session, CHENGYIN_TEXT_CANDIDATE, i, candidate, sizeof(candidate)) > 0,
+                        "read segment candidate");
+                if (std::strcmp(reinterpret_cast<const char *>(candidate), word) == 0) {
+                    require(chengyin_session_process(session, CHENGYIN_KEY_SELECT_1 + i, 0) == CHENGYIN_HANDLED,
+                            "select segment");
+                    return;
+                }
+            }
+            require(chengyin_session_has_next_page(session) > 0, "segment is reachable");
+            chengyin_session_process(session, CHENGYIN_KEY_PAGE_DOWN, 0);
+        }
+    };
+    auto *expected = chengyin_profile_new(nullptr, 0);
+    require(expected != nullptr, "reference disk snapshot");
+    {
+        chengyin::LearningWriter writer(path);
+        const auto sessionGeneration = writer.generation();
+        for (const char *letter = "quanjiatong"; *letter; ++letter)
+            chengyin_session_process(session, *letter, 0);
+        choose("全家");
+        require(writer.acknowledge(session, sessionGeneration, sessionGeneration, 0), "prefix acknowledged");
+        if (boundary == LearningBoundary::clearBetweenSegments)
+            require(chengyin::clearProfile(path), "clear between two confirmed host edits");
+        choose("桶");
+        const auto editGeneration = writer.generation();
+        if (boundary == LearningBoundary::importDuringWrite) {
+            const auto backup = path + L".backup";
+            require(chengyin::saveProfile(backup, expected) && chengyin::importProfile(backup, path),
+                    "import after the final edit began");
+            DeleteFileW(backup.c_str());
+        }
+        const bool learned = writer.acknowledge(session, sessionGeneration, editGeneration, 0);
+        require(learned == (boundary == LearningBoundary::none), "a retired session cannot replace the live profile");
+    }
+    if (boundary == LearningBoundary::none) {
+        chengyin_profile_free(expected);
+        expected = chengyin_session_profile(session);
+        require(expected && chengyin_profile_count(expected) == 3, "normal completion records both segments and the whole phrase");
+    } else if (boundary == LearningBoundary::clearBetweenSegments) {
+        const auto segment = chengyin::LearningSelection::single(reinterpret_cast<const uint8_t *>("tong"), 4,
+                                                                 reinterpret_cast<const uint8_t *>("桶"), 3);
+        require(segment.record(expected, 0), "only the post-clear segment is retained");
+    }
+    auto *landed = chengyin::loadProfile(path);
+    const int size = chengyin_profile_binary(expected, nullptr, 0);
+    require(landed && size > 0, "reopen learned file");
+    std::vector<uint8_t> want(size), got(size);
+    require(chengyin_profile_binary(landed, got.data(), got.size()) == size &&
+            chengyin_profile_binary(expected, want.data(), want.size()) == size && want == got,
+            "disk records match exactly the selections confirmed in the current generation");
+    chengyin_profile_free(landed);
+    chengyin_profile_free(expected);
+    chengyin_session_free(session);
+    chengyin_dictionary_free(dictionary);
+    DeleteFileW(path.c_str());
+}
+
+// Two already-running applications both adopt a third application's save.
 void concurrentRevisionConsumers(const std::wstring &folder) {
     const auto path = folder + L"\\consumers.profile";
     const auto generationName = chengyin::profileEpochName(path);
@@ -181,8 +249,22 @@ int main() {
     require(chengyin::installCustomDictionary(scelPath, target, true), "append to bundled vocabulary");
     require(chengyin::readDictionaryFile(target, after), "read bundled plus custom");
     converted = chengyin::loadDictionaryBytes(after);
-    require(converted
-            && chengyin_dictionary_entry_count(converted) == 184174, "bundled vocabulary preserved on first append");
+    const auto instance = GetModuleHandleW(nullptr);
+    const auto resource = FindResourceW(instance, MAKEINTRESOURCEW(101), RT_RCDATA);
+    const auto bundledResource = resource ? LoadResource(instance, resource) : nullptr;
+    const auto *dictionaryBytes = bundledResource ? static_cast<const uint8_t *>(LockResource(bundledResource)) : nullptr;
+    auto *bundled = dictionaryBytes ? chengyin_dictionary_new_binary(dictionaryBytes, SizeofResource(instance, resource)) : nullptr;
+    auto *custom = chengyin::loadDictionaryBytes(scel);
+    require(bundled && custom, "read both inputs to the first append");
+    auto *expectedMerge = chengyin_dictionary_merge(bundled, custom);
+    chengyin_dictionary_free(bundled);
+    chengyin_dictionary_free(custom);
+    require(converted && expectedMerge && chengyin_dictionary_entry_count(converted) == chengyin_dictionary_entry_count(expectedMerge),
+            "first append contains every bundled and imported entry");
+    std::vector<uint8_t> mergedBytes(after.size());
+    require(chengyin_dictionary_binary(expectedMerge, mergedBytes.data(), mergedBytes.size()) == static_cast<int>(after.size()) &&
+            mergedBytes == after, "bundled vocabulary and SCEL records preserved byte-for-byte on first append");
+    chengyin_dictionary_free(expectedMerge);
     chengyin_dictionary_free(converted);
     before = after;
     // Corrupt source cannot replace or partially merge a dictionary.
@@ -355,6 +437,9 @@ int main() {
                 "different profiles have independent revisions");
         DeleteFileW(revisionPath.c_str());
     }
+    testPhraseWriter(folder + L"\\whole-phrase.profile", LearningBoundary::none);
+    testPhraseWriter(folder + L"\\clear-phrase.profile", LearningBoundary::clearBetweenSegments);
+    testPhraseWriter(folder + L"\\import-phrase.profile", LearningBoundary::importDuringWrite);
     {
         // A failed save must be retried and must reach disk once the store frees
         // up, and retrying must not learn the same choice twice: the bytes must
@@ -378,9 +463,10 @@ int main() {
             // store frees up, not exhaustion.
             chengyin::LearningRetryPolicy policy;
             policy.attempts = 200;
-            policy.window = 5000;
+            policy.window = 1200;
             policy.backoff = 10;
             chengyin::LearningWriter writer(retryPath, policy);
+            Sleep(static_cast<DWORD>(policy.window) + 100); // idle time is not retry time
             require(writer.enqueue(bytes("hao"), 3, bytes("好"), 3), "queue onto an unavailable store");
             // Wait for an observed failed attempt, not for success: while the file
             // is locked, success is impossible by construction.
@@ -446,6 +532,7 @@ int main() {
                                    FILE_ATTRIBUTE_NORMAL, nullptr);
         require(held3 != INVALID_HANDLE_VALUE, "lock the pending-race target");
         {
+            chengyin::LearningEpoch revision(chengyin::profileRevisionName(racePath).c_str());
             chengyin::LearningWriter writer(racePath, {200, 5000, 10});
             require(writer.enqueue(bytes("hao"), 3, bytes("好"), 3), "queue a selection that cannot be saved yet");
             const auto until = GetTickCount64() + 3000;
@@ -466,12 +553,13 @@ int main() {
             // The writer remembers what it published, so a snapshot recorded
             // before this save is still recognised as stale: adopting it would
             // roll the in-memory profile back behind a persisted choice.
-            chengyin::LearningEpoch revision(chengyin::profileRevisionName(racePath).c_str());
             const auto published = revision.current();
             require(!writer.supersedes(published + 1),
                     "a snapshot newer than this writer's own save is adoptable");
-            require(writer.supersedes(published),
-                    "a snapshot at this writer's own revision is stale");
+            require(!writer.supersedes(published),
+                    "an equal revision includes this save and may include other writers");
+            require(published > 0 && writer.supersedes(published - 1),
+                    "an older revision predates this writer's save");
         }
         if (held3 != INVALID_HANDLE_VALUE)
             CloseHandle(held3);

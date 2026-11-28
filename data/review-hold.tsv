@@ -1,0 +1,3 @@
+# Upstream additions held after visible-page comparison. Re-evaluate when matching changes.
+# source<TAB>reading<TAB>word<TAB>review reason
+phrase-pinyin	zheng'chang'yan	正长岩	全纠错开启时，增量输入 shengchanguan 的首选从“生产管理”变成“正长岩”。

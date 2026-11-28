@@ -311,19 +311,34 @@ impl Aggregate {
 }
 
 fn main() {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let incremental = args.iter().any(|arg| arg == "--incremental");
-    let mut paths = args.iter().filter(|arg| arg.as_str() != "--incremental");
-    let path = paths.next().map_or("data/eval/quality.tsv", String::as_str);
-    assert!(
-        paths.next().is_none(),
-        "usage: quality_report [corpus.tsv] [--incremental]"
-    );
+    let mut args = std::env::args().skip(1);
+    let mut corpus = None;
+    let mut incremental = false;
+    let mut dictionary_path = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--incremental" => incremental = true,
+            "--dict" => {
+                dictionary_path = Some(
+                    args.next()
+                        .expect("--dict requires a binary dictionary path"),
+                )
+            }
+            _ if !arg.starts_with('-') && corpus.is_none() => corpus = Some(arg),
+            _ => {
+                panic!("usage: quality_report [corpus.tsv] [--incremental] [--dict path.mswydict]")
+            }
+        }
+    }
+    let path = corpus.as_deref().unwrap_or("data/eval/quality.tsv");
     let source = std::fs::read_to_string(path).expect("read the corpus");
     let rows = load(&source);
     assert!(!rows.is_empty(), "empty corpus");
 
-    let bytes = include_bytes!("../../../data/daily.mswydict");
+    let external = dictionary_path.map(|p| std::fs::read(p).expect("read comparison dictionary"));
+    let bytes = external
+        .as_deref()
+        .unwrap_or(include_bytes!("../../../data/daily.mswydict"));
     let start = std::time::Instant::now();
     let dictionary = Arc::new(Dictionary::from_binary(bytes).unwrap());
     println!(

@@ -9,10 +9,12 @@
 # The version comes from the repository's single version source (version.json).
 # Arch needs a pacman-legal pkgver, which the upstream tag is not: a hyphen is the
 # pkgver/pkgrel separator and cannot appear inside pkgver. The dot form is the same
-# version text with a legal separator, and vercmp keeps it monotonic (and orders
-# every preview before a later plain 0.1.0).
+# version text with a legal separator, and vercmp keeps preview revisions
+# monotonic. A plain 0.1.0 with the same epoch sorts *below* 0.1.0.preview37.
+# Before publishing stable, require vercmp(stable, highest published preview) > 0
+# (e.g. a higher base version, or a retained epoch on the same base).
 pkgname=fcitx5-chengyin
-pkgver=0.1.0.preview37
+pkgver=0.1.0.preview38
 pkgrel=1
 pkgdesc="Chengyin IME (preview) - Fcitx 5 full-pinyin input method with a bundled lexicon"
 arch=('x86_64')

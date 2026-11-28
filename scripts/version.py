@@ -47,6 +47,12 @@ class Version:
         return f"{self.version}.preview{self.preview}"
 
     @property
+    def deb_version(self) -> str:
+        # Previews through 37 shipped as -1. Use the next Debian revision so
+        # upgrades from those packages work, and sort before the eventual -2.
+        return f"{self.version}-2~preview{self.preview}"
+
+    @property
     def numeric(self) -> str:
         # Four-field Windows product version: base version plus the preview number.
         return f"{self.version}.{self.preview}"
@@ -67,7 +73,7 @@ def load() -> Version:
     preview = data["preview"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError(f"version.json: bad base version {version!r}")
-    if not isinstance(preview, int) or not 1 <= preview <= 998:
+    if type(preview) is not int or not 1 <= preview <= 998:
         # The derived future tag must stay inside the packager's 1..999 bound.
         raise ValueError(f"version.json: preview must be 1..998, got {preview!r}")
     return Version(version, preview)
@@ -132,7 +138,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--print", dest="show",
                         choices=("tag", "version", "preview", "numeric", "future-tag", "package-name",
-                                 "arch-pkgver"))
+                                 "arch-pkgver", "deb-version"))
     parser.add_argument("--toolchain", default="msvc", choices=("msvc", "gnu"))
     parser.add_argument("--generate", action="store_true")
     parser.add_argument("--check", action="store_true")
@@ -178,7 +184,7 @@ def main() -> int:
         print({
             "tag": current.tag, "version": current.version, "preview": current.preview,
             "numeric": current.numeric, "future-tag": current.future_tag,
-            "arch-pkgver": current.arch_pkgver,
+            "arch-pkgver": current.arch_pkgver, "deb-version": current.deb_version,
         }[args.show])
     else:
         parser.error("pass --generate, --check, --verify-bump or --print")

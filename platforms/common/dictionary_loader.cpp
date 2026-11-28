@@ -170,8 +170,8 @@ size_t enabledCount(const std::vector<DictionarySource> &entries) {
 }
 } // namespace
 
-DictionaryLoader::DictionaryLoader(Publish publish)
-    : publish_(std::move(publish)), worker_([this] { run(); }) {}
+DictionaryLoader::DictionaryLoader(Publish publish, PreferredBase preferredBase)
+    : publish_(std::move(publish)), preferredBase_(std::move(preferredBase)), worker_([this] { run(); }) {}
 DictionaryLoader::~DictionaryLoader() { stop(); }
 
 void DictionaryLoader::stop() {
@@ -208,15 +208,25 @@ DictionaryPtr DictionaryLoader::load(const Request &request) {
     if (request.path.empty()) {
         base = Owned(chengyin_dictionary_new_demo());
     } else {
-        ReadResult read;
+        const auto loadBase = [&](const std::string &path) {
+            const auto read = readBytes(path, stopping_, latest_, request.generation);
+            if (read.cancelled) { return Owned{}; }
+            return Owned(chengyin_dictionary_new_tsv(reinterpret_cast<const uint8_t *>(read.bytes.data()),
+                                                     read.bytes.size()));
+        };
+        const auto preferred = preferredBase_ ? preferredBase_(request.path) : std::string{};
+        if (!preferred.empty()) {
+            // A data package can be absent, partially upgraded or incompatible.
+            // The bundled base remains usable in all three cases.
+            try { base = loadBase(preferred); } catch (const ReadError &) {}
+        }
+        if (stopping_.load() || latest_.load() != request.generation) { return {}; }
         try {
-            read = readBytes(request.path, stopping_, latest_, request.generation);
+            if (!base.get()) { base = loadBase(request.path); }
         } catch (const ReadError &error) {
             throw std::runtime_error(translate(error, true));
         }
-        if (read.cancelled) { return {}; }
-        base = Owned(chengyin_dictionary_new_tsv(reinterpret_cast<const uint8_t *>(read.bytes.data()),
-                                                 read.bytes.size()));
+        if (stopping_.load() || latest_.load() != request.generation) { return {}; }
     }
     if (!base.get()) { throw std::runtime_error(kInvalid); }
     // The row count of the base lexicon alone, which is what the one-line log after a

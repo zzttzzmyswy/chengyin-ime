@@ -2,13 +2,13 @@
 
 澄音是一款正在开发的开源中文输入法，长期目标是高性能、低延迟和跨平台兼容。
 共享 Rust 核心面向 Windows、Linux X11、Linux Wayland 与 Android；全拼优先，随后双拼。
-当前优先交付 Windows x64，版本 **0.1.0-preview23**。
+当前优先交付 Windows x64，并提供 Linux Fcitx 5 预览包。版本见 [version.json](version.json)，下载见 [GitHub Releases](https://github.com/zzttzzmyswy/chengyin-ime/releases)。
 完整声母缩写优先匹配同字数词语，如 `ssdd` →“世世代代”；无完整词时再回退。
-整词/整句匹配之外可从开头选词组或单字，所选部分立即上屏，剩余拼音继续匹配。
+整词/整句匹配之外可从开头选词组或单字：Windows 默认增量模式会立即提交所选前缀，Fcitx 5 的分段模式会把前缀暂存在预编辑区，等整段选完再提交。剩余拼音在两种模式下都会继续匹配。
 
 ## 当前功能
 
-- 预载 184,173 条开源常用字词；全拼、首拼、声母混输、连续组词组句和离线上屏联想。
+- 预载约 18.4 万条日用字词，包含“微信”等现代常用词；全拼、首拼、声母混输、连续组词组句和离线上屏联想。
 - 整句与前缀选词、候选翻页、中间编辑、手工音节分隔（例如 `xi'an`）。
 - Windows 本地选词学习：最多 8192 项，动态查询缓存、近期命中率遗忘；支持备份、导入和清除。
 - 导入常见搜狗 SCEL、UTF-8 / UTF-16 / GBK 文本、TSV 和二进制词库。
@@ -22,8 +22,8 @@
 
 | 平台 | 目前实现 | 验证边界 |
 | --- | --- | --- |
-| Windows 10 2004+/11 x64 | TSF、候选、设置、学习、单 EXE 安装器 | preview22 本机 Win11/MSVC 八项 CTest；preview8/10 已有桌面记录；新包安装/物理多屏/宿主矩阵另行验收 |
-| Linux X11 / Wayland | Fcitx 5 插件、自定义词库后台切换、Debian 测试包 | 无头事件测试与包生命周期；真实桌面应用矩阵待验收 |
+| Windows 10 2004+/11 x64 | TSF、候选、设置、学习、单 EXE 安装器 | 有原生 CI 和隔离安装测试；新版本的真实宿主和物理多屏矩阵仍需验收 |
+| Linux X11 / Wayland | Fcitx 5 插件、自定义词库后台切换、Debian/Arch 预览包 | 有无头测试和隔离包生命周期；真实桌面应用矩阵仍需验收 |
 | Android | 共享核心 ARM64 编译检查 | 输入服务与软键盘尚未实现 |
 | 双拼、Windows ARM64/x86 | 已规划 | 尚未实现 |
 
@@ -32,7 +32,9 @@
 
 ## 安装和体验
 
-Windows 原生构建文件为 `chengyin-windows-x64-0.1.0-preview23-msvc.exe`；开发者的 MinGW
+从 preview38 起，官方基础词库可独立于引擎更新。Windows 设置的“关于”页显示基础词库版本，支持检查更新、回退和关闭登录时自动更新。Linux 的 Fcitx 完整词库构建可使用独立数据包。输入、个人词和学习档案留在本机。[官方词库维护与更新](docs/DICTIONARY_UPDATES.md)
+
+Windows 原生构建文件名以 `-msvc.exe` 结尾，具体版本见发布页；开发者的 MinGW
 交叉构建以 `-gnu.exe` 结尾。安装包自包含，不需要用户安装 Rust、Python 或额外运行库。
 安装后注销并重新登录，Win+Space 选择澄音；开始菜单打开设置。
 使用、升级、卸载和集中实测步骤见 [Windows 指南](platforms/windows/README.md)。
@@ -75,7 +77,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\platforms\windows\Buil
 
 - [开发指南](docs/DEVELOPMENT.md)：目录、构建、回归、配置通知、输入与资源生命周期。
 - [环境与复现](docs/ENVIRONMENT.md)：本次云环境、工具版本、验证边界。
-- [当前状态](docs/STATUS.md)、[本轮任务清单](docs/WINDOWS_TASKLIST.md)、[长期路线](docs/ROADMAP.md)。
+- [当前状态](docs/STATUS.md)、[本轮任务清单](docs/WINDOWS_TASKLIST.md)、[长期路线](docs/ROADMAP.md)、[preview37 之后的路线提案](docs/ROADMAP_POST_PREVIEW37.md)。
 - [架构](docs/ARCHITECTURE.md)、[C ABI](include/chengyin_ime.h)、[搜狗格式兼容](docs/SOGOU_COMPATIBILITY.md)。
 - [词库来源](data/README.md)、[第三方许可](platforms/windows/THIRD_PARTY.md)、[集中实测门槛](docs/WINDOWS_RELEASE_GATE.md)。
 

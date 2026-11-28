@@ -1,0 +1,1524 @@
+# 词库与许可
+
+加入下述八个现代生活词后的基线包含 184,190 条字词，可离线使用。`demo.tsv` 是本项目手写的
+98 条 MIT 示例，仅用于回归；不代表正式预载词库。
+
+| 来源 | 固定修订 | 许可 | 用法 |
+| --- | --- | --- | --- |
+| [Rime pinyin-simp](https://github.com/rime/rime-pinyin-simp) | [固定修订](sources/rime-pinyin-simp/SOURCE.json) | Apache-2.0 | 基础词条和音节表 |
+| [jieba](https://github.com/fxsjy/jieba) | [固定修订](sources/jieba/SOURCE.json) | MIT | 常用词及频率 |
+| [THUOCL](https://github.com/thunlp/THUOCL) | [固定修订](sources/thuocl/SOURCE.json) | MIT | IT、医学、法律等领域词 |
+| [phrase-pinyin-data](https://github.com/mozillazg/phrase-pinyin-data) | [固定修订](sources/phrase-pinyin-data/SOURCE.json) | MIT | 带显式读音的词 |
+| 澄音现代生活词 | [modern.tsv](modern.tsv) | MIT，授权全文见本页末尾 | 人工核定词形、音节和权重 |
+| Chengyin 自写搭配 | 本仓库 `associations.tsv` | MIT | 离线搭配基线，不是训练语料或准确率评测 |
+
+每个来源的原始文件、完整许可、修订和 SHA256 保存在 `sources/`。
+Rime 原始词典说明派生于 Android 开源 PinyinIME，保留原始头部和署名。
+代码的 GPL-3.0-or-later 许可不替代词库许可；Windows 安装包的 RUNTIME_LICENSES.zip
+同时保留四项词库的 LICENSE、README 和 SOURCE.json。
+
+主动排除的两个候选来源：`rime/rime-essay` 为 LGPL-3.0——排除发生在项目仍按 MIT
+分发时（当时不兼容）；改用 GPL-3.0-or-later 后 LGPL-3.0 已可并入，本任务不改变
+这一既定的词库取舍，是否重新评估由维护者决定。phrase-pinyin-data 的 `large_pinyin.txt`
+混入 CC-CEDICT（CC BY-SA）与汉典数据，再分发许可不清，只取该仓库中 README
+明示为 MIT 血统的 `pinyin.txt`。
+
+`python3 scripts/import_daily.py` 校验四个来源的原始文件哈希，离线重建
+`daily.tsv` 与 `syllables.txt`。Rime 的音节空格改为撇号、零权重改为 1、
+重复项采用最大权重。jieba 只取频率至少 30、2–6 字且每字在 Rime 中读音
+唯一的新增词；新增频率为 `max(1, jieba频率 // 50)`，原有词频保留。
+THUOCL 无自带读音，按 Rime 单字表推导，多音字与不在音节表中的读音一律不收；
+phrase-pinyin-data 用其自带读音（去声调）。新增词一律权重 1，不搬 THUOCL 的
+DF（那是另一语料的文档频次，与本词库词频不同尺度）。
+
+新增词还须通过三条规则（见脚本内注释与
+[docs/QUALITY_BASELINE.md](../docs/QUALITY_BASELINE.md) 的 I05 小节）：
+
+1. **有词频证据**：THUOCL 的 DF ≥ 1 或 jieba 词频 ≥ 1。THUOCL_animal 的
+   17,287 行中有 13,734 行 DF 为 0，即该语料从未统计到这些词。
+2. **不扰动既有排名**：目标键与首字母键在基线中的最高权重须为 0 或 ≥2。
+3. **不制造精确键压过模糊命中**：该词的字母串不能是某个基线键在一条已启用
+   模糊音规则下的“键入像”（否则会凭空造出一个 penalty 0 的精确键，压过原本
+   靠该规则命中的词）。
+
+构建时会分别打印三条规则跳过的候选数。现代生活词在四项词源合并后按显式读音加入。重复键保留较高权重。
+候选对照中发现有害变化时，把新增读音及具体用例列入 [review-hold.tsv](review-hold.tsv)，后续匹配规则改善时可重新评估。
+
+### 现代词的审查
+
+本次补录微信、网约车、共享单车、快递柜、云文档、人脸识别、双因素认证、健康码。四个旧词源没有独立的“微信”，THUOCL 的 IT 词表有“微信公众号”“微信支付”等较长词。现代生活词的读音和权重由本项目独立编写。微信取 288，使完整输入 `weixin` 的默认首选比原首选威信（287）高一级。其余七词取 1。修改这些权重应提交对应输入和旧候选的对照。
+
+### 更新与复验
+
+每周的 [词源检查](../.github/workflows/dictionary-sources.yml) 比对上游默认分支，只取清单内的文件。下载使用完整提交 ID。LICENSE 或 README 变化时，工作流列出具体来源并停下，待核实数据授权。更新草案附词条增删、权重变化和候选差异，经审阅的源文件可以断网重建。仓库的 `.gitattributes` 保留来源文件的原始字节，包括 THUOCL 地名表的 CR 行尾。
+
+```sh
+python3 scripts/refresh_dictionary_sources.py --check
+python3 scripts/refresh_dictionary_sources.py
+python3 scripts/import_daily.py
+cargo run --locked --release -p chengyin-cli -- --compile data/daily.tsv data/daily.mswydict
+python3 scripts/refresh_dictionary_sources.py --diff path/to/previous.tsv data/daily.tsv
+python3 scripts/dictionary_release.py --refresh
+```
+
+源码在 Windows 上以旧行尾规则检出过时，可在新的检出中验证原始字节与构建。验证首页基线时给 `CHENGYIN_BASE_DICTIONARY` 设置更新前的二进制词库路径，给 `CHENGYIN_REPORT_DIR` 设置报告输出目录，然后运行：
+
+```sh
+cargo test --release --locked -p chengyin-core --test first_page_baseline -- --ignored --exact review_dictionary_update
+```
+
+报告中的 `first-page-changes.tsv` 列出每一处不同的可见页面，可逐项核对候选文字、读音、权重和顺序。另一个文件 `first_page.txt` 是建议的新摘要。审阅完成后同步基线，通过两个输入模式的质量测试，再合入数据更新。
+
+```sh
+python3 scripts/import_daily.py
+cargo run --release -p chengyin-cli -- --compile data/daily.tsv data/daily.mswydict
+cargo run --release -p chengyin-cli -- --import 我的词库.scel 我的词库.mswydict
+```
+
+当前写出二进制 v2，兼容读取 v1。v2 沿用连续数组、UTF-8 池和 CRC32，
+允许规范词条拼音最长 255 字节；实际一次输入仍最多 63 字节，因此较长
+词条可用首拼输入。文字最多 256 UTF-8 字节，词库最多 250,000 条/64 MiB。
+
+共享导入器支持本项目二进制、UTF-8/UTF-16LE TSV、搜狗文本导出
+（例如 `'ni'hao 你好`）及经典搜狗 SCEL 0x44/0x45 格式。Windows 设置额外
+转换 GBK 文本。重复拼音/文字项取最大词频；追加导入保留原词库。
+格式边界与验证证据见 [搜狗兼容说明](../docs/SOGOU_COMPATIBILITY.md)。
+
+词库包含低频古字及异体字；整句由词图组合，不要求每句话预先存在。
+联想使用本地词库、常用搭配及当前会话偏好，不读取应用周边文本或联网。
+
+### modern.tsv 的 MIT 授权
+
+Copyright (c) 2026 Chengyin IME contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- sources/jieba/SOURCE.json ---
+{
+  "repository": "https://github.com/fxsjy/jieba",
+  "commit": "67fa2e36e72f69d9134b8a1037b83fbb070b9775",
+  "license": "MIT",
+  "files": {
+    "LICENSE": {
+      "sha256": "18ba0984839f85853b29fadaf992f7dba8fd0ca0fbeae34de2b8735222dc7a37",
+      "bytes": 1075
+    },
+    "README.md": {
+      "sha256": "d6754b68da8fae70d2fb93b8100f41d55e2c0c262230c1017a053ad8154d85c1",
+      "bytes": 31879
+    },
+    "dict.txt": {
+      "sha256": "7197c3211ddd98962b036cdf40324d1ea2bfaa12bd028e68faa70111a88e12a8",
+      "bytes": 5071852
+    }
+  }
+}
+
+--- sources/jieba/LICENSE ---
+The MIT License (MIT)
+
+Copyright (c) 2013 Sun Junyi
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+--- sources/jieba/README.md ---
+jieba
+========
+“结巴”中文分词：做最好的 Python 中文分词组件
+
+"Jieba" (Chinese for "to stutter") Chinese text segmentation: built to be the best Python Chinese word segmentation module.
+
+- _Scroll down for English documentation._
+
+
+特点
+========
+* 支持四种分词模式：
+    * 精确模式，试图将句子最精确地切开，适合文本分析；
+    * 全模式，把句子中所有的可以成词的词语都扫描出来, 速度非常快，但是不能解决歧义；
+    * 搜索引擎模式，在精确模式的基础上，对长词再次切分，提高召回率，适合用于搜索引擎分词。
+    * paddle模式，利用PaddlePaddle深度学习框架，训练序列标注（双向GRU）网络模型实现分词。同时支持词性标注。paddle模式使用需安装paddlepaddle-tiny，`pip install paddlepaddle-tiny==1.6.1`。目前paddle模式支持jieba v0.40及以上版本。jieba v0.40以下版本，请升级jieba，`pip install jieba --upgrade` 。[PaddlePaddle官网](https://www.paddlepaddle.org.cn/)
+* 支持繁体分词
+* 支持自定义词典
+* MIT 授权协议
+
+安装说明
+=======
+
+代码对 Python 2/3 均兼容
+
+* 全自动安装：`easy_install jieba` 或者 `pip install jieba` / `pip3 install jieba`
+* 半自动安装：先下载 http://pypi.python.org/pypi/jieba/ ，解压后运行 `python setup.py install`
+* 手动安装：将 jieba 目录放置于当前目录或者 site-packages 目录
+* 通过 `import jieba` 来引用
+* 如果需要使用paddle模式下的分词和词性标注功能，请先安装paddlepaddle-tiny，`pip install paddlepaddle-tiny==1.6.1`。
+
+算法
+========
+* 基于前缀词典实现高效的词图扫描，生成句子中汉字所有可能成词情况所构成的有向无环图 (DAG)
+* 采用了动态规划查找最大概率路径, 找出基于词频的最大切分组合
+* 对于未登录词，采用了基于汉字成词能力的 HMM 模型，使用了 Viterbi 算法
+
+主要功能
+=======
+1. 分词
+--------
+* `jieba.cut` 方法接受四个输入参数: 需要分词的字符串；cut_all 参数用来控制是否采用全模式；HMM 参数用来控制是否使用 HMM 模型；use_paddle 参数用来控制是否使用paddle模式下的分词模式，paddle模式采用延迟加载方式，通过enable_paddle接口安装paddlepaddle-tiny，并且import相关代码；
+* `jieba.cut_for_search` 方法接受两个参数：需要分词的字符串；是否使用 HMM 模型。该方法适合用于搜索引擎构建倒排索引的分词，粒度比较细
+* 待分词的字符串可以是 unicode 或 UTF-8 字符串、GBK 字符串。注意：不建议直接输入 GBK 字符串，可能无法预料地错误解码成 UTF-8
+* `jieba.cut` 以及 `jieba.cut_for_search` 返回的结构都是一个可迭代的 generator，可以使用 for 循环来获得分词后得到的每一个词语(unicode)，或者用
+* `jieba.lcut` 以及 `jieba.lcut_for_search` 直接返回 list
+* `jieba.Tokenizer(dictionary=DEFAULT_DICT)` 新建自定义分词器，可用于同时使用不同词典。`jieba.dt` 为默认分词器，所有全局分词相关函数都是该分词器的映射。
+
+代码示例
+
+```python
+# encoding=utf-8
+import jieba
+
+jieba.enable_paddle()# 启动paddle模式。 0.40版之后开始支持，早期版本不支持
+strs=["我来到北京清华大学","乒乓球拍卖完了","中国科学技术大学"]
+for str in strs:
+    seg_list = jieba.cut(str,use_paddle=True) # 使用paddle模式
+    print("Paddle Mode: " + '/'.join(list(seg_list)))
+
+seg_list = jieba.cut("我来到北京清华大学", cut_all=True)
+print("Full Mode: " + "/ ".join(seg_list))  # 全模式
+
+seg_list = jieba.cut("我来到北京清华大学", cut_all=False)
+print("Default Mode: " + "/ ".join(seg_list))  # 精确模式
+
+seg_list = jieba.cut("他来到了网易杭研大厦")  # 默认是精确模式
+print(", ".join(seg_list))
+
+seg_list = jieba.cut_for_search("小明硕士毕业于中国科学院计算所，后在日本京都大学深造")  # 搜索引擎模式
+print(", ".join(seg_list))
+```
+
+输出:
+
+    【全模式】: 我/ 来到/ 北京/ 清华/ 清华大学/ 华大/ 大学
+
+    【精确模式】: 我/ 来到/ 北京/ 清华大学
+
+    【新词识别】：他, 来到, 了, 网易, 杭研, 大厦    (此处，“杭研”并没有在词典中，但是也被Viterbi算法识别出来了)
+
+    【搜索引擎模式】： 小明, 硕士, 毕业, 于, 中国, 科学, 学院, 科学院, 中国科学院, 计算, 计算所, 后, 在, 日本, 京都, 大学, 日本京都大学, 深造
+
+2. 添加自定义词典
+----------------
+
+### 载入词典
+
+* 开发者可以指定自己自定义的词典，以便包含 jieba 词库里没有的词。虽然 jieba 有新词识别能力，但是自行添加新词可以保证更高的正确率
+* 用法： jieba.load_userdict(file_name) # file_name 为文件类对象或自定义词典的路径
+* 词典格式和 `dict.txt` 一样，一个词占一行；每一行分三部分：词语、词频（可省略）、词性（可省略），用空格隔开，顺序不可颠倒。`file_name` 若为路径或二进制方式打开的文件，则文件必须为 UTF-8 编码。
+* 词频省略时使用自动计算的能保证分出该词的词频。
+
+**例如：**
+
+```
+创新办 3 i
+云计算 5
+凱特琳 nz
+台中
+```
+
+* 更改分词器（默认为 `jieba.dt`）的 `tmp_dir` 和 `cache_file` 属性，可分别指定缓存文件所在的文件夹及其文件名，用于受限的文件系统。
+
+* 范例：
+
+    * 自定义词典：https://github.com/fxsjy/jieba/blob/master/test/userdict.txt
+
+    * 用法示例：https://github.com/fxsjy/jieba/blob/master/test/test_userdict.py
+
+
+        * 之前： 李小福 / 是 / 创新 / 办 / 主任 / 也 / 是 / 云 / 计算 / 方面 / 的 / 专家 /
+
+        * 加载自定义词库后：　李小福 / 是 / 创新办 / 主任 / 也 / 是 / 云计算 / 方面 / 的 / 专家 /
+
+### 调整词典
+
+* 使用 `add_word(word, freq=None, tag=None)` 和 `del_word(word)` 可在程序中动态修改词典。
+* 使用 `suggest_freq(segment, tune=True)` 可调节单个词语的词频，使其能（或不能）被分出来。
+
+* 注意：自动计算的词频在使用 HMM 新词发现功能时可能无效。
+
+代码示例：
+
+```pycon
+>>> print('/'.join(jieba.cut('如果放到post中将出错。', HMM=False)))
+如果/放到/post/中将/出错/。
+>>> jieba.suggest_freq(('中', '将'), True)
+494
+>>> print('/'.join(jieba.cut('如果放到post中将出错。', HMM=False)))
+如果/放到/post/中/将/出错/。
+>>> print('/'.join(jieba.cut('「台中」正确应该不会被切开', HMM=False)))
+「/台/中/」/正确/应该/不会/被/切开
+>>> jieba.suggest_freq('台中', True)
+69
+>>> print('/'.join(jieba.cut('「台中」正确应该不会被切开', HMM=False)))
+「/台中/」/正确/应该/不会/被/切开
+```
+
+* "通过用户自定义词典来增强歧义纠错能力" --- https://github.com/fxsjy/jieba/issues/14
+
+3. 关键词提取
+-------------
+### 基于 TF-IDF 算法的关键词抽取
+
+`import jieba.analyse`
+
+* jieba.analyse.extract_tags(sentence, topK=20, withWeight=False, allowPOS=())
+  * sentence 为待提取的文本
+  * topK 为返回几个 TF/IDF 权重最大的关键词，默认值为 20
+  * withWeight 为是否一并返回关键词权重值，默认值为 False
+  * allowPOS 仅包括指定词性的词，默认值为空，即不筛选
+* jieba.analyse.TFIDF(idf_path=None) 新建 TFIDF 实例，idf_path 为 IDF 频率文件
+
+代码示例 （关键词提取）
+
+https://github.com/fxsjy/jieba/blob/master/test/extract_tags.py
+
+关键词提取所使用逆向文件频率（IDF）文本语料库可以切换成自定义语料库的路径
+
+* 用法： jieba.analyse.set_idf_path(file_name) # file_name为自定义语料库的路径
+* 自定义语料库示例：https://github.com/fxsjy/jieba/blob/master/extra_dict/idf.txt.big
+* 用法示例：https://github.com/fxsjy/jieba/blob/master/test/extract_tags_idfpath.py
+
+关键词提取所使用停止词（Stop Words）文本语料库可以切换成自定义语料库的路径
+
+* 用法： jieba.analyse.set_stop_words(file_name) # file_name为自定义语料库的路径
+* 自定义语料库示例：https://github.com/fxsjy/jieba/blob/master/extra_dict/stop_words.txt
+* 用法示例：https://github.com/fxsjy/jieba/blob/master/test/extract_tags_stop_words.py
+
+关键词一并返回关键词权重值示例
+
+* 用法示例：https://github.com/fxsjy/jieba/blob/master/test/extract_tags_with_weight.py
+
+### 基于 TextRank 算法的关键词抽取
+
+* jieba.analyse.textrank(sentence, topK=20, withWeight=False, allowPOS=('ns', 'n', 'vn', 'v')) 直接使用，接口相同，注意默认过滤词性。
+* jieba.analyse.TextRank() 新建自定义 TextRank 实例
+
+算法论文： [TextRank: Bringing Order into Texts](http://web.eecs.umich.edu/~mihalcea/papers/mihalcea.emnlp04.pdf)
+
+#### 基本思想:
+
+1. 将待抽取关键词的文本进行分词
+2. 以固定窗口大小(默认为5，通过span属性调整)，词之间的共现关系，构建图
+3. 计算图中节点的PageRank，注意是无向带权图
+
+#### 使用示例:
+
+见 [test/demo.py](https://github.com/fxsjy/jieba/blob/master/test/demo.py)
+
+4. 词性标注
+-----------
+* `jieba.posseg.POSTokenizer(tokenizer=None)` 新建自定义分词器，`tokenizer` 参数可指定内部使用的 `jieba.Tokenizer` 分词器。`jieba.posseg.dt` 为默认词性标注分词器。
+* 标注句子分词后每个词的词性，采用和 ictclas 兼容的标记法。
+* 除了jieba默认分词模式，提供paddle模式下的词性标注功能。paddle模式采用延迟加载方式，通过enable_paddle()安装paddlepaddle-tiny，并且import相关代码；
+* 用法示例
+
+```pycon
+>>> import jieba
+>>> import jieba.posseg as pseg
+>>> words = pseg.cut("我爱北京天安门") #jieba默认模式
+>>> jieba.enable_paddle() #启动paddle模式。 0.40版之后开始支持，早期版本不支持
+>>> words = pseg.cut("我爱北京天安门",use_paddle=True) #paddle模式
+>>> for word, flag in words:
+...    print('%s %s' % (word, flag))
+...
+我 r
+爱 v
+北京 ns
+天安门 ns
+```
+
+paddle模式词性标注对应表如下：
+
+paddle模式词性和专名类别标签集合如下表，其中词性标签 24 个（小写字母），专名类别标签 4 个（大写字母）。
+
+| 标签 | 含义     | 标签 | 含义     | 标签 | 含义     | 标签 | 含义     |
+| ---- | -------- | ---- | -------- | ---- | -------- | ---- | -------- |
+| n    | 普通名词 | f    | 方位名词 | s    | 处所名词 | t    | 时间     |
+| nr   | 人名     | ns   | 地名     | nt   | 机构名   | nw   | 作品名   |
+| nz   | 其他专名 | v    | 普通动词 | vd   | 动副词   | vn   | 名动词   |
+| a    | 形容词   | ad   | 副形词   | an   | 名形词   | d    | 副词     |
+| m    | 数量词   | q    | 量词     | r    | 代词     | p    | 介词     |
+| c    | 连词     | u    | 助词     | xc   | 其他虚词 | w    | 标点符号 |
+| PER  | 人名     | LOC  | 地名     | ORG  | 机构名   | TIME | 时间     |
+
+
+5. 并行分词
+-----------
+* 原理：将目标文本按行分隔后，把各行文本分配到多个 Python 进程并行分词，然后归并结果，从而获得分词速度的可观提升
+* 基于 python 自带的 multiprocessing 模块，目前暂不支持 Windows
+* 用法：
+    * `jieba.enable_parallel(4)` # 开启并行分词模式，参数为并行进程数
+    * `jieba.disable_parallel()` # 关闭并行分词模式
+
+* 例子：https://github.com/fxsjy/jieba/blob/master/test/parallel/test_file.py
+
+* 实验结果：在 4 核 3.4GHz Linux 机器上，对金庸全集进行精确分词，获得了 1MB/s 的速度，是单进程版的 3.3 倍。
+
+* **注意**：并行分词仅支持默认分词器 `jieba.dt` 和 `jieba.posseg.dt`。
+
+6. Tokenize：返回词语在原文的起止位置
+----------------------------------
+* 注意，输入参数只接受 unicode
+* 默认模式
+
+```python
+result = jieba.tokenize(u'永和服装饰品有限公司')
+for tk in result:
+    print("word %s\t\t start: %d \t\t end:%d" % (tk[0],tk[1],tk[2]))
+```
+
+```
+word 永和                start: 0                end:2
+word 服装                start: 2                end:4
+word 饰品                start: 4                end:6
+word 有限公司            start: 6                end:10
+
+```
+
+* 搜索模式
+
+```python
+result = jieba.tokenize(u'永和服装饰品有限公司', mode='search')
+for tk in result:
+    print("word %s\t\t start: %d \t\t end:%d" % (tk[0],tk[1],tk[2]))
+```
+
+```
+word 永和                start: 0                end:2
+word 服装                start: 2                end:4
+word 饰品                start: 4                end:6
+word 有限                start: 6                end:8
+word 公司                start: 8                end:10
+word 有限公司            start: 6                end:10
+```
+
+
+7. ChineseAnalyzer for Whoosh 搜索引擎
+--------------------------------------------
+* 引用： `from jieba.analyse import ChineseAnalyzer`
+* 用法示例：https://github.com/fxsjy/jieba/blob/master/test/test_whoosh.py
+
+8. 命令行分词
+-------------------
+
+使用示例：`python -m jieba news.txt > cut_result.txt`
+
+命令行选项（翻译）：
+
+    使用: python -m jieba [options] filename
+
+    结巴命令行界面。
+
+    固定参数:
+      filename              输入文件
+
+    可选参数:
+      -h, --help            显示此帮助信息并退出
+      -d [DELIM], --delimiter [DELIM]
+                            使用 DELIM 分隔词语，而不是用默认的' / '。
+                            若不指定 DELIM，则使用一个空格分隔。
+      -p [DELIM], --pos [DELIM]
+                            启用词性标注；如果指定 DELIM，词语和词性之间
+                            用它分隔，否则用 _ 分隔
+      -D DICT, --dict DICT  使用 DICT 代替默认词典
+      -u USER_DICT, --user-dict USER_DICT
+                            使用 USER_DICT 作为附加词典，与默认词典或自定义词典配合使用
+      -a, --cut-all         全模式分词（不支持词性标注）
+      -n, --no-hmm          不使用隐含马尔可夫模型
+      -q, --quiet           不输出载入信息到 STDERR
+      -V, --version         显示版本信息并退出
+
+    如果没有指定文件名，则使用标准输入。
+
+`--help` 选项输出：
+
+    $> python -m jieba --help
+    Jieba command line interface.
+
+    positional arguments:
+      filename              input file
+
+    optional arguments:
+      -h, --help            show this help message and exit
+      -d [DELIM], --delimiter [DELIM]
+                            use DELIM instead of ' / ' for word delimiter; or a
+                            space if it is used without DELIM
+      -p [DELIM], --pos [DELIM]
+                            enable POS tagging; if DELIM is specified, use DELIM
+                            instead of '_' for POS delimiter
+      -D DICT, --dict DICT  use DICT as dictionary
+      -u USER_DICT, --user-dict USER_DICT
+                            use USER_DICT together with the default dictionary or
+                            DICT (if specified)
+      -a, --cut-all         full pattern cutting (ignored with POS tagging)
+      -n, --no-hmm          don't use the Hidden Markov Model
+      -q, --quiet           don't print loading messages to stderr
+      -V, --version         show program's version number and exit
+
+    If no filename specified, use STDIN instead.
+
+延迟加载机制
+------------
+
+jieba 采用延迟加载，`import jieba` 和 `jieba.Tokenizer()` 不会立即触发词典的加载，一旦有必要才开始加载词典构建前缀字典。如果你想手工初始 jieba，也可以手动初始化。
+
+    import jieba
+    jieba.initialize()  # 手动初始化（可选）
+
+
+在 0.28 之前的版本是不能指定主词典的路径的，有了延迟加载机制后，你可以改变主词典的路径:
+
+    jieba.set_dictionary('data/dict.txt.big')
+
+例子： https://github.com/fxsjy/jieba/blob/master/test/test_change_dictpath.py
+
+其他词典
+========
+1. 占用内存较小的词典文件
+https://github.com/fxsjy/jieba/raw/master/extra_dict/dict.txt.small
+
+2. 支持繁体分词更好的词典文件
+https://github.com/fxsjy/jieba/raw/master/extra_dict/dict.txt.big
+
+下载你所需要的词典，然后覆盖 jieba/dict.txt 即可；或者用 `jieba.set_dictionary('data/dict.txt.big')`
+
+其他语言实现
+==========
+
+结巴分词 Java 版本
+----------------
+作者：piaolingxue
+地址：https://github.com/huaban/jieba-analysis
+
+结巴分词 C++ 版本
+----------------
+作者：yanyiwu
+地址：https://github.com/yanyiwu/cppjieba
+
+结巴分词 Rust 版本
+----------------
+作者：messense, MnO2
+地址：https://github.com/messense/jieba-rs
+
+结巴分词 Node.js 版本
+----------------
+作者：yanyiwu
+地址：https://github.com/yanyiwu/nodejieba
+
+结巴分词 Erlang 版本
+----------------
+作者：falood
+地址：https://github.com/falood/exjieba
+
+结巴分词 R 版本
+----------------
+作者：qinwf
+地址：https://github.com/qinwf/jiebaR
+
+结巴分词 iOS 版本
+----------------
+作者：yanyiwu
+地址：https://github.com/yanyiwu/iosjieba
+
+结巴分词 PHP 版本
+----------------
+作者：fukuball
+地址：https://github.com/fukuball/jieba-php
+
+结巴分词 .NET(C#) 版本
+----------------
+作者：anderscui
+地址：https://github.com/anderscui/jieba.NET/
+
+结巴分词 Go 版本
+----------------
+
++ 作者: wangbin 地址: https://github.com/wangbin/jiebago
++ 作者: yanyiwu 地址: https://github.com/yanyiwu/gojieba
+
+结巴分词Android版本
+------------------
++ 作者   Dongliang.W  地址：https://github.com/452896915/jieba-android
+
+
+友情链接
+=========
+* https://github.com/baidu/lac   百度中文词法分析（分词+词性+专名）系统
+* https://github.com/baidu/AnyQ  百度FAQ自动问答系统
+* https://github.com/baidu/Senta 百度情感识别系统
+
+系统集成
+========
+1. Solr: https://github.com/sing1ee/jieba-solr
+
+分词速度
+=========
+* 1.5 MB / Second in Full Mode
+* 400 KB / Second in Default Mode
+* 测试环境: Intel(R) Core(TM) i7-2600 CPU @ 3.4GHz；《围城》.txt
+
+常见问题
+=========
+
+## 1. 模型的数据是如何生成的？
+
+详见： https://github.com/fxsjy/jieba/issues/7
+
+## 2. “台中”总是被切成“台 中”？（以及类似情况）
+
+P(台中) ＜ P(台)×P(中)，“台中”词频不够导致其成词概率较低
+
+解决方法：强制调高词频
+
+`jieba.add_word('台中')` 或者 `jieba.suggest_freq('台中', True)`
+
+## 3. “今天天气 不错”应该被切成“今天 天气 不错”？（以及类似情况）
+
+解决方法：强制调低词频
+
+`jieba.suggest_freq(('今天', '天气'), True)`
+
+或者直接删除该词 `jieba.del_word('今天天气')`
+
+## 4. 切出了词典中没有的词语，效果不理想？
+
+解决方法：关闭新词发现
+
+`jieba.cut('丰田太省了', HMM=False)`
+`jieba.cut('我们中出了一个叛徒', HMM=False)`
+
+**更多问题请点击**：https://github.com/fxsjy/jieba/issues?sort=updated&state=closed
+
+修订历史
+==========
+https://github.com/fxsjy/jieba/blob/master/Changelog
+
+--------------------
+
+jieba
+========
+"Jieba" (Chinese for "to stutter") Chinese text segmentation: built to be the best Python Chinese word segmentation module.
+
+Features
+========
+* Support three types of segmentation mode:
+
+1. Accurate Mode attempts to cut the sentence into the most accurate segmentations, which is suitable for text analysis.
+2. Full Mode gets all the possible words from the sentence. Fast but not accurate.
+3. Search Engine Mode, based on the Accurate Mode, attempts to cut long words into several short words, which can raise the recall rate. Suitable for search engines.
+
+* Supports Traditional Chinese
+* Supports customized dictionaries
+* MIT License
+
+
+Online demo
+=========
+http://jiebademo.ap01.aws.af.cm/
+
+(Powered by Appfog)
+
+Usage
+========
+* Fully automatic installation: `easy_install jieba` or `pip install jieba`
+* Semi-automatic installation: Download http://pypi.python.org/pypi/jieba/ , run `python setup.py install` after extracting.
+* Manual installation: place the `jieba` directory in the current directory or python `site-packages` directory.
+* `import jieba`.
+
+Algorithm
+========
+* Based on a prefix dictionary structure to achieve efficient word graph scanning. Build a directed acyclic graph (DAG) for all possible word combinations.
+* Use dynamic programming to find the most probable combination based on the word frequency.
+* For unknown words, a HMM-based model is used with the Viterbi algorithm.
+
+Main Functions
+==============
+
+1. Cut
+--------
+* The `jieba.cut` function accepts three input parameters: the first parameter is the string to be cut; the second parameter is `cut_all`, controlling the cut mode; the third parameter is to control whether to use the Hidden Markov Model.
+* `jieba.cut_for_search` accepts two parameter: the string to be cut; whether to use the Hidden Markov Model. This will cut the sentence into short words suitable for search engines.
+* The input string can be an unicode/str object, or a str/bytes object which is encoded in UTF-8 or GBK. Note that using GBK encoding is not recommended because it may be unexpectly decoded as UTF-8.
+* `jieba.cut` and `jieba.cut_for_search` returns an generator, from which you can use a `for` loop to get the segmentation result (in unicode).
+* `jieba.lcut` and `jieba.lcut_for_search` returns a list.
+* `jieba.Tokenizer(dictionary=DEFAULT_DICT)` creates a new customized Tokenizer, which enables you to use different dictionaries at the same time. `jieba.dt` is the default Tokenizer, to which almost all global functions are mapped.
+
+
+**Code example: segmentation**
+
+```python
+#encoding=utf-8
+import jieba
+
+seg_list = jieba.cut("我来到北京清华大学", cut_all=True)
+print("Full Mode: " + "/ ".join(seg_list))  # 全模式
+
+seg_list = jieba.cut("我来到北京清华大学", cut_all=False)
+print("Default Mode: " + "/ ".join(seg_list))  # 默认模式
+
+seg_list = jieba.cut("他来到了网易杭研大厦")
+print(", ".join(seg_list))
+
+seg_list = jieba.cut_for_search("小明硕士毕业于中国科学院计算所，后在日本京都大学深造")  # 搜索引擎模式
+print(", ".join(seg_list))
+```
+
+Output:
+
+    [Full Mode]: 我/ 来到/ 北京/ 清华/ 清华大学/ 华大/ 大学
+
+    [Accurate Mode]: 我/ 来到/ 北京/ 清华大学
+
+    [Unknown Words Recognize] 他, 来到, 了, 网易, 杭研, 大厦    (In this case, "杭研" is not in the dictionary, but is identified by the Viterbi algorithm)
+
+    [Search Engine Mode]： 小明, 硕士, 毕业, 于, 中国, 科学, 学院, 科学院, 中国科学院, 计算, 计算所, 后, 在, 日本, 京都, 大学, 日本京都大学, 深造
+
+
+2. Add a custom dictionary
+----------------------------
+
+### Load dictionary
+
+* Developers can specify their own custom dictionary to be included in the jieba default dictionary. Jieba is able to identify new words, but you can add your own new words can ensure a higher accuracy.
+* Usage： `jieba.load_userdict(file_name)` # file_name is a file-like object or the path of the custom dictionary
+* The dictionary format is the same as that of `dict.txt`: one word per line; each line is divided into three parts separated by a space: word, word frequency, POS tag. If `file_name` is a path or a file opened in binary mode, the dictionary must be UTF-8 encoded.
+* The word frequency and POS tag can be omitted respectively. The word frequency will be filled with a suitable value if omitted.
+
+**For example:**
+
+```
+创新办 3 i
+云计算 5
+凱特琳 nz
+台中
+```
+
+
+* Change a Tokenizer's `tmp_dir` and `cache_file` to specify the path of the cache file, for using on a restricted file system.
+
+* Example:
+
+        云计算 5
+        李小福 2
+        创新办 3
+
+        [Before]： 李小福 / 是 / 创新 / 办 / 主任 / 也 / 是 / 云 / 计算 / 方面 / 的 / 专家 /
+
+        [After]：　李小福 / 是 / 创新办 / 主任 / 也 / 是 / 云计算 / 方面 / 的 / 专家 /
+
+
+### Modify dictionary
+
+* Use `add_word(word, freq=None, tag=None)` and `del_word(word)` to modify the dictionary dynamically in programs.
+* Use `suggest_freq(segment, tune=True)` to adjust the frequency of a single word so that it can (or cannot) be segmented.
+
+* Note that HMM may affect the final result.
+
+Example:
+
+```pycon
+>>> print('/'.join(jieba.cut('如果放到post中将出错。', HMM=False)))
+如果/放到/post/中将/出错/。
+>>> jieba.suggest_freq(('中', '将'), True)
+494
+>>> print('/'.join(jieba.cut('如果放到post中将出错。', HMM=False)))
+如果/放到/post/中/将/出错/。
+>>> print('/'.join(jieba.cut('「台中」正确应该不会被切开', HMM=False)))
+「/台/中/」/正确/应该/不会/被/切开
+>>> jieba.suggest_freq('台中', True)
+69
+>>> print('/'.join(jieba.cut('「台中」正确应该不会被切开', HMM=False)))
+「/台中/」/正确/应该/不会/被/切开
+```
+
+3. Keyword Extraction
+-----------------------
+`import jieba.analyse`
+
+* `jieba.analyse.extract_tags(sentence, topK=20, withWeight=False, allowPOS=())`
+  * `sentence`: the text to be extracted
+  * `topK`: return how many keywords with the highest TF/IDF weights. The default value is 20
+  * `withWeight`: whether return TF/IDF weights with the keywords. The default value is False
+  * `allowPOS`: filter words with which POSs are included. Empty for no filtering.
+* `jieba.analyse.TFIDF(idf_path=None)` creates a new TFIDF instance, `idf_path` specifies IDF file path.
+
+Example (keyword extraction)
+
+https://github.com/fxsjy/jieba/blob/master/test/extract_tags.py
+
+Developers can specify their own custom IDF corpus in jieba keyword extraction
+
+* Usage： `jieba.analyse.set_idf_path(file_name) # file_name is the path for the custom corpus`
+* Custom Corpus Sample：https://github.com/fxsjy/jieba/blob/master/extra_dict/idf.txt.big
+* Sample Code：https://github.com/fxsjy/jieba/blob/master/test/extract_tags_idfpath.py
+
+Developers can specify their own custom stop words corpus in jieba keyword extraction
+
+* Usage： `jieba.analyse.set_stop_words(file_name) # file_name is the path for the custom corpus`
+* Custom Corpus Sample：https://github.com/fxsjy/jieba/blob/master/extra_dict/stop_words.txt
+* Sample Code：https://github.com/fxsjy/jieba/blob/master/test/extract_tags_stop_words.py
+
+There's also a [TextRank](http://web.eecs.umich.edu/~mihalcea/papers/mihalcea.emnlp04.pdf) implementation available.
+
+Use: `jieba.analyse.textrank(sentence, topK=20, withWeight=False, allowPOS=('ns', 'n', 'vn', 'v'))`
+
+Note that it filters POS by default.
+
+`jieba.analyse.TextRank()` creates a new TextRank instance.
+
+4. Part of Speech Tagging
+-------------------------
+* `jieba.posseg.POSTokenizer(tokenizer=None)` creates a new customized Tokenizer. `tokenizer` specifies the jieba.Tokenizer to internally use. `jieba.posseg.dt` is the default POSTokenizer.
+* Tags the POS of each word after segmentation, using labels compatible with ictclas.
+* Example:
+
+```pycon
+>>> import jieba.posseg as pseg
+>>> words = pseg.cut("我爱北京天安门")
+>>> for w in words:
+...    print('%s %s' % (w.word, w.flag))
+...
+我 r
+爱 v
+北京 ns
+天安门 ns
+```
+
+5. Parallel Processing
+----------------------
+* Principle: Split target text by line, assign the lines into multiple Python processes, and then merge the results, which is considerably faster.
+* Based on the multiprocessing module of Python.
+* Usage:
+    * `jieba.enable_parallel(4)` # Enable parallel processing. The parameter is the number of processes.
+    * `jieba.disable_parallel()` # Disable parallel processing.
+
+* Example:
+    https://github.com/fxsjy/jieba/blob/master/test/parallel/test_file.py
+
+* Result: On a four-core 3.4GHz Linux machine, do accurate word segmentation on Complete Works of Jin Yong, and the speed reaches 1MB/s, which is 3.3 times faster than the single-process version.
+
+* **Note** that parallel processing supports only default tokenizers, `jieba.dt` and `jieba.posseg.dt`.
+
+6. Tokenize: return words with position
+----------------------------------------
+* The input must be unicode
+* Default mode
+
+```python
+result = jieba.tokenize(u'永和服装饰品有限公司')
+for tk in result:
+    print("word %s\t\t start: %d \t\t end:%d" % (tk[0],tk[1],tk[2]))
+```
+
+```
+word 永和                start: 0                end:2
+word 服装                start: 2                end:4
+word 饰品                start: 4                end:6
+word 有限公司            start: 6                end:10
+
+```
+
+* Search mode
+
+```python
+result = jieba.tokenize(u'永和服装饰品有限公司',mode='search')
+for tk in result:
+    print("word %s\t\t start: %d \t\t end:%d" % (tk[0],tk[1],tk[2]))
+```
+
+```
+word 永和                start: 0                end:2
+word 服装                start: 2                end:4
+word 饰品                start: 4                end:6
+word 有限                start: 6                end:8
+word 公司                start: 8                end:10
+word 有限公司            start: 6                end:10
+```
+
+
+7. ChineseAnalyzer for Whoosh
+-------------------------------
+* `from jieba.analyse import ChineseAnalyzer`
+* Example: https://github.com/fxsjy/jieba/blob/master/test/test_whoosh.py
+
+8. Command Line Interface
+--------------------------------
+
+    $> python -m jieba --help
+    Jieba command line interface.
+
+    positional arguments:
+      filename              input file
+
+    optional arguments:
+      -h, --help            show this help message and exit
+      -d [DELIM], --delimiter [DELIM]
+                            use DELIM instead of ' / ' for word delimiter; or a
+                            space if it is used without DELIM
+      -p [DELIM], --pos [DELIM]
+                            enable POS tagging; if DELIM is specified, use DELIM
+                            instead of '_' for POS delimiter
+      -D DICT, --dict DICT  use DICT as dictionary
+      -u USER_DICT, --user-dict USER_DICT
+                            use USER_DICT together with the default dictionary or
+                            DICT (if specified)
+      -a, --cut-all         full pattern cutting (ignored with POS tagging)
+      -n, --no-hmm          don't use the Hidden Markov Model
+      -q, --quiet           don't print loading messages to stderr
+      -V, --version         show program's version number and exit
+
+    If no filename specified, use STDIN instead.
+
+Initialization
+---------------
+By default, Jieba don't build the prefix dictionary unless it's necessary. This takes 1-3 seconds, after which it is not initialized again. If you want to initialize Jieba manually, you can call:
+
+    import jieba
+    jieba.initialize()  # (optional)
+
+You can also specify the dictionary (not supported before version 0.28) :
+
+    jieba.set_dictionary('data/dict.txt.big')
+
+
+Using Other Dictionaries
+===========================
+
+It is possible to use your own dictionary with Jieba, and there are also two dictionaries ready for download:
+
+1. A smaller dictionary for a smaller memory footprint:
+https://github.com/fxsjy/jieba/raw/master/extra_dict/dict.txt.small
+
+2. There is also a bigger dictionary that has better support for traditional Chinese (繁體):
+https://github.com/fxsjy/jieba/raw/master/extra_dict/dict.txt.big
+
+By default, an in-between dictionary is used, called `dict.txt` and included in the distribution.
+
+In either case, download the file you want, and then call `jieba.set_dictionary('data/dict.txt.big')` or just replace the existing `dict.txt`.
+
+Segmentation speed
+=========
+* 1.5 MB / Second in Full Mode
+* 400 KB / Second in Default Mode
+* Test Env: Intel(R) Core(TM) i7-2600 CPU @ 3.4GHz；《围城》.txt
+
+
+--- sources/phrase-pinyin-data/SOURCE.json ---
+{
+  "files": {
+    "LICENSE": {
+      "bytes": 1066,
+      "sha256": "89ac55df747e4776088c3e77531ef61b973a1a59dd8e6a4548a58996da9a4f70"
+    },
+    "README.md": {
+      "bytes": 2565,
+      "sha256": "79e9b1a13e6948af49c055a75a792df7844429bb8de3d38c75f383886e100654"
+    },
+    "pinyin.txt": {
+      "bytes": 1257452,
+      "sha256": "8dc18f4d07772759d8a96ca3a0882d5aa8b5db012fe654c71ed5e48a6a457aa8"
+    }
+  },
+  "license": "MIT",
+  "note": "Only pinyin.txt is used. large_pinyin.txt mixes CC-CEDICT (CC BY-SA) and zdic data and is deliberately excluded; see data/README.md.",
+  "repository": "https://github.com/mozillazg/phrase-pinyin-data",
+  "revision": "99b9fa87503f6598c94dd7c083c170b71675410b"
+}
+
+--- sources/phrase-pinyin-data/LICENSE ---
+MIT License
+
+Copyright (c) 2017 mozillazg
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- sources/phrase-pinyin-data/README.md ---
+# phrase-pinyin-data [![Build Status](https://travis-ci.org/mozillazg/phrase-pinyin-data.svg?branch=master)](https://travis-ci.org/mozillazg/phrase-pinyin-data)
+
+词语拼音数据。
+
+
+## 数据介绍
+
+拼音数据的格式：
+
+```
+{phrase}: {pinyin}
+```
+
+* 以 `#` 开头的行是注释
+* 行尾的 `#` 也是注释
+* `{phrase}` 汉字词语
+* `{pinyin}` 词语的拼音，使用空格分隔每个汉字的拼音
+* 一行一个词语的读音，有多个音的词语会出现在多行
+* 示例：
+
+  ```
+  # 注释
+  中国: zhōng guó
+  北京: běi jīng  # 注释
+  ```
+
+文件说明:
+
+* `overwrite.txt`: 手工纠正的拼音数据
+* `pinyin.txt`: `pinyin.txt + overwrite.txt` 后的拼音数据
+* `zdic_cibs.txt`: [汉典网](http://www.zdic.net/) 汉语词典拼音数据
+* `zdic_cybs.txt`: [汉典网](http://www.zdic.net/) 成语词典拼音数据
+* `cc_cedict.txt`: [cc-cedict.org](https://cc-cedict.org/) 拼音数据
+<!-- * `espeak_zh_listx.txt`: [espeak](http://espeak.sourceforge.net/data/) 中 `zh_listx.zip` 中包含的部分词语发音 -->
+<!-- * `large_pinyin.txt`: `zdic_cibs.txt + zdic_cybs.txt + cc_cedict.txt + pinyin.txt + espeak_zh_listx.txt + overwrite.txt` 后的拼音数据 -->
+* `di.txt`: 纠正部分短语中 `地` 的拼音 (可以直接修改)
+* `large_pinyin.txt`: `zdic_cibs.txt + zdic_cybs.txt + cc_cedict.txt + pinyin.txt + di.txt + overwrite.txt` 后的拼音数据
+
+## 修改数据
+
+* 修改 `pinyin.txt` 或 `overwrite.txt` 都可以了
+* 执行 `make merge` 命令可以按照合并规则生成最新的 `pinyin.txt` 和 `large_pinyin.txt`
+
+
+## 参考资料
+
+* 初始数据基于 [phrases-dict.js](https://github.com/hotoo/pinyin/blob/05f74496c34ccb32db1a0fd0b358a798a22a51e5/data/phrases-dict.js) 和 [phrases\_dict.py](https://github.com/mozillazg/python-pinyin/blob/366de0363ff1fb9a718ce668448bea59de09a4bf/pypinyin/phrases_dict.py)
+* [汉典 zdic.net](http://www.zdic.net/)
+* [字海网，叶典网](http://zisea.com/)
+* [国学大师国学网](http://www.guoxuedashi.com/)
+* [CC-CEDICT download - MDBG English to Chinese dictionary](http://www.mdbg.net/chindict/chindict.php?page=cc-cedict)
+* [漢語大詞典](http://www.ivantsoi.com/hydcd/search.html)
+
+
+## 相关项目
+
+* [mozillazg/pinyin-data](https://github.com/mozillazg/pinyin-data): 汉字拼音数据
+* [mozillazg/python-pinyin](https://github.com/mozillazg/python-pinyin): 汉字转拼音(pypinyin)
+* [mozillazg/pypinyin-dict](https://github.com/mozillazg/pypinyin-dict): 在 pypinyin 项目中使用 phrase-pinyin-data 里不同数据文件里的数据
+
+--- sources/rime-pinyin-simp/SOURCE.json ---
+{
+  "repository": "https://github.com/rime/rime-pinyin-simp",
+  "revision": "0c6861ef7420ee780270ca6d993d18d4101049d0",
+  "license": "Apache-2.0",
+  "files": {
+    "pinyin_simp.dict.yaml": {
+      "bytes": 1266216,
+      "sha256": "e341598343a0f0f2035bb1aafc34a7f3bb7887deeecb3f60796262aaa2983e6b"
+    },
+    "LICENSE": {
+      "bytes": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    "README.md": {
+      "bytes": 255,
+      "sha256": "bc51038baf2408cc5ec9eba680634cfd4ec07f905a636644839daff1a94055c9"
+    }
+  }
+}
+
+--- sources/rime-pinyin-simp/LICENSE ---
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright [yyyy] [name of copyright owner]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+
+--- sources/rime-pinyin-simp/README.md ---
+# 袖珍简化字拼音
+
+配方： ℞ **pinyin-simp**
+
+[Rime](https://rime.im) 袖珍简化字拼音輸入方案
+
+## 安裝
+
+[東風破](https://github.com/rime/plum) 安裝口令： `bash rime-install pinyin-simp`
+
+授權條款：見 [LICENSE](LICENSE)
+
+--- sources/thuocl/SOURCE.json ---
+{
+  "files": {
+    "LICENSE": {
+      "bytes": 1063,
+      "sha256": "db4b8cca414db4cf487b933d07a0514f77caf44f9f3d392f2bc9d7ba0d511c58"
+    },
+    "README.md": {
+      "bytes": 7104,
+      "sha256": "388f9d0351d511bcd2a5ecf714b762d822aabc375ece710aae98687eb0d5bcc3"
+    },
+    "data/THUOCL_IT.txt": {
+      "bytes": 308187,
+      "sha256": "e8cd42c9f5559735fa3bfb91515cbe051f991efd4a803038a1d5c0da85af3526"
+    },
+    "data/THUOCL_animal.txt": {
+      "bytes": 320553,
+      "sha256": "bcdc95a32fe713d4bc32957ae26174e3b464908e318e821c9abb295e90249145"
+    },
+    "data/THUOCL_caijing.txt": {
+      "bytes": 62296,
+      "sha256": "68e63d2009e59c6f388eeaa789d19b6a681657de3e8e56cc3479b21cd8548542"
+    },
+    "data/THUOCL_car.txt": {
+      "bytes": 32492,
+      "sha256": "58ffd756b89e8574852bc72c254276a1d7fa8821342eb3cbf3be73ca33ab921c"
+    },
+    "data/THUOCL_chengyu.txt": {
+      "bytes": 166549,
+      "sha256": "c339d5d6e37d4f8ecdcb82f2a02b7fdfc66796f0a5215155f2aff8a77e89a7eb"
+    },
+    "data/THUOCL_diming.txt": {
+      "bytes": 640673,
+      "sha256": "ca5574399da5750a2c36dc373f36e31a66ed1f8a4b21646df6ca44ec0b888d89"
+    },
+    "data/THUOCL_food.txt": {
+      "bytes": 144749,
+      "sha256": "084caa96ad4f976720003e9420097ba7cb5ddbb17f9f8c8f76bc4b8e0cc777fd"
+    },
+    "data/THUOCL_law.txt": {
+      "bytes": 277745,
+      "sha256": "8ef1a5f41052ac95dedde88b167c5031a43b3e0211bf128b6125736cc76ef7b2"
+    },
+    "data/THUOCL_lishimingren.txt": {
+      "bytes": 163136,
+      "sha256": "d0e5094016e6db8c55d363dc022f48f7b1753cf6d07e216f63cf522ce8e53605"
+    },
+    "data/THUOCL_medical.txt": {
+      "bytes": 308805,
+      "sha256": "a01f39f1677af0b6a620bbc68bf293e8e436f06248b74adb625cd61d9ad7bbcd"
+    },
+    "data/THUOCL_poem.txt": {
+      "bytes": 294695,
+      "sha256": "f7045571f57114a3a70d2eaaeec8f991897d536be808f93161709f1289c8108c"
+    }
+  },
+  "license": "MIT",
+  "repository": "https://github.com/thunlp/THUOCL",
+  "revision": "a30ce79d895d01ab5132a5c74c29703ff7efb4cc"
+}
+
+--- sources/thuocl/LICENSE ---
+MIT License
+
+Copyright (c) 2018 THUNLP
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- sources/thuocl/README.md ---
+# THUOCL
+
+## 目录
+
+* [词库简介](#词库简介)
+* [词库格式及词频统计语料库](#词库格式及词频统计语料库)
+* [词库清单](#词库清单)
+* [开源协议](#开源协议)
+* [作者](#作者)
+
+## 词库介绍
+
+THUOCL（THU Open Chinese Lexicon）是由清华大学自然语言处理与社会人文计算实验室整理推出的一套高质量的中文词库，词表来自主流网站的社会标签、搜索热词、输入法词库等。THUOCL具有以下特点：
+
+1. 包含词频统计信息DF值（Document Frequency），方便用户个性化选择使用。
+
+2. 词库经过多轮人工筛选，保证词库收录的准确性。
+
+3. 开放更新，将不断更新现有词表，并推出更多类别词表。欢迎专业人士加入，协作建设开放词库，有意者请致信thunlp@gmail.com。
+
+该词库可以用于中文自动分词，提升中文分词效果。建议搭配本组研制开发的[THULAC工具包](http://thulac.thunlp.org/)使用，提升特定领域中文分词的效果。
+
+## 词库格式及词频统计语料库
+
+词库每一行由两部分组成，分别是词和DF值（存在此单词的文档个数），中间由Tab间隔。
+
+词频统计语料库：
+
+1. CSDN博客 时间：2014.07-2016.07 文档数：3785976
+2. 新浪新闻 时间：2008.01-2016.11 文档数：8421097
+3. 搜狗语料 文档数：729008561
+
+## 词库清单
+
+* IT
+	* 词表简介：本词表包含了大量IT类词汇。
+	* 词条样例：文件备份、虚拟地址、C++编程、事务调度、强连通缩点。
+	* 词条数量：16000条
+	* 词频统计语料库：CSDN博客
+	* 更新时间：2016-12-24
+	* 贡献者：马云山、韩世依、张钰晖
+	* 下载链接：[点此下载](https://github.com/thunlp/THUOCL/blob/master/data/THUOCL_IT.txt)
+
+* 财经
+	* 词表简介：本词表包含了大量财经类词汇。
+	* 词条样例：年期、调整方案、全面收购、差价、萎缩。
+	* 词条数量：3830条
+	* 词频统计语料库：新浪新闻
+	* 更新时间：2016-12-24
+	* 贡献者：韩世依、张钰晖、马云山
+	* 下载链接：[点此下载](https://github.com/thunlp/THUOCL/blob/master/data/THUOCL_caijing.txt)
+
+* 成语
+	* 词表简介：本词表包含了大量成语词汇。
+	* 词条样例：故作高深、有理有据、用之不竭、人微言轻、因地制宜、求贤若渴。
+	* 词条数量：8519条
+	* 词频统计语料库：新浪新闻
+	* 更新时间：2016-12-24
+	* 贡献者：韩世依、张钰晖、马云山
+	* 下载链接：[点此下载](https://github.com/thunlp/THUOCL/blob/master/data/THUOCL_chengyu.txt)
+
+* 地名
+	* 词表简介：本词表包含了大量地名词汇。
+	* 词条样例：浙江、上海、澳大利亚、珠穆朗玛峰、湘潭县、大甲镇。
+	* 词条数量：44805条
+	* 词频统计语料库：搜狗语料
+	* 更新时间：2017-06-01
+	* 贡献者：韩世依、张钰晖、马云山
+	* 下载链接：[点此下载](https://github.com/thunlp/THUOCL/blob/master/data/THUOCL_diming.txt)
+
+* 历史名人
+	* 词表简介：本词表包含了大量历史名人类词汇。
+	* 词条样例：陆游、荀彧、诸葛亮、孙权、张伯伦。
+	* 词条数量：13658条
+	* 词频统计语料库：新浪新闻
+	* 更新时间：2016-12-24
+	* 贡献者：韩世依、张钰晖、马云山
+	* 下载链接：[点此下载](https://github.com/thunlp/THUOCL/blob/master/data/THUOCL_lishimingren.txt)
+
+* 诗词
+	* 词表简介：本词表包含了大量诗词名句。
+	* 词条样例：更上一层楼、犹抱琵琶半遮面、路漫漫其修远兮、任尔东西南北风。
+	* 词条数量：13703条
+	* 词频统计语料库：新浪新闻
+	* 更新时间：2017-01-20
+	* 贡献者：张钰晖、韩世依、马云山
+	* 下载链接：[点此下载](https://github.com/thunlp/THUOCL/blob/master/data/THUOCL_poem.txt)
+
+* 医学
+	* 词表简介：本词表包含了大量医学类词汇。
+	* 词条样例：患者、充血、皮疹、冬虫夏草。
+	* 词条数量：18749条
+	* 词频统计语料库：新浪新闻
+	* 更新时间：2017-01-20
+	* 贡献者：张钰晖、韩世依、马云山
+	* 下载链接：[点此下载](https://github.com/thunlp/THUOCL/blob/master/data/THUOCL_medical.txt)
+
+* 饮食
+	* 词库简介：本词库包含了大部分饮食类词汇。
+	* 词条样例：土豆、火锅、意大利面、果佳、猴头菇。
+	* 词条数量：8974条
+	* 词频统计语料库：搜狗语料
+	* 更新时间：2017-04-20
+	* 贡献者：王盟源、吴佼玉、黄伟杰，林永天
+	* 下载链接：[点此下载](https://github.com/thunlp/THUOCL/blob/master/data/THUOCL_food.txt)
+
+* 法律
+	* 词库简介：本词库包含了大部分法律类词汇。
+	* 词条样例：版权、有关部门、有限责任公司、土地审裁处法官、日本庄园制度。
+	* 词条数量：9896条
+	* 词频统计语料库：搜狗语料
+	* 更新时间：2017-04-28
+	* 贡献者：王盟源、吴佼玉、黄伟杰，林永天
+	* 下载链接：[点此下载](https://github.com/thunlp/THUOCL/blob/master/data/THUOCL_law.txt)
+
+* 汽车
+	* 词库简介：本词库包含了大部分汽车类词汇。
+	* 词条样例：轿车、车展、东风本田、前挡风玻璃、四川丰田。
+	* 词条数量：1752条
+	* 词频统计语料库：搜狗语料
+	* 更新时间：2017-05-15
+	* 贡献者：王盟源、吴佼玉、黄伟杰，林永天
+	* 下载链接：[点此下载](https://github.com/thunlp/THUOCL/blob/master/data/THUOCL_car.txt)
+
+* 动物
+	* 词库简介：本词库包含了大部分动物类词汇。
+	* 词条样例：信鸽、梅花鹿、街鸽、四方藤、斑尾林鸽。
+	* 词条数量：17287条
+	* 词频统计语料库：搜狗语料
+	* 更新时间：2017-06-01
+	* 贡献者：王盟源、吴佼玉、黄伟杰，林永天
+	* 下载链接：[点此下载](https://github.com/thunlp/THUOCL/blob/master/data/THUOCL_animal.txt)
+
+## 开源协议	
+
+1. THUOCL面向国内外大学、研究所、企业、机构以及个人免费开放，可用于研究与商业。
+2. 欢迎对该工具包提出任何宝贵意见和建议。请发邮件至thunlp@gmail.com。
+3. 如果您在THUOCL基础上发表论文或取得科研成果，请您在发表论文和申报成果时声明“使用了清华大学开放中文词库”，并按如下格式引用：
+
+```
+中文： 韩世依, 张钰晖, 马云山, 涂存超, 郭志芃, 刘知远, 孙茂松. THUOCL：清华大学开放中文词库. 2016.
+```
+
+```
+英文： Shiyi Han, Yuhui Zhang, Yunshan Ma, Cunchao Tu, Zhipeng Guo, Zhiyuan Liu, Maosong Sun. THUOCL: Tsinghua Open Chinese Lexicon. 2016.
+```
+
+## 作者
+
+贡献者： Shiyi Han （韩世依，北京航空航天大学本科生）, Yuhui Zhang（张钰晖，清华大学本科生）, Yunshan Ma（马云山）, [Cunchao Tu](http://www.thunlp.org/~tcc/)(涂存超，清华大学博士生）, Zhipeng Guo（郭志芃，清华大学本科生）.
+
+指导老师： [Zhiyuan Liu](http://www.thunlp.org/~lzy/)（刘知远，清华大学助理教授）, [Maosong Sun](http://www.thunlp.org/site2/index.php/zh/people?id=16)（孙茂松，清华大学教授）.

@@ -1,0 +1,62 @@
+name: Publish tested official dictionary
+on:
+  workflow_run:
+    workflows: [checks]
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: official-dictionary-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify signed source, reproducibility and release payloads
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/commits/$TESTED_SHA" --jq '.commit.verification | (.verified and .reason == "valid")' | grep -Fx true
+          python3 scripts/import_daily.py --output-dir build/reproduce
+          cmp data/daily.tsv build/reproduce/daily.tsv
+          cargo run --release --locked -p chengyin-cli -- --compile build/reproduce/daily.tsv build/reproduce/daily.mswydict
+          cmp data/daily.mswydict build/reproduce/daily.mswydict
+          cargo test --release --locked -p chengyin-core --test daily --test first_page_baseline
+          python3 scripts/dictionary_release.py --output build/dictionary-release --deb
+          pkg=$(find build/dictionary-release -name '*.deb' -print -quit)
+          dpkg-deb -x "$pkg" build/dictionary-install
+          cmp data/daily.tsv build/dictionary-install/usr/share/chengyin/official/daily.tsv
+          cmp data/dictionary-notices.txt build/dictionary-install/usr/share/doc/chengyin-dictionary/copyright
+          jq -r .revision data/dictionary-release.json | cmp - build/dictionary-install/usr/share/chengyin/official/revision
+      - name: Publish all assets together
+        run: |
+          set -euo pipefail
+          tag="dictionary-r$(jq -r .revision data/dictionary-release.json)"
+          dir=build/dictionary-release
+          if gh release view "$tag" --json isDraft > "$RUNNER_TEMP/release.json"; then
+            if jq -e '.isDraft == false' "$RUNNER_TEMP/release.json"; then
+              gh release download "$tag" --pattern dictionary-release.json --dir "$RUNNER_TEMP"
+              cmp data/dictionary-release.json "$RUNNER_TEMP/dictionary-release.json"
+              exit 0
+            fi
+          else
+            gh release create "$tag" --draft --prerelease --latest=false --target "$TESTED_SHA" \
+              --title "官方基础词库 $tag" --notes "数据、来源许可和各文件的 SHA-256 见随包清单。"
+          fi
+          gh release upload "$tag" "$dir"/* --clobber
+          gh release edit "$tag" --draft=false --prerelease --latest=false

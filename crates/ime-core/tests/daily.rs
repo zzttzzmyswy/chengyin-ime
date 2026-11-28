@@ -17,6 +17,53 @@ fn page_words(s: &Session) -> Vec<String> {
 }
 
 #[test]
+fn modern_daily_words_are_visible_in_all_four_input_configurations() {
+    let dictionary =
+        Arc::new(Dictionary::from_binary(include_bytes!("../../../data/daily.mswydict")).unwrap());
+    for incremental in [false, true] {
+        for flags in [0, fuzzy::OPTIONS_MASK] {
+            for (typed, wanted) in [
+                ("weixin", "微信"),
+                ("wangyueche", "网约车"),
+                ("gongxiangdanche", "共享单车"),
+                ("kuaidigui", "快递柜"),
+                ("yunwendang", "云文档"),
+                ("renlianshibie", "人脸识别"),
+                ("shuangyinsurenzheng", "双因素认证"),
+                ("jiankangma", "健康码"),
+            ] {
+                let mut s = Session::new(Arc::clone(&dictionary));
+                assert!(s.configure_incremental(incremental));
+                assert!(s.configure_matching(flags));
+                input(&mut s, typed);
+                let words = page_words(&s);
+                assert!(
+                    words.iter().any(|word| word == wanted),
+                    "{typed}: {words:?}"
+                );
+                if typed == "weixin" {
+                    assert_eq!(&words[..5], ["微信", "威信", "违心", "维新", "唯心"]);
+                    assert_eq!(s.candidate_consumed(0), Some(typed.len()));
+                    press(&mut s, Key::Space);
+                    assert_eq!(s.commit(), wanted);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_production_management_stays_ahead_of_a_distant_rock_reading() {
+    let dictionary =
+        Dictionary::from_binary(include_bytes!("../../../data/daily.mswydict")).unwrap();
+    let mut session = Session::new(Arc::new(dictionary));
+    assert!(session.configure_incremental(true));
+    assert!(session.configure_matching(fuzzy::OPTIONS_MASK));
+    input(&mut session, "shengchanguan");
+    assert_eq!(session.candidate(0).unwrap().text, "生产管理");
+}
+
+#[test]
 fn all_homophones_page_forward_backward_and_select_once() {
     let mut tsv = String::new();
     for i in 0..137 {

@@ -183,6 +183,35 @@ int main() {
         assert(!std::filesystem::exists(configFile));
         assert(fullLexiconLoaded());
     });
+    const auto officialDir = directory.path + "/official";
+    steps.push_back([&] {
+        std::filesystem::create_directory(officialDir);
+        writeFile(officialDir + "/revision", "2147483647\n");
+        writeFile(officialDir + "/daily.tsv", "peng'you\t友朋\t900\n");
+        engine.reloadConfig();
+    });
+    steps.push_back([&] {
+        assert(engine.dictionaryPath() == full);
+        type("pengyou");
+        assert(has("友朋") && !has("朋友"));
+        escape();
+        configure(custom);
+    });
+    steps.push_back([&] {
+        type("pengyou");
+        assert(!has("友朋") && has("朋友朋友"));
+        escape();
+        std::filesystem::remove(configFile);
+        writeFile(officialDir + "/daily.tsv", "invalid\n");
+        engine.reloadConfig();
+    });
+    steps.push_back([&] {
+        assert(engine.reloadState() == chengyin::Engine::ReloadState::Ready && fullLexiconLoaded());
+        writeFile(officialDir + "/daily.tsv", "peng'you\t友朋\t900\n");
+        writeFile(officialDir + "/revision", "0\n");
+        engine.reloadConfig();
+    });
+    steps.push_back([&] { assert(fullLexiconLoaded()); });
     // A packaged lexicon missing from disk is the fresh-install failure mode: the
     // error must be observable and input must stay usable on the demo.
     fcitx::InputContextManager brokenManager;

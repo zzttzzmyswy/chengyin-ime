@@ -1,6 +1,8 @@
 # Fcitx 5 Linux 原型
 
-目标框架版本 ≥5.1，C++17；实际本地验证版本见 STATUS。Arch 包默认使用随包安装的完整词库；默认源码构建及当前 CI 的 deb 包仍使用 98 条内置演示词条，都可在 Fcitx 配置工具里改成自定义 TSV。当前为开发预览，不要把它设为唯一的日常输入法。
+目标框架版本 ≥5.1。现代 SDK（5.1.13 起）按 C++20 构建，旧版按 C++17 构建。Arch 包和本树 CI 生成的 Debian 包默认使用完整词库，普通源码构建默认使用 98 条演示词条。两类构建都可以改用自定义词库。当前为开发预览。
+
+使用打包默认词库时，重启 Fcitx 或执行 `fcitx5-remote -r` 会检查默认词库同目录下的 `official/revision`。独立数据包的十进制修订号高于随包版本、且 `official/daily.tsv` 能成功加载时，采用独立数据包。数据包缺失、回退或格式不兼容时，采用随包词库。显式指定的其他路径、演示词库和附加词库继续按用户配置加载。
 
 ## 构建与暂存安装
 
@@ -64,14 +66,16 @@ Fcitx 配置工具只显示本批已有的项。中文标点、中英切换与 S
 因为里面是用户自己的输入文字。可用 `XDG_DATA_HOME` 改变位置，插件通过 Fcitx 的 StandardPaths 解析，
 不自己拼路径。
 
-**清除与导入导出没有配置界面按钮**，按任务卡要求用文件操作：
+**清除、导入和备份**。进入上面的档案目录后，用下面的命令提交一次替换。清除时使用空文件，导入时把 `/dev/null` 换成备份档案的路径。原备份可以继续保留。
 
-- 清除：删除 `profile.bin`，然后 `fcitx5-remote -r`（或在配置工具里保存一次设置）。
-- 导出/备份：直接复制 `profile.bin`。
-- 导入：把备份放回该路径并 `fcitx5-remote -r`。
+```sh
+pending=$(mktemp ./profile-request.XXXXXX) &&
+  cat /dev/null > "$pending" &&
+  mv -f -- "$pending" ./profile.bin.replace &&
+  fcitx5-remote -r
+```
 
-重新读取时**已排队但尚未落盘的记录会被丢弃**：这些记录是针对被替换掉的旧内容确认的，重放到新内容上会得到
-错误的习惯，所以宁可丢弃。
+插件会先检查替换文件的内容和私有权限，然后与后台写盘串行发布。清除或导入会使旧队列失效。普通配置重载保留内存中的选择与待写队列。格式不符时原档案继续使用，修正后重新提交即可。备份可以复制上一次成功发布的 `profile.bin`。如需直接编辑或更换这个活动文件，请先退出 Fcitx，操作完成后再启动。
 
 **损坏的档案不会被覆盖**：文件存在但校验失败（或不是普通文件、超过 4 MiB）时，插件用空档案运行、
 在候选面板提示一次、并在**本次进程内停止写盘**，原文件一字不动，方便用户自行检查或修复。
@@ -166,7 +170,7 @@ Fcitx 配置工具只显示本批已有的项。中文标点、中英切换与 S
 | 搜狗文本导出 | 形如 `'ni'hao 你好` |
 | 本项目二进制 | MSWYDICT v1 / v2 |
 
-单个文件上限 64 MiB，全部附加文件字节总和上限 64 MiB；条目数上限 64 个。合并后的词库上限 **250,000 条**，这是共享核心的限制：基础词库（随包安装的那份有 184,173 条）已经占去大部分，附加词库合计约剩 65,000 条空间。超过时加载失败并明确报告「合并后超过 250000 条」，**不会静默截断**。
+单个文件上限 64 MiB，全部附加文件字节总和上限 64 MiB；条目数上限 64 个。合并后的词库上限 **250,000 条**，这是共享核心的限制：基础词库（随包约 18.4 万条）已经占去大部分，附加词库合计约剩 65,000 条空间。超过时加载失败并明确报告「合并后超过 250000 条」，**不会静默截断**。
 
 一个条目占用一个合并名额，基础词库再占一个，因此**最多 63 个条目能同时启用**；第 64 个启用条目会被拒绝并提示。列表本身允许 64 项（多出的一项可以停用着）。
 
@@ -219,18 +223,21 @@ Path=/home/me/dicts/mine.tsv
 
 ## Debian 测试包
 
-在目标发行版原生构建上述模块后，安装 `dpkg-dev` 与 Python ≥3.11，再执行：
+在目标发行版安装 `dpkg-dev`、`fakeroot` 与 Python ≥3.11，并先完成 Rust release 构建。构建日用词库版本时：
 
 ```sh
+cmake -S platforms/fcitx5 -B build/fcitx5 -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX=/usr -DCHENGYIN_PACKAGED_DATA=ON
+cmake --build build/fcitx5
 python3 scripts/package_deb.py
-python3 scripts/test_deb.py build/packages/*.deb
+fakeroot python3 scripts/test_deb.py --require-full-lexicon build/packages/*.deb
 ```
 
-支持原生 Debian amd64/arm64 的打包路径；arm64 尚未实机验证。脚本从实际 ELF 链接关系生成运行依赖，缺少依赖元数据时停止。默认输出到 `build/packages`，已有同名文件不会覆盖；后续构建可传 `--version 0.1.0-2`。默认维护者地址是开发占位值，正式分发前应通过 `--maintainer 'Name <real-address>'` 配置真实维护者。
+支持原生 Debian amd64/arm64 的打包路径；arm64 尚未实机验证。脚本从实际 ELF 链接关系生成运行依赖，缺少依赖元数据时停止。默认输出到 `build/packages`，已有同名文件不会覆盖。新构建的 Debian 版本由 `version.json` 派生（例如 `0.1.0-2~preview38`）并可用 `python3 scripts/version.py --print deb-version` 查看；旧发布资产不变。默认维护者地址是开发占位值，正式分发前应通过 `--maintainer 'Name <real-address>'` 配置真实维护者。
 
 历史开发包：`build/packages/fcitx5-chengyin_0.1.0-1_amd64.deb`，基于 **Debian 13 amd64 / Fcitx 5.1.12**。该包早于本轮共享核心更新；本轮重建和回归了模块，没有覆盖历史包。依赖至少 libc6 2.39、Fcitx Core/Config/Utils 5.1.12、libstdc++6 13.1；不是面向任意 Debian/Ubuntu 版本的通用包。
 
-在匹配的测试桌面，用 `sudo apt install /absolute/path/to/fcitx5-chengyin_0.1.0-1_amd64.deb` 安装；从配置工具移除该输入法后，用 `sudo apt remove fcitx5-chengyin` 卸载。升级或回滚也通过安装对应版本包执行。包不自动重启 Fcitx，不更改当前输入法或全局环境变量，不删除用户词典和配置。
+在匹配的测试桌面，用 `sudo apt install /absolute/path/to/<实际包文件名>.deb` 安装；从配置工具移除该输入法后，用 `sudo apt remove fcitx5-chengyin` 卸载。升级或回滚也通过安装对应版本包执行。包不自动重启 Fcitx，不更改当前输入法或全局环境变量，不删除用户词典和配置。
 
 `test_deb.py` 在空临时根目录实际调用 dpkg，检查安装、重装、升级、回滚、移除和 purge；逐文件校验内容并确认用户配置保留。该文件布局测试有意跳过运行依赖，**不证明依赖安装成功或桌面输入可用**。
 
@@ -253,7 +260,7 @@ sudo bash scripts/test_arch_package.sh packaging/arch/fcitx5-chengyin-0.1.0.prev
 
 - 每个 InputContext 独立会话；只读词典在同进程内共享。
 - 字母全拼、`'` 音节约束、空格/数字选词（数字只到当前页宽）、上下键、退格、Esc、Enter 原文上屏。
-- 共享核心支持连续全拼/首拼/声母混输、前后翻页、中间编辑和分段选择；词条覆盖取决于配置的 TSV。Arch 包及显式开启 `CHENGYIN_PACKAGED_DATA=ON` 的构建默认加载随包的 `daily.tsv`（184,173 条）；默认源码构建及当前 CI 的 deb 包仍是 98 条示例，需自行指定 `data/daily.tsv`。
+- 共享核心支持连续全拼/首拼/声母混输、前后翻页、中间编辑和分段选择。Arch 包与本树 CI 的 Debian 包默认加载随包的 `daily.tsv`；未开启 `CHENGYIN_PACKAGED_DATA` 的源码构建使用 98 条示例。
 - 上屏后提供离线联想；Tab 或鼠标确认，普通空格/数字直接交给应用；重置和敏感输入清除上下文与临时偏好。
 - 具备 Preedit 能力的应用使用 client preedit，其余使用输入面板；候选位置交给框架。
 - 候选可鼠标选中；列表版本变化后旧回调不提交。

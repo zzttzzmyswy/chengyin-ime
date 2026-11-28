@@ -1,5 +1,9 @@
 name: checks
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 
@@ -9,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.82.0
-      - run: cargo test --workspace --locked
+      - run: cargo test --release --workspace --locked
   rust:
     strategy:
       matrix:
@@ -22,13 +26,15 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo test --release --workspace --locked
       - run: cargo build --release --workspace --locked
       - run: cargo run --release -p chengyin-cli -- --query nihao
       - if: runner.os == 'Linux'
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/ffi_smoke.c -Ltarget/release -lchengyin_ime -Wl,-rpath,"$PWD/target/release" -o target/ffi-smoke
           target/ffi-smoke
+          c++ -std=c++17 -Wall -Wextra -Werror -Iinclude tests/learning_selection.cpp -Ltarget/release -lchengyin_ime -Wl,-rpath,"$PWD/target/release" -o target/learning-selection
+          target/learning-selection
       - if: runner.os == 'Windows'
         shell: cmd
         run: |
@@ -69,7 +75,10 @@ jobs:
         run: |
           $packageName = python scripts/version.py --print package-name --toolchain msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/test_windows_installer.py --package "build/packages/$packageName" --build-dir build/windows-msvc --makensis (Get-Content -LiteralPath build/nsis-compiler-path.txt -Raw).Trim()
+          $old = Join-Path $env:RUNNER_TEMP 'preview37.exe'
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/zzttzzmyswy/chengyin-ime/releases/download/v0.1.0-preview37/chengyin-windows-x64-0.1.0-preview37-msvc.exe' -OutFile $old
+          if ((Get-FileHash $old).Hash -ne 'bd03b6fd31dca270898ed5a4df0acdf267e84087a030b6b3c91a641c6ac481d7') { throw 'Previous installer checksum mismatch' }
+          python scripts/test_windows_installer.py --previous-package $old --package "build/packages/$packageName" --build-dir build/windows-msvc --makensis (Get-Content -LiteralPath build/nsis-compiler-path.txt -Raw).Trim()
       - uses: actions/upload-artifact@v4
         with:
           name: chengyin-windows-x64-msvc-preview
@@ -79,18 +88,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y libfcitx5core-dev extra-cmake-modules cmake ninja-build dpkg-dev python3
+      - run: >-
+          sudo apt-get update && sudo apt-get install -y
+          fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev dbus
+          extra-cmake-modules cmake ninja-build dpkg-dev fakeroot python3
       - run: cargo build --release -p chengyin-ffi --locked
-      - run: cmake -S platforms/fcitx5 -B build/fcitx5 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+      - run: cmake -S platforms/fcitx5 -B build/fcitx5 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCHENGYIN_PACKAGED_DATA=ON
       - run: cmake --build build/fcitx5
-      - run: ctest --test-dir build/fcitx5 --output-on-failure
+      - name: Run native Fcitx tests and require the real daemon and instance
+        run: |
+          ctest --test-dir build/fcitx5 --output-on-failure --output-junit results.xml
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          tests = {t.get('name'): t for t in ET.parse('build/fcitx5/results.xml').iter('testcase')}
+          for name in ('fcitx5-instance', 'fcitx5-e2e'):
+              assert name in tests and tests[name].find('skipped') is None, name
+          PY
       - run: DESTDIR="$PWD/build/stage" cmake --install build/fcitx5
+      - run: python3 scripts/test_package_versions.py
       - run: python3 scripts/package_deb.py
-      - run: python3 scripts/test_deb.py build/packages/*.deb
+      - name: Upgrade from the published preview37 Debian package
+        run: |
+          curl --fail --location --retry 3 https://github.com/zzttzzmyswy/chengyin-ime/releases/download/v0.1.0-preview37/fcitx5-chengyin_0.1.0-1_amd64.deb -o "$RUNNER_TEMP/preview37.deb"
+          echo "589b211e638edf7164c7b17d066245fa737a6e605f93c44916e8e59b435426b1  $RUNNER_TEMP/preview37.deb" | sha256sum -c
+          fakeroot python3 scripts/test_deb.py --require-full-lexicon --from-package "$RUNNER_TEMP/preview37.deb" build/packages/*.deb
       - uses: actions/upload-artifact@v4
         with:
           name: chengyin-ubuntu-24.04-amd64-preview
           path: build/packages/*.deb
       - run: cmake -S platforms/fcitx5 -B build/fcitx5-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
       - run: cmake --build build/fcitx5-asan
-      - run: ctest --test-dir build/fcitx5-asan --output-on-failure
+      # The distro daemon is tested above; the sanitizer build exercises the
+      # same addon in instrumented processes with ASan loaded from startup.
+      - run: ctest --test-dir build/fcitx5-asan --output-on-failure -E '^fcitx5-e2e$'

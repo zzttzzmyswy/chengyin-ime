@@ -38,7 +38,11 @@
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/eventloopinterface.h>
 #include <fcitx-utils/key.h>
+#if __has_include(<fcitx-utils/standardpaths.h>)
 #include <fcitx-utils/standardpaths.h>
+#else
+#include <fcitx-utils/standardpath.h>
+#endif
 #include <fcitx/addonmanager.h>
 #include <fcitx/candidatelist.h>
 #include <fcitx/event.h>
@@ -191,8 +195,18 @@ struct Harness {
 
         // The addon library itself is the one artefact not staged: it comes from
         // the build directory, alongside the framework's own testing addons.
-        const auto systemAddons = fcitx::StandardPaths::fcitxPath("addondir");
-        const auto testingData = fcitx::StandardPaths::fcitxPath("pkgdatadir", "testing");
+#if __has_include(<fcitx-utils/standardpaths.h>)
+        using FcitxPaths = fcitx::StandardPaths;
+#else
+        using FcitxPaths = fcitx::StandardPath;
+#endif
+        auto inTestRoot = [](std::filesystem::path path) {
+            const char *root = std::getenv("CHENGYIN_FCITX_TEST_SYSROOT");
+            return root && *root ? std::filesystem::path(root) / path.relative_path()
+                                 : path;
+        };
+        const auto systemAddons = inTestRoot(FcitxPaths::fcitxPath("addondir"));
+        const auto testingData = inTestRoot(FcitxPaths::fcitxPath("pkgdatadir", "testing"));
         setenv("SKIP_FCITX_PATH", "1", 1);
         setenv("SKIP_FCITX_USER_PATH", "1", 1);
         setenv("FCITX_CONFIG_DIRS", configDir.c_str(), 1);
@@ -294,7 +308,7 @@ private:
 class CommitRecorder {
 public:
     explicit CommitRecorder(fcitx::Instance &instance) {
-        watcher_ = instance.watchEvent<fcitx::EventType::InputContextCommitString>(
+        watcher_ = instance.watchEvent(fcitx::EventType::InputContextCommitString,
             fcitx::EventWatcherPhase::PostInputMethod, [this](fcitx::Event &event) {
                 commits_.push_back(static_cast<fcitx::CommitStringEvent &>(event).text());
             });

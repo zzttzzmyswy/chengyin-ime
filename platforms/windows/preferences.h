@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
-#include "chengyin_ime.h"
+#include "learning_selection.h"
 #include "skin.h"
 namespace chengyin {
 struct Preferences {
@@ -28,6 +28,7 @@ struct Preferences {
     bool caretFallback = true;
     bool chinesePunctuation = true;
     bool autoUpdate = true; // check releases in settings, install only on user action
+    bool dictionaryUpdates = true;
     uint32_t matchingOptions = 0;
 };
 std::wstring userFile(const wchar_t *, bool create = false);
@@ -74,6 +75,8 @@ enum class ProfileUpdate {
 };
 ProfileUpdate updateProfile(const std::wstring &, const uint8_t *, size_t, const uint8_t *, size_t,
                             const DWORD *expectedEpoch = nullptr, uint32_t matchingFlags = 0);
+ProfileUpdate updateProfile(const std::wstring &, const LearningSelection &, const DWORD *expectedEpoch,
+                            uint32_t matchingFlags, DWORD &writtenRevision);
 // Bounded retry budget for one queued event: an event is abandoned as soon as
 // either bound is spent, so a permanently unavailable store cannot stall the
 // queue or the unload path indefinitely.

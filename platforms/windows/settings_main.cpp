@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "common.h"
 #include "settings.h"
+#include "preferences.h"
+#include "update.h"
 #include <cwchar>
 namespace chengyin {
 HINSTANCE module = nullptr;
@@ -10,6 +12,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int show) {
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))
         return 1;
     chengyin::module = instance;
+    if (std::wcscmp(command, L"--update-dictionary") == 0) {
+        int status = 0;
+        try {
+            status = chengyin::updateOfficialDictionaryOnLogin(chengyin::userFile(L"preferences.ini"),
+                                                               chengyin::userFile(L"official-index", true)) ? 0 : 1;
+        } catch (...) { status = 1; }
+        CoUninitialize();
+        return status;
+    }
     int result;
     {
         chengyin::Ptr<ITfThreadMgr> manager;

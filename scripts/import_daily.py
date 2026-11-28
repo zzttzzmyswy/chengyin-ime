@@ -49,6 +49,7 @@ Run: python3 scripts/import_daily.py
 """
 
 from pathlib import Path
+import argparse
 import hashlib
 import json
 import re
@@ -159,7 +160,11 @@ def load_thuocl(readings):
     word, so the lexicon has no reason to carry it.
     """
     directory = verified('thuocl')
-    for path in sorted((directory / 'data').glob('*.txt')):
+    manifest = json.loads((directory / 'SOURCE.json').read_text(encoding='utf-8'))
+    for name in sorted(manifest['files']):
+        path = directory / name
+        if path.parent != directory / 'data' or path.suffix != '.txt':
+            continue
         # The place-name file uses CR-only line endings and a UTF-8 BOM, so it is
         # split with `splitlines` and the BOM stripped rather than by '\n'.
         body = path.read_text(encoding='utf-8').lstrip('﻿')
@@ -199,6 +204,23 @@ def load_phrase_pinyin(syllables):
             yield key, text
 
 
+def add_modern(entries, syllables):
+    """A reviewed local layer with explicit readings, independent of upstream refreshes."""
+    seen = set()
+    path = ROOT / 'data/modern.tsv'
+    for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+        if not line or line.startswith('#'):
+            continue
+        key, text, value = line.split('\t')
+        parts = key.split("'")
+        if (not HAN.fullmatch(text) or len(parts) != len(text)
+                or not all(part in syllables for part in parts) or not value.isascii()
+                or not value.isdecimal() or not 1 <= int(value) <= 65535 or (key, text) in seen):
+            raise ValueError(f'{path}:{number}: invalid or duplicate editorial entry')
+        seen.add((key, text))
+        entries[key, text] = max(entries.get((key, text), 0), int(value))
+
+
 def build():
     """Return (entries, added, skipped, syllables) without writing anything."""
     entries, readings, syllables = baseline()
@@ -231,6 +253,13 @@ def build():
 
     added = {}
     skipped = {}
+    held = set()
+    for line in (ROOT / 'data/review-hold.tsv').read_text(encoding='utf-8').splitlines():
+        if line and not line.startswith('#'):
+            source, key, text, reason = line.split('\t')
+            if source not in ('thuocl', 'phrase-pinyin') or not reason.strip() or not VALID.fullmatch(key):
+                raise ValueError(f'invalid reviewed hold: {line}')
+            held.add((source, key, text))
     for source, pairs in (
         ('thuocl', load_thuocl(readings)),
         ('phrase-pinyin', ((key, text, 0) for key, text in load_phrase_pinyin(syllables))),
@@ -238,25 +267,31 @@ def build():
         for key, text, evidence in pairs:
             if (key, text) in entries:
                 continue
-            reason = protected(key, text, evidence)
+            reason = 'review' if (source, key, text) in held else protected(key, text, evidence)
             if reason:
                 skipped[reason] = skipped.get(reason, 0) + 1
                 continue
             entries[key, text] = 1
             added.setdefault(source, set()).add((key, text))
+    add_modern(entries, syllables)
     return entries, added, skipped, syllables
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--output-dir', type=Path, default=ROOT / 'data',
+                        help='write generated files here (default: data/)')
+    args = parser.parse_args()
     entries, added, skipped, syllables = build()
     counts = {source: len(pairs) for source, pairs in added.items()}
 
-    output = '# rime-pinyin-simp (Apache-2.0) + jieba (MIT) + THUOCL (MIT) + phrase-pinyin-data (MIT)\n'
+    output = '# rime-pinyin-simp (Apache-2.0) + jieba, THUOCL, phrase-pinyin-data and Chengyin modern (MIT)\n'
     output += '# See data/README.md and data/sources/*/SOURCE.json. Built by scripts/import_daily.py.\n'
     output += '# Syllable spaces become apostrophes; zero weights become 1; duplicates keep the maximum weight.\n'
     output += ''.join(f'{key}\t{text}\t{weight}\n' for (key, text), weight in sorted(entries.items()))
-    (ROOT / 'data/daily.tsv').write_text(output, encoding='utf-8', newline='\n')
-    (ROOT / 'data/syllables.txt').write_text(
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    (args.output_dir / 'daily.tsv').write_text(output, encoding='utf-8', newline='\n')
+    (args.output_dir / 'syllables.txt').write_text(
         ' '.join(sorted(syllables)) + '\n', encoding='utf-8', newline='\n')
     print(f'{len(entries)} entries; added {counts}; skipped {skipped}')
     print(f'sha256={hashlib.sha256(output.encode()).hexdigest()}')

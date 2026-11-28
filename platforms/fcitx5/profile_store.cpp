@@ -32,6 +32,9 @@ struct ProfileStore::Shared {
     // `io`, which is also what every save holds, so a swap can never interleave
     // with a serialization.
     ChengyinProfile *profile = nullptr;
+    // Last file the plugin actually adopted or published, separate from the
+    // worker's master, which may already contain unpersisted selections.
+    ReadResult disk;
     // Queue and counters. Held for bookkeeping only, never across a disk
     // operation, which is what keeps enqueue() off the disk's critical path.
     mutable std::mutex state;
@@ -53,11 +56,11 @@ struct ProfileStore::Shared {
     std::mutex io;
 };
 
-ProfileStore::ReadResult ProfileStore::read(const std::string &path) {
+ProfileStore::ReadResult ProfileStore::read(const std::string &path, bool validate) {
     ReadResult result;
     // O_NONBLOCK plus fstat is what keeps a FIFO or a device from blocking this
     // caller: without it, an open() on a writerless FIFO never returns.
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) {
         // Only "not there" is a fresh start. Anything else -- permissions, a
         // symlink loop, a directory -- is `Blocked`: no profile can be read, and
@@ -91,6 +94,13 @@ ProfileStore::ReadResult ProfileStore::read(const std::string &path) {
             result.bytes.clear();
             return result;
         }
+        // fstat is only a snapshot: a file can grow while it is being read.
+        if (static_cast<size_t>(count) > MaxProfileBytes - result.bytes.size()) {
+            ::close(fd);
+            result.state = FileState::Blocked;
+            result.bytes.clear();
+            return result;
+        }
         result.bytes.insert(result.bytes.end(), buffer.data(), buffer.data() + count);
     }
     ::close(fd);
@@ -104,6 +114,10 @@ ProfileStore::ReadResult ProfileStore::read(const std::string &path) {
     // Validation happens once, here, so the caller's master profile and the
     // worker's both start from bytes this ABI accepted. A file that fails its own
     // checksum is damage, never a fresh start.
+    if (!validate) {
+        result.state = FileState::Ready;
+        return result;
+    }
     if (ChengyinProfile *validated = chengyin_profile_new(result.bytes.data(), result.bytes.size())) {
         chengyin_profile_free(validated);
         result.state = FileState::Ready;
@@ -119,6 +133,7 @@ ProfileStore::ProfileStore(std::string path, LearningRetryPolicy policy)
     if (path_.empty()) { return; }
     shared_ = std::make_shared<Shared>();
     const auto loaded = read(path_);
+    shared_->disk = loaded;
     switch (loaded.state) {
     case FileState::Ready:
         adopted_ = loaded.bytes;
@@ -130,10 +145,8 @@ ProfileStore::ProfileStore(std::string path, LearningRetryPolicy policy)
         warning_ = "学习档案无法读取（可能已损坏），本次运行不写入，原文件保持不变";
         break;
     case FileState::Blocked:
-        // Nothing could be read, but the path is not a profile either, so writing
-        // is attempted: publishing then fails and is reported, which is the
-        // bounded-retry path rather than silent data loss.
-        warning_ = "学习档案路径不是可读的普通文件，本次运行将尝试写入";
+        shared_->writable = false;
+        warning_ = "学习档案不可读取或超出大小限制，停止写入，原文件保持不变";
         break;
     case FileState::Absent:
         break;
@@ -207,8 +220,9 @@ bool ProfileStore::enqueue(const uint8_t *key, size_t keySize, const uint8_t *te
     return true;
 }
 
-bool ProfileStore::reload(std::vector<uint8_t> &adopted) {
+bool ProfileStore::reload(std::vector<uint8_t> &adopted, bool &changed) {
     adopted.clear();
+    changed = false;
     if (!shared_) { return false; }
     // The read happens under `io`, so it sees a save that is already in flight
     // either wholly before or wholly after: a save that completes first is
@@ -216,7 +230,47 @@ bool ProfileStore::reload(std::vector<uint8_t> &adopted) {
     // dropped. Reading outside the lock would let a stale batch publish over the
     // content just adopted.
     std::lock_guard<std::mutex> ioLock(shared_->io);
-    const auto loaded = read(path_);
+    const auto request = path_ + ".replace";
+    const auto applying = path_ + ".applying";
+    requestWarning_.clear();
+    // Claim the request first. A second request can now arrive under .replace
+    // without changing the bytes we validate. An interrupted claim is resumed
+    // on reload; a newly submitted request supersedes the interrupted one.
+    if (::rename(request.c_str(), applying.c_str()) != 0 && errno != ENOENT) {
+        requestWarning_ = "无法接收学习档案替换请求";
+        return false;
+    }
+    struct stat info {};
+    const bool requested = ::lstat(applying.c_str(), &info) == 0;
+    ReadResult loaded;
+    if (requested) {
+        // A private staging file allows an explicit clear (zero bytes) or import
+        // to be committed in one rename while all worker saves are excluded.
+        loaded = read(applying);
+        if (!S_ISREG(info.st_mode) || (info.st_mode & 0077) != 0 ||
+            (loaded.state != FileState::Ready && loaded.state != FileState::Absent)) {
+            requestWarning_ = "学习档案替换请求无效，请重新提交有效的私有文件";
+            return false;
+        }
+        const int fd = ::open(applying.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+        const bool synced = fd >= 0 && ::fsync(fd) == 0;
+        if (fd >= 0) { ::close(fd); }
+        if (!synced || ::rename(applying.c_str(), path_.c_str()) != 0) {
+            requestWarning_ = "学习档案替换请求无法发布，重新加载可重试";
+            return false;
+        }
+        const auto directory = std::filesystem::path(path_).parent_path();
+        const int dir = ::open(directory.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+        if (dir < 0 || ::fsync(dir) != 0) { requestWarning_ = "档案已替换，但目录刷盘失败"; }
+        if (dir >= 0) { ::close(dir); }
+    } else {
+        loaded = read(path_);
+        if (loaded.state == shared_->disk.state && loaded.bytes == shared_->disk.bytes) {
+            return shared_->writable;
+        }
+    }
+    changed = true;
+    shared_->disk = loaded;
     if (loaded.state == FileState::Ready) { adopted = loaded.bytes; }
     ChengyinProfile *replacement =
         chengyin_profile_new(adopted.empty() ? nullptr : adopted.data(), adopted.size());
@@ -230,6 +284,7 @@ bool ProfileStore::reload(std::vector<uint8_t> &adopted) {
         // The queue goes whatever the file turned out to be: those selections were
         // confirmed against content the user has just deleted or replaced.
         std::lock_guard<std::mutex> lock(shared_->state);
+        shared_->stats.superseded += shared_->queue.size();
         shared_->queue.clear();
         ++shared_->generation;
         shared_->lastError.clear();
@@ -240,11 +295,11 @@ bool ProfileStore::reload(std::vector<uint8_t> &adopted) {
         } else if (loaded.state == FileState::Damaged) {
             shared_->writable = false;
             warning_ = "学习档案无法读取（可能已损坏），本次运行不写入，原文件保持不变";
+        } else if (loaded.state == FileState::Blocked) {
+            shared_->writable = false;
+            warning_ = "学习档案不可读取或超出大小限制，停止写入，原文件保持不变";
         } else {
             shared_->writable = true;
-            if (loaded.state == FileState::Blocked) {
-                warning_ = "学习档案路径不是可读的普通文件，本次运行将尝试写入";
-            }
         }
     }
     if (replacement) {
@@ -252,6 +307,7 @@ bool ProfileStore::reload(std::vector<uint8_t> &adopted) {
         shared_->profile = replacement;
     }
     adopted_ = adopted;
+    shared_->changed.notify_all(); // wake flush and superseded backoff waiters
     return shared_->writable;
 }
 
@@ -322,12 +378,20 @@ ProfileStore::SaveOutcome ProfileStore::save(const std::vector<uint8_t> &bytes, 
         ::unlink(temporary.c_str());
         return fail("关闭临时文件失败");
     }
+    // Catch legacy external edits made before reload as well. Supported live
+    // imports stage .replace; only this worker and reload touch the live path.
+    const auto targetFile = read(path_, false);
+    if (targetFile.state != shared_->disk.state || targetFile.bytes != shared_->disk.bytes) {
+        ::unlink(temporary.c_str());
+        return fail("档案已被外部更改，请重新加载");
+    }
     if (::rename(temporary.c_str(), path_.c_str()) != 0) {
         ::unlink(temporary.c_str());
-        // A directory occupying the target path lands here, which is what makes
-        // "the store is a directory" a bounded-retry failure instead of damage.
         return fail("原子替换失败");
     }
+    // Even if syncing the directory fails, rename has already published these
+    // bytes. A retry or ordinary reload must recognize our own publication.
+    shared_->disk = {FileState::Ready, bytes};
     const int directoryFd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directoryFd < 0) { return fail("无法打开目录"); }
     const bool synced = ::fsync(directoryFd) == 0;
@@ -341,94 +405,84 @@ void ProfileStore::run() {
     for (;;) {
         std::vector<Event> batch;
         uint64_t generation = 0;
-        bool write = false;
         {
             std::unique_lock<std::mutex> lock(shared->state);
             shared->changed.wait(lock, [&shared] { return shared->stopping || !shared->queue.empty(); });
-            // Coalescing: everything queued right now becomes one serialization and
-            // one rename, which is what keeps a burst of selections from costing a
-            // file write each.
-            while (!shared->queue.empty()) {
-                batch.push_back(std::move(shared->queue.front()));
-                shared->queue.pop_front();
-            }
-            if (batch.empty()) {
-                // Only reachable on a stop request: the wait above returns either
-                // with a non-empty queue or with `stopping`.
-                shared->changed.notify_all();
-                return;
-            }
-            generation = shared->generation;
-            write = shared->writable;
-            shared->saving = true;
+            if (shared->queue.empty()) { return; } // stopped
         }
+        // Lock order matches reload(): no old-generation event can be applied to
+        // the replacement master between dequeuing the batch and serializing it.
+        std::vector<uint8_t> bytes;
         SaveOutcome outcome = SaveOutcome::Superseded;
         std::string error;
-        if (write) {
-            // Applied and serialized exactly ONCE. A retry republishes these bytes;
-            // re-recording the batch on every attempt would count the same
-            // selection into the profile as many times as the store was retried.
-            std::vector<uint8_t> bytes;
+        {
+            std::lock_guard<std::mutex> ioLock(shared->io);
             {
-                std::lock_guard<std::mutex> ioLock(shared->io);
-                for (const auto &event : batch) {
-                    // A pair the ABI itself refuses can never be stored, so it is
-                    // skipped rather than spending the retry budget on it.
-                    chengyin_profile_record_selection(shared->profile, event.key.data(), event.keySize,
-                                                      event.text.data(), event.textSize, event.flags);
+                std::lock_guard<std::mutex> lock(shared->state);
+                if (shared->queue.empty()) { continue; } // reload won the race
+                // Coalescing: everything queued right now becomes one serialization and
+                // one rename. Release the state lock before any ABI work.
+                while (!shared->queue.empty()) {
+                    batch.push_back(std::move(shared->queue.front()));
+                    shared->queue.pop_front();
                 }
-                const int32_t size = chengyin_profile_binary(shared->profile, nullptr, 0);
-                if (size <= 0 || static_cast<uint64_t>(size) > MaxProfileBytes) {
-                    outcome = SaveOutcome::Failed;
-                    error = "学习档案序列化失败（本次选择仅保留在内存）";
-                } else {
-                    bytes.resize(static_cast<size_t>(size));
-                    if (chengyin_profile_binary(shared->profile, bytes.data(), bytes.size()) != size) {
-                        outcome = SaveOutcome::Failed;
-                        error = "学习档案序列化失败（本次选择仅保留在内存）";
-                    }
+                generation = shared->generation;
+                shared->saving = true;
+            }
+            for (const auto &event : batch) {
+                chengyin_profile_record_selection(shared->profile, event.key.data(), event.keySize,
+                                                  event.text.data(), event.textSize, event.flags);
+            }
+            const int32_t size = chengyin_profile_binary(shared->profile, nullptr, 0);
+            if (size > 0 && static_cast<uint64_t>(size) <= MaxProfileBytes) {
+                bytes.resize(static_cast<size_t>(size));
+                if (chengyin_profile_binary(shared->profile, bytes.data(), bytes.size()) != size) {
+                    bytes.clear();
                 }
             }
-            if (!bytes.empty()) {
-                const auto firstAttempt = std::chrono::steady_clock::now();
-                for (unsigned attempts = 0;; ++attempts) {
-                    {
-                        std::lock_guard<std::mutex> ioLock(shared->io);
-                        outcome = save(bytes, generation, error);
-                    }
-                    if (outcome != SaveOutcome::Failed) { break; }
-                    // One storage failure. The budget is spent as soon as EITHER
-                    // bound is reached, so a permanently unusable store cannot
-                    // stall this queue forever.
-                    const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                           std::chrono::steady_clock::now() - firstAttempt)
-                                           .count();
-                    bool stopping = false;
-                    {
-                        std::lock_guard<std::mutex> lock(shared->state);
-                        ++shared->stats.retried;
-                        stopping = shared->stopping;
-                    }
-                    if (stopping || attempts + 1 >= policy_.attempts ||
-                        static_cast<uint64_t>(spent) >= policy_.windowMs) {
-                        break;
-                    }
-                    // Backoff outside every lock and interruptible, so unloading is
-                    // never made to wait out this store's retry window.
-                    const unsigned shift = std::min(attempts, 16u);
-                    const auto backoff = std::min<uint64_t>(
-                        policy_.windowMs,
-                        static_cast<uint64_t>(policy_.backoffMs) << shift);
-                    std::unique_lock<std::mutex> lock(shared->state);
-                    if (shared->changed.wait_for(lock, std::chrono::milliseconds(backoff),
-                                                 [&shared] { return shared->stopping; })) {
-                        break;
-                    }
+            if (bytes.empty()) {
+                outcome = SaveOutcome::Failed;
+                error = "学习档案序列化失败（本次选择仅保留在内存）";
+            }
+        }
+        if (!bytes.empty()) {
+            const auto firstAttempt = std::chrono::steady_clock::now();
+            for (unsigned attempts = 0;; ++attempts) {
+                {
+                    std::lock_guard<std::mutex> ioLock(shared->io);
+                    outcome = save(bytes, generation, error);
+                }
+                if (outcome != SaveOutcome::Failed) { break; }
+                // One storage failure. The budget is spent as soon as EITHER
+                // bound is reached, so a permanently unusable store cannot
+                // stall this queue forever.
+                const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - firstAttempt)
+                                       .count();
+                bool stopping = false;
+                {
+                    std::lock_guard<std::mutex> lock(shared->state);
+                    ++shared->stats.retried;
+                    stopping = shared->stopping;
+                }
+                if (stopping || attempts + 1 >= policy_.attempts ||
+                    static_cast<uint64_t>(spent) >= policy_.windowMs) {
+                    break;
+                }
+                // Backoff outside every lock and interruptible, so unloading is
+                // never made to wait out this store's retry window.
+                const unsigned shift = std::min(attempts, 16u);
+                const auto backoff = std::min<uint64_t>(
+                    policy_.windowMs - static_cast<uint64_t>(spent),
+                    static_cast<uint64_t>(policy_.backoffMs) << shift);
+                std::unique_lock<std::mutex> lock(shared->state);
+                if (shared->changed.wait_for(lock, std::chrono::milliseconds(backoff),
+                                             [&shared, generation] { return shared->stopping ||
+                                                 shared->generation != generation; })) {
+                    if (shared->generation != generation) { outcome = SaveOutcome::Superseded; }
+                    break;
                 }
             }
-        } else {
-            outcome = SaveOutcome::Failed;
-            error = "学习档案不可用，本次选择仅保留在内存";
         }
         {
             std::lock_guard<std::mutex> lock(shared->state);

@@ -61,7 +61,8 @@ using DictionaryPtr = std::shared_ptr<const DictionarySnapshot>;
 class DictionaryLoader {
 public:
     using Publish = std::function<void(uint64_t, DictionaryPtr, std::string)>;
-    explicit DictionaryLoader(Publish publish);
+    using PreferredBase = std::function<std::string(const std::string &)>;
+    explicit DictionaryLoader(Publish publish, PreferredBase preferredBase = {});
     ~DictionaryLoader();
     DictionaryLoader(const DictionaryLoader &) = delete;
     DictionaryLoader &operator=(const DictionaryLoader &) = delete;
@@ -85,6 +86,7 @@ private:
     DictionaryPtr load(const Request &request);
     void run();
     Publish publish_;
+    PreferredBase preferredBase_;
     std::mutex mutex_;
     std::condition_variable changed_;
     std::optional<Request> pending_;

@@ -3,7 +3,7 @@
 #include "common.h"
 #include "preferences.h"
 #include <algorithm>
-#include <array>
+#include <vector>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -20,6 +20,10 @@ class LearningWriter {
     explicit LearningWriter(std::wstring path, LearningRetryPolicy policy = {});
     ~LearningWriter();
     bool enqueue(const uint8_t *, size_t, const uint8_t *, size_t, uint32_t matchingFlags = 0);
+    DWORD generation() const { return epoch_.current(); }
+    // Called only after the host accepted the write. Return true when the local
+    // session learned it and its updated profile may be adopted.
+    bool acknowledge(ChengyinSession *, DWORD sessionGeneration, DWORD editGeneration, uint32_t matchingFlags);
     LearningWriterStats stats() const;
     // True while a confirmed selection is still queued or being saved. The disk
     // snapshot is older than it, so a plain reload must not adopt that snapshot
@@ -31,11 +35,10 @@ class LearningWriter {
     // here; the next revision poll supersedes it instead.
     bool supersedes(DWORD revision) const;
   private:
+    bool enqueue(const LearningSelection &, uint32_t matchingFlags, DWORD editGeneration);
     void run();
     struct Event {
-        std::array<uint8_t, 64> key{};
-        std::array<uint8_t, 257> text{};
-        size_t keySize = 0, textSize = 0;
+        LearningSelection selection;
         DWORD epoch = 0;
         uint32_t matchingFlags = 0;
     };
@@ -45,7 +48,9 @@ class LearningWriter {
     LearningRetryPolicy policy_;
     mutable std::mutex mutex_;
     std::condition_variable wake_;
-    std::array<Event, 128> events_{};
+    // Fixed-size ring allocated once before the worker starts, outside the
+    // caller's (possibly small) thread stack. Enqueue never resizes it.
+    std::vector<Event> events_;
     size_t first_ = 0, count_ = 0;
     bool stop_ = false;
     // Retry state for the head event, and counters that never hold input text.

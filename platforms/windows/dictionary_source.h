@@ -14,10 +14,15 @@ struct DictionaryStamp {
     DWORD sizeLow = 0;
     DWORD sizeHigh = 0;
     FILETIME written{};
+    FILETIME officialWritten{};
+    DWORD officialSize = 0;
     bool same(const DictionaryStamp &other) const {
         return exists == other.exists && sizeLow == other.sizeLow && sizeHigh == other.sizeHigh
                && written.dwLowDateTime == other.written.dwLowDateTime
-               && written.dwHighDateTime == other.written.dwHighDateTime;
+               && written.dwHighDateTime == other.written.dwHighDateTime
+               && officialSize == other.officialSize
+               && officialWritten.dwLowDateTime == other.officialWritten.dwLowDateTime
+               && officialWritten.dwHighDateTime == other.officialWritten.dwHighDateTime;
     }
 };
 DictionaryStamp readDictionaryStamp(const std::wstring &path);

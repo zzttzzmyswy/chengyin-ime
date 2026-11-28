@@ -203,6 +203,34 @@ int wmain(int argc, wchar_t **argv) {
                 && generation == published.current(), "failed save does not signal update");
     }
     require(chengyin::objects == 0, "watchers and pending snapshots released");
+    {
+        // Releasing a file lock emits no generation or file-change event.
+        const auto profilePath = file + L".profile";
+        auto *empty = chengyin_profile_new(nullptr, 0);
+        require(empty && chengyin::saveProfile(profilePath, empty), "save isolated profile");
+        chengyin_profile_free(empty);
+        HANDLE held = CreateFileW(profilePath.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        require(held != INVALID_HANDLE_VALUE, "hold isolated profile during the first refresh");
+        chengyin::LearningEpoch epoch(name.c_str());
+        bool unavailable = false, recovered = false;
+        chengyin::ConfigurationWatcher watcher(epoch.current(), [&] {
+            auto snapshot = std::make_shared<chengyin::ConfigurationUpdate>();
+            snapshot->preferencesValid = true;
+            snapshot->profile = chengyin::loadProfile(profilePath);
+            snapshot->profileReadFailed = !snapshot->profile;
+            return snapshot;
+        }, [&](auto snapshot) {
+            if (snapshot->profileReadFailed)
+                unavailable = true;
+            else
+                recovered = snapshot->profile && snapshot->learningOnly;
+        }, name.c_str());
+        epoch.advance();
+        until([&] { return unavailable; });
+        CloseHandle(held);
+        until([&] { return recovered; });
+        DeleteFileW(profilePath.c_str());
+    }
     // Closing while a worker owns an undelivered update must also drain its resources.
     {
         chengyin::LearningEpoch epoch(name.c_str());

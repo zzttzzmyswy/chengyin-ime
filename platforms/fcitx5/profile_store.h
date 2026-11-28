@@ -67,7 +67,7 @@ public:
     const std::vector<uint8_t> &initialBytes() const { return adopted_; }
     // Why this store started without a usable file, without any spelling or text.
     // Empty when the file was valid or simply absent.
-    const std::string &warning() const { return warning_; }
+    const std::string &warning() const { return requestWarning_.empty() ? warning_ : requestWarning_; }
     ProfileStoreStats stats() const;
     // Last failure, without any spelling or text. Empty when nothing failed.
     std::string lastError() const;
@@ -76,13 +76,10 @@ public:
     // worker. Returns false when the event was refused.
     bool enqueue(const uint8_t *key, size_t keySize, const uint8_t *text, size_t textSize, uint32_t flags);
 
-    // Re-reads the file and adopts it, dropping whatever is still queued: deleting
-    // the file is how a user clears learning and replacing it is how a user imports
-    // one, so selections confirmed against the previous content must never be
-    // replayed onto the new one. `adopted` receives the bytes the caller should
-    // adopt, empty when the file is absent or unusable. Returns true when the store
-    // is writable afterwards.
-    bool reload(std::vector<uint8_t> &adopted);
+    // Ordinary reconfiguration keeps queued selections and the live master. Only
+    // a changed file or an explicit .replace request supersedes the old generation.
+    // When changed, adopted is the snapshot the caller must publish (empty on clear).
+    bool reload(std::vector<uint8_t> &adopted, bool &changed);
 
     // Waits until nothing is queued and no batch is still being published, bounded
     // by timeoutMs. False means the bound was reached, not that data was lost: the
@@ -101,13 +98,8 @@ private:
     };
     // What the target path turned out to hold.
     //
-    // `Damaged` and `Blocked` are deliberately different, and the difference is
-    // about data safety rather than error wording: a regular file this store could
-    // not read or could not parse is presumed to hold the user's own learning data,
-    // so it is never replaced. A path that is not a regular file cannot hold a
-    // profile at all, so persistence is attempted and fails at publish time
-    // instead -- the bounded-retry path, which cannot lose anything either, since
-    // renaming a file over a directory always fails.
+    // Unreadable, non-regular and over-limit paths may contain user data.
+    // As with invalid profile bytes, a reload must succeed before writes resume.
     enum class FileState { Ready, Absent, Damaged, Blocked };
     // Outcome of one publish attempt. `Superseded` is not a failure: reload()
     // already discarded those selections on purpose.
@@ -119,7 +111,7 @@ private:
     };
     // Bounded read: regular files only, at most MaxProfileBytes, validated through
     // the ABI so both this store and its caller start from bytes the ABI accepted.
-    static ReadResult read(const std::string &path);
+    static ReadResult read(const std::string &path, bool validate = true);
     // Worker body. A member rather than a free function because the destructor
     // joins the thread before any member is destroyed, so it may safely touch
     // `shared_`, `path_` and `policy_`.
@@ -135,6 +127,7 @@ private:
     std::shared_ptr<Shared> shared_;
     std::vector<uint8_t> adopted_;
     std::string warning_;
+    std::string requestWarning_;
     // Declared last, so it is destroyed first and the join in the destructor body
     // is the only thing that ever touches a stopped worker.
     std::thread worker_;

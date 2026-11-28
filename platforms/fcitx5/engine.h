@@ -119,6 +119,9 @@ public:
     // kUnconfiguredPageSize until the first successful configure(), which is the
     // width the core itself starts at.
     int pageSize = kUnconfiguredPageSize;
+    // The rules that produced the active candidates. Configuration switches
+    // can change while this context is busy and cannot adopt them yet.
+    uint32_t matching = 0;
     // The Engine settingsRevision this session has applied. Zero means nothing
     // has been applied yet, so a brand-new session is configured on first use.
     uint64_t settingsRevision = 0;

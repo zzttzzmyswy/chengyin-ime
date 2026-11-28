@@ -99,8 +99,11 @@ if [[ -z "$MODULE_DIR" ]]; then
   exit 1
 fi
 
-FCITX_ADDON_DIRS="$MODULE_DIR:/usr/lib/fcitx5:/usr/lib/x86_64-linux-gnu/fcitx5:/usr/lib64/fcitx5"
-FCITX_DATA_DIRS="$DEST/usr/share/fcitx5:/usr/share/fcitx5"
+# Allow the framework fixtures to live in an extracted SDK without affecting
+# the paths used by the actual installed addon.
+SYSTEM_ROOT=${CHENGYIN_FCITX_TEST_SYSROOT:-}
+FCITX_ADDON_DIRS="$MODULE_DIR:$SYSTEM_ROOT/usr/lib/fcitx5:$SYSTEM_ROOT/usr/lib/x86_64-linux-gnu/fcitx5:$SYSTEM_ROOT/usr/lib64/fcitx5"
+FCITX_DATA_DIRS="$DEST/usr/share/fcitx5:$SYSTEM_ROOT/usr/share/fcitx5"
 export FCITX_ADDON_DIRS FCITX_DATA_DIRS
 
 # Fixture lexicon and the profile that makes chengyin the group's input method.

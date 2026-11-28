@@ -95,6 +95,10 @@ fn read_corpus() -> Vec<String> {
 /// only at the whole spelling. Each part carries the prefix length, so a page that
 /// appears at a different prefix counts as a change.
 fn page_digest(dictionary: &Arc<Dictionary>, input: &str, flags: u32) -> u64 {
+    digest(&page_parts(dictionary, input, flags))
+}
+
+fn page_parts(dictionary: &Arc<Dictionary>, input: &str, flags: u32) -> Vec<String> {
     let mut session = Session::new(Arc::clone(dictionary));
     assert!(session.configure(9, true, false));
     assert!(session.configure_matching(flags));
@@ -112,7 +116,7 @@ fn page_digest(dictionary: &Arc<Dictionary>, input: &str, flags: u32) -> u64 {
         }
     }
     session.reset();
-    digest(&parts)
+    parts
 }
 
 fn baseline_lines(dictionary: &Arc<Dictionary>, corpus: &[String]) -> Vec<String> {
@@ -133,6 +137,76 @@ fn baseline_lines(dictionary: &Arc<Dictionary>, corpus: &[String]) -> Vec<String
 
 fn dictionary() -> Arc<Dictionary> {
     Arc::new(Dictionary::from_binary(include_bytes!("../../../data/daily.mswydict")).unwrap())
+}
+
+/// Produce proposed digests AND the actual old/new visible pages for review.
+/// The committed oracle is never written. A stale reference dictionary fails closed.
+#[test]
+#[ignore = "compares an explicit prior dictionary, writes only to CHENGYIN_REPORT_DIR"]
+fn review_dictionary_update() {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    let from = std::env::var("CHENGYIN_BASE_DICTIONARY").expect("old binary dictionary path");
+    let destination = PathBuf::from(std::env::var("CHENGYIN_REPORT_DIR").expect("report path"));
+    std::fs::create_dir_all(&destination).unwrap();
+    let old = Arc::new(Dictionary::from_binary(&std::fs::read(from).unwrap()).unwrap());
+    let new = dictionary();
+    let corpus = read_corpus();
+    let expected: Vec<_> = BASELINE
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .collect();
+    let mut proposed = BASELINE
+        .lines()
+        .take_while(|s| s.starts_with('#'))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), corpus.len() * CONFIGS.len());
+    let mut changed = BTreeSet::new();
+    let mut count = 0;
+    for (config, (name, flags)) in CONFIGS.iter().enumerate() {
+        for (i, input) in corpus.iter().enumerate() {
+            let new_parts = page_parts(&new, input, *flags);
+            let new_line = format!("{name}\t{input}\t{:016x}", digest(&new_parts));
+            let old_line = expected[config * corpus.len() + i];
+            if old_line != new_line {
+                let old_parts = page_parts(&old, input, *flags);
+                assert_eq!(
+                    old_line,
+                    format!("{name}\t{input}\t{:016x}", digest(&old_parts)),
+                    "wrong old dictionary"
+                );
+                let pages = |parts: &[String]| -> Vec<String> {
+                    parts
+                        .split(|s| s.ends_with('#'))
+                        .skip(1)
+                        .map(|p| p.join(" / "))
+                        .collect()
+                };
+                for (n, (before, after)) in pages(&old_parts)
+                    .into_iter()
+                    .zip(pages(&new_parts))
+                    .enumerate()
+                {
+                    if before != after {
+                        changed.insert(format!("{name}\t{}\t{before}\t{after}", &input[..=n]));
+                    }
+                }
+                count += 1;
+            }
+            proposed.push(new_line);
+        }
+    }
+    std::fs::write(
+        destination.join("first_page.txt"),
+        proposed.join("\n") + "\n",
+    )
+    .unwrap();
+    let mut report = format!("# {count}/{} configuration/input rows changed; {} distinct visible prefix pages\n# configuration\tprefix\told (text|pinyin|weight)\tnew\n", expected.len(), changed.len());
+    for row in changed {
+        writeln!(report, "{row}").unwrap();
+    }
+    std::fs::write(destination.join("first-page-changes.tsv"), report).unwrap();
 }
 
 /// Regenerate the baseline. Run only on the revision being frozen.

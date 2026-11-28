@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+# Chengyin contributors. Independently authored readings and ranking weights.
+# Canonical syllables, word, editorial weight. See data/README.md.
+wei'xin	微信	288
+wang'yue'che	网约车	1
+gong'xiang'dan'che	共享单车	1
+kuai'di'gui	快递柜	1
+yun'wen'dang	云文档	1
+ren'lian'shi'bie	人脸识别	1
+shuang'yin'su'ren'zheng	双因素认证	1
+jian'kang'ma	健康码	1
