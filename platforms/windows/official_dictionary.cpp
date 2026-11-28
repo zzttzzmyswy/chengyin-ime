@@ -52,8 +52,51 @@ bool readOfficialState(const std::wstring &index, OfficialState &state) {
     state = parsed;
     return true;
 }
-uint32_t activeOfficialRevision(const OfficialState &state) {
-    return std::max<uint32_t>(CHENGYIN_DATA_REVISION, state.current);
+std::wstring OfficialDictionaryStatus::description() const {
+    auto text = L"新开应用使用基础词库 r" + std::to_wstring(revision);
+    if (!indexReadable) return text + L"（内置）。无法读取版本索引，暂时无法回退。";
+    if (state.current > revision)
+        text += L"（内置）。下载的 r" + std::to_wstring(state.current) + L" 缺失、损坏或暂时无法读取";
+    else if (state.current <= CHENGYIN_DATA_REVISION)
+        text += L"（内置）";
+    if (canRollback)
+        text += L"。可回退到 r" + std::to_wstring(std::max<uint32_t>(CHENGYIN_DATA_REVISION, state.previous));
+    else if (state.current > CHENGYIN_DATA_REVISION)
+        text += L"。上一版本暂不可用，无法回退";
+    return text + L"。";
+}
+bool OfficialDictionaryProbe::valid(const std::wstring &index, uint32_t revision, CheckedFile &checked) {
+    const auto path = artifact(index, revision, L".mswydict");
+    struct File {
+        HANDLE value;
+        ~File() { if (value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+    } file{CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                       OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (file.value == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(file.value, &info)) return false;
+    const std::array<uint32_t, 7> identity{info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+        info.nFileSizeHigh, info.nFileSizeLow, info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime};
+    if (checked.known && checked.identity == identity) return checked.valid;
+    bool validImage = false;
+    if (!info.nFileSizeHigh && info.nFileSizeLow && info.nFileSizeLow <= 64 * 1024 * 1024) {
+        std::vector<uint8_t> bytes(info.nFileSizeLow);
+        DWORD count = 0;
+        if (!ReadFile(file.value, bytes.data(), info.nFileSizeLow, &count, nullptr) || count != info.nFileSizeLow)
+            return false; // Retry a short read even if the artifact's identity stays the same.
+        auto *dictionary = chengyin_dictionary_new_binary(bytes.data(), bytes.size());
+        validImage = dictionary != nullptr;
+        chengyin_dictionary_free(dictionary);
+    }
+    checked = {identity, true, validImage};
+    return validImage;
+}
+OfficialDictionaryStatus OfficialDictionaryProbe::inspect(const std::wstring &index) {
+    OfficialDictionaryStatus status;
+    status.indexReadable = readOfficialState(index, status.state);
+    if (!status.indexReadable || status.state.current <= CHENGYIN_DATA_REVISION) return status;
+    if (valid(index, status.state.current, current_)) status.revision = status.state.current;
+    status.canRollback = status.state.previous <= CHENGYIN_DATA_REVISION || valid(index, status.state.previous, previous_);
+    return status;
 }
 ChengyinDictionary *loadOfficialDictionary(const std::wstring &index, uint32_t revision) {
     if (index.empty() || revision <= CHENGYIN_DATA_REVISION) return nullptr;

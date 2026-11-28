@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -103,7 +104,8 @@ def deb_package(out, revision, files):
         for path in root.rglob("*"):
             path.chmod(0o755 if path.is_dir() else 0o644)
         subprocess.run(["dpkg-deb", "--root-owner-group", "--build", root,
-                        out / f"chengyin-dictionary_{revision}-1_all.deb"], check=True)
+                        out / f"chengyin-dictionary_{revision}-1_all.deb"], check=True,
+                       env={**os.environ, "SOURCE_DATE_EPOCH": "1"})
 
 
 def main():

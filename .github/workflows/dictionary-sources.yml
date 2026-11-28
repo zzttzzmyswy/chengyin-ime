@@ -10,13 +10,38 @@ on:
       - 'scripts/import_daily.py'
       - 'scripts/refresh_dictionary_sources.py'
       - 'scripts/test_dictionary_sources.py'
+      - 'scripts/review_dictionary_coverage.py'
+      - 'scripts/test_dictionary_coverage.py'
+      - 'scripts/compare_dictionary_latency.py'
+      - 'crates/ime-core/examples/quality_report.rs'
+      - 'crates/ime-core/examples/latency_scenarios.rs'
       - 'scripts/dictionary_release.py'
       - '.github/workflows/dictionary-sources.yml'
 
 permissions:
   contents: read
+concurrency:
+  group: dictionary-sources-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Audit current dictionary even when upstream sources are unchanged
+        run: |
+          python3 scripts/test_dictionary_coverage.py
+          cargo build --release --locked -p chengyin-core --example quality_report
+          python3 scripts/review_dictionary_coverage.py --output "$RUNNER_TEMP/coverage"
+          cat "$RUNNER_TEMP/coverage/coverage.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dictionary-coverage
+          path: ${{ runner.temp }}/coverage/
+          if-no-files-found: error
+
   reproduce:
     if: github.event_name == 'pull_request'
     strategy:
@@ -83,6 +108,9 @@ jobs:
           export CHENGYIN_BASE_DICTIONARY="$RUNNER_TEMP/old.mswydict"
           cargo test --release --locked -p chengyin-core --test first_page_baseline -- --ignored --exact review_dictionary_update
           cargo build --release --locked -p chengyin-core --example quality_report
+          python3 scripts/review_dictionary_coverage.py --output "$CHENGYIN_REPORT_DIR/candidate-coverage"
+          cat "$CHENGYIN_REPORT_DIR/candidate-coverage/coverage.md" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/compare_dictionary_latency.py "$CHENGYIN_BASE_DICTIONARY" data/daily.mswydict > "$CHENGYIN_REPORT_DIR/latency.txt"
           for mode in normal incremental; do
             args=()
             if [[ "$mode" == incremental ]]; then args+=(--incremental); fi

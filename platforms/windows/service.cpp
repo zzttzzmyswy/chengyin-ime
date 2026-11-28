@@ -33,40 +33,18 @@ ChengyinDictionary *embeddedDictionary() {
     const auto *data = loaded ? static_cast<const uint8_t *>(LockResource(loaded)) : nullptr;
     return data ? chengyin_dictionary_new_binary(data, SizeofResource(module, resource)) : nullptr;
 }
-ChengyinDictionary *withCustomDictionary(ChengyinDictionary *base, bool allowBase) {
+ChengyinDictionary *configuredDictionary(bool coldFallback) {
 #ifdef CHENGYIN_FIXED_TEST_VOCABULARY
-    (void)allowBase;
-    return base;
-#else
-    const auto path = customDictionaryPath(false);
-    if (!base) return nullptr;
-    if (!readDictionaryStamp(path).exists) return base;
-    std::vector<uint8_t> bytes;
-    auto *result = readDictionaryFile(path, bytes) ? loadEffectiveDictionary(bytes, base) : nullptr;
-    if (!result && allowBase) return base;
-    chengyin_dictionary_free(base);
-    return result;
-#endif
-}
-ChengyinDictionary *fallbackDictionary() {
-    return withCustomDictionary(embeddedDictionary(), true);
-}
-ChengyinDictionary *loadCustomDictionary() {
-#ifdef CHENGYIN_FIXED_TEST_VOCABULARY
+    (void)coldFallback;
     return embeddedDictionary();
 #else
-    const auto index = userFile(L"official-index");
-    OfficialState state;
-    if (!readOfficialState(index, state)) return nullptr;
-    auto *base = state.current > CHENGYIN_DATA_REVISION
-               ? loadOfficialDictionary(index, state.current) : embeddedDictionary();
-    return withCustomDictionary(base, false);
+    return loadConfiguredDictionary(userFile(L"official-index"), customDictionaryPath(false), embeddedDictionary, coldFallback);
 #endif
 }
 DictionarySource &dictionarySource() {
     // Constructed on first use: the loader reads the custom path, and the
     // fallback builds the embedded vocabulary from this module's resource.
-    static DictionarySource source(loadCustomDictionary, fallbackDictionary);
+    static DictionarySource source([] { return configuredDictionary(false); }, [] { return configuredDictionary(true); });
     return source;
 }
 // The custom vocabulary target this process wants, and its on-disk identity. The

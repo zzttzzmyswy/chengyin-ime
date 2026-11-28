@@ -1,0 +1,28 @@
+name: 提交词库遗漏或排序问题
+description: 提供可以在空白学习档案复现的拼音和目标词
+title: "[词库] "
+body:
+  - type: input
+    id: input
+    attributes:
+      label: 实际键入的拼音
+      placeholder: weixin
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: 期望看到的词
+      placeholder: 微信
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 输入法与官方词库版本（如知道）
+      placeholder: preview38，官方词库 r2
+  - type: textarea
+    id: observation
+    attributes:
+      label: 当前表现（可选）
+      description: 可描述首选、目标名次、是否使用模糊音或学习档案。请只填写可公开的示例。

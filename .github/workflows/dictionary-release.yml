@@ -48,15 +48,33 @@ jobs:
           set -euo pipefail
           tag="dictionary-r$(jq -r .revision data/dictionary-release.json)"
           dir=build/dictionary-release
-          if gh release view "$tag" --json isDraft > "$RUNNER_TEMP/release.json"; then
-            if jq -e '.isDraft == false' "$RUNNER_TEMP/release.json"; then
-              gh release download "$tag" --pattern dictionary-release.json --dir "$RUNNER_TEMP"
-              cmp data/dictionary-release.json "$RUNNER_TEMP/dictionary-release.json"
+          metadata="$RUNNER_TEMP/release.json"
+          inspect() { gh release view "$tag" --json assets,isDraft,targetCommitish > "$metadata"; }
+          verify() {
+            diff <(find "$dir" -maxdepth 1 -type f -printf '%f\n' | sort) <(jq -r '.assets[].name' "$metadata" | sort)
+            for path in "$dir"/*; do
+              name=${path##*/}
+              remote=$(jq -er --arg name "$name" '.assets[] | select(.name==$name and .size>0) | .digest' "$metadata")
+              [[ "$remote" =~ ^sha256:[0-9a-f]{64}$ ]]
+              # The three distributed data files, manifest and Arch recipe have
+              # toolchain-independent bytes. Check the Debian container on upload.
+              if [[ "$1" == upload || "$name" != *.deb ]]; then
+                expected=$(sha256sum "$path" | cut -d' ' -f1)
+                test "$remote" = "sha256:$expected"
+              fi
+            done
+          }
+          if inspect; then
+            if jq -e '.isDraft == false' "$metadata"; then
+              verify existing
               exit 0
             fi
+            test "$(jq -r .targetCommitish "$metadata")" = "$TESTED_SHA"
           else
             gh release create "$tag" --draft --prerelease --latest=false --target "$TESTED_SHA" \
               --title "官方基础词库 $tag" --notes "数据、来源许可和各文件的 SHA-256 见随包清单。"
           fi
           gh release upload "$tag" "$dir"/* --clobber
+          inspect
+          verify upload
           gh release edit "$tag" --draft=false --prerelease --latest=false

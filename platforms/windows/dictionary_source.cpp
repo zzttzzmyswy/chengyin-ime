@@ -1,9 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "dictionary_source.h"
+#include "official_dictionary.h"
+#include "settings.h"
 #include <algorithm>
 #include <utility>
 
 namespace chengyin {
+ChengyinDictionary *loadConfiguredDictionary(const std::wstring &index, const std::wstring &custom,
+        const std::function<ChengyinDictionary *()> &embedded, bool coldFallback) {
+    OfficialState state;
+    if (!coldFallback && !readOfficialState(index, state)) return nullptr;
+    auto *base = state.current > CHENGYIN_DATA_REVISION ? loadOfficialDictionary(index, state.current) : embedded();
+    if (!base) return nullptr;
+    if (GetFileAttributesW(custom.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const auto error = GetLastError();
+        if (coldFallback || error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return base;
+    }
+    std::vector<uint8_t> bytes;
+    auto *result = readDictionaryFile(custom, bytes) ? loadEffectiveDictionary(bytes, base) : nullptr;
+    if (!result && coldFallback) return base;
+    chengyin_dictionary_free(base);
+    return result;
+}
 DictionaryStamp readDictionaryStamp(const std::wstring &path) {
     DictionaryStamp result;
     WIN32_FILE_ATTRIBUTE_DATA data{};
@@ -17,7 +35,7 @@ DictionaryStamp readDictionaryStamp(const std::wstring &path) {
 }
 
 DictionarySource::DictionarySource(Loader loader, Fallback fallback, DictionaryRetryPolicy policy)
-    : loader_(std::move(loader)), fallback_(fallback), policy_(policy) {}
+    : loader_(std::move(loader)), fallback_(std::move(fallback)), policy_(policy) {}
 
 DictionarySource::~DictionarySource() {
     if (snapshot_)

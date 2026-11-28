@@ -102,13 +102,16 @@ def main() -> None:
         assert (expected / "chengyin-install.txt").read_text().strip() == version
         assert startup_link.is_file(), "Login dictionary updater shortcut missing"
         if os.name == "nt":
-            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:CHENGYIN_TEST_LINK); "
-                            "if ($s.TargetPath -ne $env:CHENGYIN_TEST_SETTINGS -or "
-                            "$s.Arguments -ne '--update-dictionary') { exit 1 }"],
-                           env={**os.environ, "CHENGYIN_TEST_LINK": str(startup_link),
-                                "CHENGYIN_TEST_SETTINGS": str(expected / "chengyin_settings.exe")},
-                           check=True, timeout=30)
+            raw = subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                                           "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
+                                           "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:CHENGYIN_TEST_LINK); "
+                                           "$s | Select-Object TargetPath,Arguments | ConvertTo-Json -Compress"],
+                                          env={**os.environ, "CHENGYIN_TEST_LINK": str(startup_link)}, timeout=30)
+            shortcut = json.loads(raw)
+            # Shell links can store an 8.3 alias for Program Files. Compare file identities.
+            target = Path(os.path.expandvars(shortcut["TargetPath"]))
+            assert target.is_file() and target.samefile(expected / "chengyin_settings.exe"), (shortcut, expected)
+            assert shortcut["Arguments"] == "--update-dictionary", shortcut
         actual_name = read(ARP, "DisplayName")
         assert actual_name == product_name, (
             f"Installed Apps product name mismatch: {ascii(actual_name)} != {ascii(product_name)}")

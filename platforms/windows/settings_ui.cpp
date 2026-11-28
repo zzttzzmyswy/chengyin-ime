@@ -22,6 +22,8 @@ namespace {
 constexpr UINT kImported = WM_APP + 31;
 constexpr UINT kUpdateReady = WM_APP + 32, kUpdateDownloaded = WM_APP + 33;
 constexpr UINT kDictionaryUpdated = WM_APP + 56;
+constexpr UINT kDictionaryInspected = WM_APP + 57;
+constexpr UINT_PTR kInspectDictionaryTimer = 1;
 constexpr int kSave = 100, kDefaults = 101;
 const wchar_t *kNames[] {L"输入", L"候选", L"主题", L"词库", L"学习", L"输入测试", L"关于", L"模糊音"};
 struct Control {
@@ -37,6 +39,8 @@ class Settings {
             import_.join();
         if (updateWorker_.joinable())
             updateWorker_.join();
+        if (statusWorker_.joinable())
+            statusWorker_.join();
         releaseFonts();
         if (surface_)
             DeleteObject(surface_);
@@ -70,6 +74,7 @@ class Settings {
     void testFields(int &);
     void checkUpdate(bool download = false);
     void updateDictionary(bool rollback);
+    void inspectDictionary();
     void saveDraftSkin(const Skin &);
     void stageSkin(const Skin &);
     Skin editableSkin() const;
@@ -86,6 +91,13 @@ class Settings {
     std::vector<Control> controls_, testControls_;
     std::thread import_;
     std::thread updateWorker_;
+    std::thread statusWorker_;
+    OfficialDictionaryProbe statusProbe_;
+    OfficialDictionaryStatus pendingStatus_;
+    std::wstring statusLabel_;
+    bool canRollback_ = false;
+    unsigned statusGeneration_ = 0;
+    ULONGLONG nextStatusCheck_ = 0;
     ReleaseUpdate release_;
     ReleaseUpdate pendingRelease_;
     std::wstring updateMessage_ = L"尚未检查更新。", updatePath_;
@@ -459,15 +471,14 @@ void Settings::buildPage() {
         end();
         begin(L"官方基础词库");
         {
-            OfficialState state;
-            readOfficialState(userFile(L"official-index"), state);
-            paragraph((L"当前基础词库 r" + std::to_wstring(activeOfficialRevision(state))).c_str());
+            inspectDictionary();
+            paragraph(statusLabel_.empty() ? L"正在检查本机可加载的基础词库…" : statusLabel_.c_str());
             checkbox(611, L"登录 Windows 时自动更新官方词库", draft_.dictionaryUpdates);
             if (!dictionaryMessage_.empty()) paragraph(dictionaryMessage_.c_str());
             control(L"BUTTON", L"检查并更新词库", WS_TABSTOP | BS_PUSHBUTTON, 612, 20, y, 150, 30);
             control(L"BUTTON", L"回退词库", WS_TABSTOP | BS_PUSHBUTTON, 613, 190, y, 150, 30);
             EnableWindow(GetDlgItem(pane_, 612), !updating_);
-            EnableWindow(GetDlgItem(pane_, 613), !updating_ && state.current > CHENGYIN_DATA_REVISION);
+            EnableWindow(GetDlgItem(pane_, 613), !updating_ && canRollback_);
             y += 40;
         }
         end();
@@ -699,6 +710,23 @@ void Settings::finishImport(bool ok) {
     notify(ok ? L"词库列表已更新。正在输入的拼音完成后自动使用新词库。" :
            L"导入未完成：格式、容量或保存校验失败；原词库保留。", !ok);
     buildPage();
+}
+void Settings::inspectDictionary() {
+    if (page_ != 6 || updating_ || closing_ || statusWorker_.joinable() || GetTickCount64() < nextStatusCheck_) return;
+    nextStatusCheck_ = GetTickCount64() + 3000;
+    try {
+        statusWorker_ = std::thread([this, generation = statusGeneration_] {
+            try {
+                pendingStatus_ = statusProbe_.inspect(userFile(L"official-index"));
+                PostMessageW(window_, kDictionaryInspected, generation, TRUE);
+            } catch (...) {
+                PostMessageW(window_, kDictionaryInspected, generation, FALSE);
+            }
+        });
+    } catch (...) {
+        statusLabel_ = L"暂时无法检查本机词库。";
+        canRollback_ = false;
+    }
 }
 void Settings::updateDictionary(bool rollback) {
     if (updating_) return;
@@ -1080,6 +1108,7 @@ LRESULT Settings::message(HWND hwnd, UINT message, WPARAM w, LPARAM l, bool pane
                           reinterpret_cast<HMENU>(103), instance_, nullptr);
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(LoadIconW(instance_,
                          MAKEINTRESOURCEW(201))));
+            SetTimer(hwnd, kInspectDictionaryTimer, 3000, nullptr);
             layout();
         }
         return 0;
@@ -1226,9 +1255,31 @@ LRESULT Settings::message(HWND hwnd, UINT message, WPARAM w, LPARAM l, bool pane
     case kImported:
         finishImport(w != 0);
         return 0;
+    case WM_TIMER:
+        if (!pane && w == kInspectDictionaryTimer) inspectDictionary();
+        return 0;
+    case kDictionaryInspected: {
+        if (statusWorker_.joinable()) statusWorker_.join();
+        if (w != statusGeneration_) {
+            inspectDictionary();
+            return 0;
+        }
+        const auto label = l ? pendingStatus_.description() : L"暂时无法检查本机词库。";
+        const bool rollback = l && pendingStatus_.canRollback;
+        if (label != statusLabel_ || rollback != canRollback_) {
+            statusLabel_ = label;
+            canRollback_ = rollback;
+            if (page_ == 6 && !closing_) buildPage();
+        }
+        return 0;
+    }
     case kDictionaryUpdated:
         if (updateWorker_.joinable()) updateWorker_.join();
         updating_ = false;
+        ++statusGeneration_;
+        nextStatusCheck_ = 0;
+        canRollback_ = false;
+        statusLabel_.clear();
         dictionaryMessage_ = std::move(pendingDictionaryMessage_);
         if (closing_ && !importing_) DestroyWindow(window_);
         else if (page_ == 6) buildPage();

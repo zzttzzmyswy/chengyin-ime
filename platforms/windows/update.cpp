@@ -277,8 +277,8 @@ bool updateOfficialDictionary(const std::wstring &index, std::wstring &message, 
     OfficialState state;
     if (!revision || !readOfficialState(index, state)) return false;
     if (revision <= std::max<uint32_t>(state.highest, CHENGYIN_DATA_REVISION)) {
-        message = L"当前词库 r" + std::to_wstring(activeOfficialRevision(state))
-                + (state.highest > activeOfficialRevision(state) ? L"（保留手动回退）。" : L"，已是最新。");
+        message = state.highest > std::max<uint32_t>(CHENGYIN_DATA_REVISION, state.current)
+                ? L"已检查官方发布记录，保留手动回退的版本。" : L"已检查官方发布记录，没有更新的版本。";
         return true;
     }
     const auto base = std::wstring(kReleases) + L"/download/dictionary-r" + std::to_wstring(revision) + L"/";

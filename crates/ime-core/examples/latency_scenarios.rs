@@ -90,7 +90,11 @@ fn replay(session: &mut Session, spelling: &str, samples: &mut Vec<u64>) {
 }
 
 fn main() {
-    let bytes = include_bytes!("../../../data/daily.mswydict");
+    let supplied = std::env::var_os("CHENGYIN_BENCH_DICTIONARY")
+        .map(|path| std::fs::read(path).expect("read benchmark dictionary"));
+    let bytes = supplied
+        .as_deref()
+        .unwrap_or(include_bytes!("../../../data/daily.mswydict"));
     let daily = Arc::new(Dictionary::from_binary(bytes).unwrap());
     let mut session = Session::new(Arc::clone(&daily));
     assert!(session.configure_incremental(true));

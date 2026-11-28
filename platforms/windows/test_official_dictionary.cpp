@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "official_dictionary.h"
+#include "dictionary_source.h"
+#include "settings.h"
 #include "preferences.h"
 #include "update.h"
 #include <bcrypt.h>
@@ -53,11 +55,11 @@ Bytes serialize(const Dictionary &d) {
     require(chengyin_dictionary_binary(d.get(), binary.data(), binary.size()) == size, "serialize dictionary");
     return binary;
 }
-Session compose(ChengyinDictionary *dictionary) {
+Session compose(ChengyinDictionary *dictionary, const std::string &pinyin = "weixin") {
     Session s(chengyin_session_new_with_dictionary(dictionary), chengyin_session_free);
     require(s && chengyin_session_configure(s.get(), 9, 0) == 0, "create session, disable personal learning");
-    for (char c : std::string("weixin"))
-        require(chengyin_session_process(s.get(), c, 0) == CHENGYIN_HANDLED, "compose weixin");
+    for (char c : pinyin)
+        require(chengyin_session_process(s.get(), c, 0) == CHENGYIN_HANDLED, "compose fixture pinyin");
     return s;
 }
 bool selectFirstPage(Session &s, const std::string &word) {
@@ -114,8 +116,10 @@ int wmain(int argc, wchar_t **argv) try {
     FixtureFolder folder;
     const auto index = (folder.path / L"official-index").wstring();
     const auto custom = folder.path / L"dictionary.custom", profile = folder.path / L"learning.profile";
-    const auto privateVocabulary = serialize(fromText("ce'shi\t测试私词\t100\n"));
-    require(atomicWrite(custom.wstring(), privateVocabulary), "seed private vocabulary");
+    const auto tsv = (folder.path / L"private.tsv").wstring();
+    require(atomicWrite(tsv, bytes("si'ci\t私词\t100\n")) && addDictionaryLibrary(tsv, custom.wstring()),
+            "import a private library through the settings path");
+    const auto privateVocabulary = read(custom);
     auto *trained = chengyin_profile_new(nullptr, 0);
     require(trained && chengyin_profile_record_selection(trained, reinterpret_cast<const uint8_t *>("ceshi"), 5,
             reinterpret_cast<const uint8_t *>("测试"), 6, 0) == 0 && saveProfile(profile.wstring(), trained),
@@ -132,10 +136,11 @@ int wmain(int argc, wchar_t **argv) try {
     require(updateOfficialDictionary(index, message, published.reader()) &&
             published.requests == std::vector<std::wstring>{commitsUrl, manifestUrl, published.noticesUrl, published.dictionaryUrl},
             "verified commit, immutable manifest, notices and dictionary activate in sequence");
+    OfficialDictionaryProbe probe;
     auto current = [&](uint32_t expected) {
-        OfficialState state;
-        require(readOfficialState(index, state) && activeOfficialRevision(state) == expected, "active revision");
-        return Dictionary(state.current ? loadOfficialDictionary(index, state.current) : chengyin_dictionary_clone(builtIn.get()),
+        const auto status = probe.inspect(index);
+        require(status.indexReadable && status.revision == expected, "reported revision is actually loadable");
+        return Dictionary(status.state.current ? loadOfficialDictionary(index, status.state.current) : chengyin_dictionary_clone(builtIn.get()),
                           chengyin_dictionary_free);
     };
     auto adopted = compose(current(next).get());
@@ -190,6 +195,67 @@ int wmain(int argc, wchar_t **argv) try {
     require(updateOfficialDictionary(index, message, newer.reader()), "second revision activates");
     auto second = compose(current(latest).get());
     require(selectFirstPage(second, "崭新候选"), "second revision supplies its own first page");
+    const auto latestFile = index + L"." + std::to_wstring(latest) + L".mswydict";
+    const auto previousFile = index + L"." + std::to_wstring(next) + L".mswydict";
+    auto embedded = [&] { return chengyin_dictionary_clone(builtIn.get()); };
+    auto primary = [&] { return loadConfiguredDictionary(index, custom.wstring(), embedded, false); };
+    auto fallback = [&] { return loadConfiguredDictionary(index, custom.wstring(), embedded, true); };
+    auto expectWord = [&](ChengyinDictionary *dictionary, const char *pinyin, const char *word) {
+        require(dictionary != nullptr, "usable input dictionary");
+        auto s = compose(dictionary, pinyin);
+        require(selectFirstPage(s, word), "required base or private word still commits");
+    };
+    auto coldInput = [&](bool indexReadable, bool canRollback) {
+        DictionarySource cold(primary, fallback);
+        auto *dictionary = cold.acquire(true, readDictionaryStamp(index));
+        expectWord(dictionary, "weixin", "维新");
+        expectWord(dictionary, "sici", "私词");
+        require(cold.pending(), "cold fallback retains the retry target");
+        cold.release(dictionary);
+        const auto status = probe.inspect(index);
+        const auto text = status.description();
+        require(status.indexReadable == indexReadable && status.revision == CHENGYIN_DATA_REVISION &&
+                status.canRollback == canRollback && text.find(L"（内置）") != std::wstring::npos &&
+                text.find(L"r" + std::to_wstring(CHENGYIN_DATA_REVISION)) != std::wstring::npos,
+                "About agrees with cold host and offers only a loadable rollback");
+    };
+    DictionarySource warm(primary, fallback, {1, 0, 0});
+    const auto originalStamp = readDictionaryStamp(index);
+    auto *working = warm.acquire(true, originalStamp);
+    expectWord(working, "weixin", "崭新候选");
+    auto held = compose(working);
+    auto changedStamp = originalStamp;
+    ++changedStamp.officialSize;
+    auto damaged = freshBytes;
+    damaged.back() ^= 1; // same size, invalid CRC
+    require(atomicWrite(latestFile, damaged), "damage active generation");
+    coldInput(true, true);
+    require(!warm.retry(true, changedStamp) && warm.pending() && selectFirstPage(held, "崭新候选"),
+            "a failed reload leaves the active composition intact");
+    require(DeleteFileW(latestFile.c_str()) != FALSE, "remove active fixture");
+    coldInput(true, true);
+    require(atomicWrite(latestFile, freshBytes) && probe.inspect(index).revision == latest, "restore active file");
+    const auto exclusively = [](const std::wstring &path) {
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        require(file != INVALID_HANDLE_VALUE, "exclusively lock fixture file");
+        return file;
+    };
+    HANDLE locked = exclusively(latestFile);
+    coldInput(true, true);
+    require(!warm.retry(true, changedStamp), "temporarily unreadable cache retains the warm snapshot");
+    CloseHandle(locked);
+    require(warm.retry(true, changedStamp) && !warm.pending() && probe.inspect(index).revision == latest,
+            "unlock restores current revision without a timestamp change");
+    warm.release(working);
+    locked = exclusively(previousFile);
+    auto status = probe.inspect(index);
+    require(status.revision == latest && !status.canRollback && status.description().find(L"无法回退") != std::wstring::npos &&
+            !rollbackOfficialDictionary(index), "unreadable rollback target disables rollback in settings and storage");
+    CloseHandle(locked);
+    locked = exclusively(index);
+    coldInput(false, false);
+    CloseHandle(locked);
+    require(probe.inspect(index).canRollback, "unlocking restores the rollback option");
     require(rollbackOfficialDictionary(index), "rollback to preceding download");
     auto firstAgain = compose(current(next).get());
     require(selectFirstPage(firstAgain, "微信"), "preceding release restored");

@@ -19,6 +19,12 @@ if [[ ${1:-} != --container ]]; then
     archlinux:base-devel bash /fixture/test.sh --container
 fi
 [[ -f /.dockerenv && -r /fixture/old.pkg.tar.zst && -r /fixture/candidate.pkg.tar.zst ]]
+# Arch's minimized Docker image normally skips documentation at extraction. Use
+# its resolved repositories, keys and policies, but install the complete payload
+# in this disposable test so -Qkk and the README ownership assertion are meaningful.
+fixture_config=/tmp/chengyin-pacman.conf
+pacman-conf | sed -E '/^[[:space:]]*NoExtract[[:space:]]*=/d' > "$fixture_config"
+pacman() { command pacman --config "$fixture_config" "$@"; }
 old=/fixture/old.pkg.tar.zst
 candidate=/fixture/candidate.pkg.tar.zst
 name=fcitx5-chengyin
@@ -34,7 +40,7 @@ version=$(pacman -Qp "$candidate" | cut -d' ' -f2)
 pacman -Syu --noconfirm
 repository=/var/tmp/chengyin-repository
 mkdir -p "$repository"
-printf '\n[chengyin-fixture]\nSigLevel = Never\nServer = file://%s\n' "$repository" >> /etc/pacman.conf
+printf '\n[chengyin-fixture]\nSigLevel = Never\nServer = file://%s\n' "$repository" >> "$fixture_config"
 publish() {
   local package=$1 version=$2
   local artifact="$repository/$name-$version-x86_64.pkg.tar.zst"
