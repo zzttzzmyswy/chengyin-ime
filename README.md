@@ -32,7 +32,7 @@
 
 ## 安装和体验
 
-从 preview38 起，官方基础词库可独立于引擎更新。更新至 r3 后，输入 `touping` 可首选“投屏”，`shoukuanma` 可首选“收款码”。Windows 在设置的“关于”页检查更新或回退。Linux 可安装独立数据包，也可用 `chengyin-dictionary enable` 开启当前用户的每日订阅。输入、个人词和学习档案留在本机。[官方词库维护与更新](docs/DICTIONARY_UPDATES.md)
+从 preview38 起，官方基础词库可独立于引擎更新。r4 支持“更改收货地址”“取药窗口”“去冰少糖”等全拼组合。输入完整的 `genggaishouhuodizhi` 后，也可从首页先选“更改”。Windows 在设置的“关于”页检查更新或回退。Linux 可安装独立数据包，也可用 `chengyin-dictionary enable` 开启当前用户的每日订阅。输入、个人词和学习档案留在本机。[官方词库维护与更新](docs/DICTIONARY_UPDATES.md)
 
 Windows 原生构建文件名以 `-msvc.exe` 结尾，具体版本见发布页；开发者的 MinGW
 交叉构建以 `-gnu.exe` 结尾。安装包自包含，不需要用户安装 Rust、Python 或额外运行库。

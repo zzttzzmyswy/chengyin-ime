@@ -1,5 +1,13 @@
 # 项目状态
 
+## 官方词库 r4 · 长词组合与中途选词
+
+- preview38 的现有订阅可接收 r4。新版新增 12 个词条，保留全部旧词，只有“复诊”调整了既有权重。184,223 条词库的二进制 SHA-256 为 `4010d208c9aefcfa177b0e475b8d8d30d64e1d3c449ee10e1c2577abfdf3cfa1`。[词库发行](https://github.com/zzttzzmyswy/chengyin-ime/releases/tag/dictionary-r4) · [更新方式](DICTIONARY_UPDATES.md)
+- v2 的 6 个缺口全部进入首页，5 个首选，“食材”排第 3。原先 6 个首页非首选中，“复诊”由第 2 升至第 1，其余 5 个常见同音词保持原序。v1 的 25 项、历史评测的 580 项在两种模式下逐项保持首选和目标名次。[逐项排序依据](DICTIONARY_COVERAGE.md)
+- “更改＋收货地址”“去冰＋少糖”“取药＋窗口”的组合可用于替换前段或调换顺序。在完整拼音中也能先选“更改”或“周末”；自动测试分别核对已消费的键数、剩余拼音、宿主确认后的学习和最后一次上屏。另有四个长输入前缀专门核对“宜宾”仍能从首页选取。[分段回归](../crates/ime-core/tests/daily.rs)
+- 新冻结的 v3 共 48 条，两版都是 24 条首选、30 条进首页、1 条翻页命中、17 条未召回。两种模式的逐项名次和首选完全相同。下一批优先从 14 个较长的遗漏中区分基础词缺失和跨词同音竞争，继续用独立样本和中途选词门禁验收。[新样本及分层结果](DICTIONARY_COVERAGE.md#新样本验收与中途选词)
+- Windows 的 Rust Release 与隔离 Ubuntu 的 Debug 各有 181 项通过。Linux 的 C11 ABI 与 C++17 学习接口检查通过，Windows 原生 MSVC CTest 有 11 项通过。隔离 Ubuntu 上的公开 preview38 DEB 从经清单核验的临时 r4 缓存取词，在 X11 和 Weston 的 GTK3、Qt5 编辑框中分别完成分段输入。主分支发布流程还会在公网验证原版 Windows 与 Linux 客户端的订阅升级。[宿主验收脚本](../platforms/fcitx5/test_toolkit_hosts.sh) · [核心逐键耗时](PERFORMANCE.md)
+
 ## 官方词库 r3 · 全拼现代词召回
 
 - preview38 通过原有词库订阅接收 r3。新版有 184,211 条，新增 21 个词，保留全部旧词，唯一既有权重调整是“绵密”从 1 到 2。空白档案输入 `mianmi` 时，“绵密”仍居首、“免密”第二；其余九个原先找不到的词均成为首选。数据 SHA-256 为 `b09b3985d9bcd072bb2a3d34a1baea36dd41580b62324717ac5db516e615617c`。[数据发行](https://github.com/zzttzzmyswy/chengyin-ime/releases/tag/dictionary-r3) · [更新方式](DICTIONARY_UPDATES.md)
