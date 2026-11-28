@@ -276,24 +276,35 @@ bool updateOfficialDictionary(const std::wstring &index, std::wstring &message, 
     const auto revision = unsignedNumber(manifest.get(L"revision"));
     OfficialState state;
     if (!revision || !readOfficialState(index, state)) return false;
-    if (revision <= std::max<uint32_t>(state.highest, CHENGYIN_DATA_REVISION)) {
+    const bool checkActive = revision == state.current && revision == state.highest && revision > CHENGYIN_DATA_REVISION;
+    if (!checkActive && revision <= std::max<uint32_t>(state.highest, CHENGYIN_DATA_REVISION)) {
         message = state.highest > std::max<uint32_t>(CHENGYIN_DATA_REVISION, state.current)
                 ? L"已检查官方发布记录，保留手动回退的版本。" : L"已检查官方发布记录，没有更新的版本。";
         return true;
     }
     const auto base = std::wstring(kReleases) + L"/download/dictionary-r" + std::to_wstring(revision) + L"/";
-    auto download = [&](const wchar_t *name, size_t limit, std::vector<uint8_t> &out) {
+    bool downloaded = false;
+    auto obtain = [&](const wchar_t *name, const wchar_t *extension, size_t limit, std::vector<uint8_t> &out) {
         const auto &file = manifest.get(L"files").get(name);
         const auto length = unsignedNumber(file.get(L"bytes"));
         const auto &digest = file.get(L"sha256");
-        return length > 0 && length <= limit && digest.kind == L'"' && hexText(digest.text, 64)
-            && reader(base + name, out, length) && out.size() == length && matchesSha256(out, digest.text);
+        if (!length || length > limit || digest.kind != L'"' || !hexText(digest.text, 64)) return false;
+        const auto matches = [&] { return out.size() == length && matchesSha256(out, digest.text); };
+        if (checkActive && readSmallFile(index + L"." + std::to_wstring(revision) + extension, out, length) && matches())
+            return true;
+        downloaded = true;
+        out.clear();
+        return reader(base + name, out, length) && matches();
     };
     std::vector<uint8_t> binary, notices;
-    if (!download(L"dictionary-notices.txt", 2 * 1024 * 1024, notices)
-        || !download(L"daily.mswydict", 64 * 1024 * 1024, binary)
-        || !activateOfficialDictionary(index, revision, binary, notices)) return false;
-    message = L"已启用官方词库 r" + std::to_wstring(revision) + L"，当前组合结束后采用。";
+    if (!obtain(L"dictionary-notices.txt", L".txt", 2 * 1024 * 1024, notices)
+        || !obtain(L"daily.mswydict", L".mswydict", 64 * 1024 * 1024, binary)) return false;
+    if (!downloaded) {
+        message = L"已校验本地官方词库 r" + std::to_wstring(revision) + L"，无需更新。";
+        return true;
+    }
+    if (!activateOfficialDictionary(index, revision, binary, notices)) return false;
+    message = (checkActive ? L"已修复官方词库 r" : L"已启用官方词库 r") + std::to_wstring(revision) + L"，当前组合结束后采用。";
     return true;
 }
 bool updateOfficialDictionaryOnLogin(const std::wstring &preferences, const std::wstring &index, DictionaryFetch reader) {

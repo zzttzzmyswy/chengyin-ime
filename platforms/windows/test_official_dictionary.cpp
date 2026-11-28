@@ -196,7 +196,22 @@ int wmain(int argc, wchar_t **argv) try {
     auto second = compose(current(latest).get());
     require(selectFirstPage(second, "崭新候选"), "second revision supplies its own first page");
     const auto latestFile = index + L"." + std::to_wstring(latest) + L".mswydict";
+    const auto latestNotices = index + L"." + std::to_wstring(latest) + L".txt";
     const auto previousFile = index + L"." + std::to_wstring(next) + L".mswydict";
+    const auto latestIndex = read(index);
+    const auto enabledPrefs = (folder.path / L"enabled.ini").wstring();
+    require(updateOfficialDictionaryOnLogin(enabledPrefs, index, newer.reader()) &&
+            newer.requests == std::vector<std::wstring>{commitsUrl, manifestUrl},
+            "a healthy active revision is verified without downloading assets");
+    require(DeleteFileW(latestNotices.c_str()) && updateOfficialDictionary(index, message, newer.reader()) &&
+            newer.requests == std::vector<std::wstring>{commitsUrl, manifestUrl, newer.noticesUrl} &&
+            read(latestNotices) == newer.files[newer.noticesUrl] && read(index) == latestIndex,
+            "missing notices are repaired without fetching the healthy binary or rotating the previous revision");
+    auto wrongNotices = read(latestNotices);
+    wrongNotices.back() ^= 1;
+    require(atomicWrite(latestNotices, wrongNotices) && updateOfficialDictionaryOnLogin(enabledPrefs, index, newer.reader()) &&
+            newer.requests == std::vector<std::wstring>{commitsUrl, manifestUrl, newer.noticesUrl} &&
+            read(latestNotices) == newer.files[newer.noticesUrl], "login repairs a same-sized altered notice");
     auto embedded = [&] { return chengyin_dictionary_clone(builtIn.get()); };
     auto primary = [&] { return loadConfiguredDictionary(index, custom.wstring(), embedded, false); };
     auto fallback = [&] { return loadConfiguredDictionary(index, custom.wstring(), embedded, true); };
@@ -232,9 +247,20 @@ int wmain(int argc, wchar_t **argv) try {
     coldInput(true, true);
     require(!warm.retry(true, changedStamp) && warm.pending() && selectFirstPage(held, "崭新候选"),
             "a failed reload leaves the active composition intact");
+    auto disconnected = newer;
+    disconnected.files.erase(disconnected.dictionaryUrl);
+    require(!updateOfficialDictionary(index, message, disconnected.reader()) &&
+            disconnected.requests == std::vector<std::wstring>{commitsUrl, manifestUrl, newer.dictionaryUrl} &&
+            read(latestFile) == damaged && read(index) == latestIndex && read(previousFile) == shipped,
+            "an unavailable repair asset leaves the cache, index and previous revision intact");
+    require(updateOfficialDictionary(index, message, newer.reader()) &&
+            newer.requests == std::vector<std::wstring>{commitsUrl, manifestUrl, newer.dictionaryUrl} &&
+            read(latestFile) == freshBytes && read(index) == latestIndex, "repair a damaged active binary in place");
     require(DeleteFileW(latestFile.c_str()) != FALSE, "remove active fixture");
     coldInput(true, true);
-    require(atomicWrite(latestFile, freshBytes) && probe.inspect(index).revision == latest, "restore active file");
+    require(updateOfficialDictionaryOnLogin(enabledPrefs, index, newer.reader()) &&
+            newer.requests == std::vector<std::wstring>{commitsUrl, manifestUrl, newer.dictionaryUrl} &&
+            probe.inspect(index).revision == latest && read(index) == latestIndex, "login restores a missing active file");
     const auto exclusively = [](const std::wstring &path) {
         HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         require(file != INVALID_HANDLE_VALUE, "exclusively lock fixture file");
@@ -256,7 +282,14 @@ int wmain(int argc, wchar_t **argv) try {
     coldInput(false, false);
     CloseHandle(locked);
     require(probe.inspect(index).canRollback, "unlocking restores the rollback option");
-    require(rollbackOfficialDictionary(index), "rollback to preceding download");
+    require(atomicWrite(latestFile, damaged), "damage the active revision before overlapping repair and rollback");
+    auto fetchNewer = newer.reader();
+    auto rollbackDuringDownload = [&](const std::wstring &url, Bytes &out, size_t limit) {
+        if (url == newer.dictionaryUrl) require(rollbackOfficialDictionary(index), "concurrent rollback succeeds");
+        return fetchNewer(url, out, limit);
+    };
+    require(!updateOfficialDictionary(index, message, rollbackDuringDownload) && !fs::exists(latestFile),
+            "the final locked state check refuses to resurrect a revision rolled back during download");
     auto firstAgain = compose(current(next).get());
     require(selectFirstPage(firstAgain, "微信"), "preceding release restored");
     require(updateOfficialDictionary(index, message, newer.reader()) && newer.requests.size() == 2,

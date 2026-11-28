@@ -112,9 +112,22 @@ bool activateOfficialDictionary(const std::wstring &index, uint32_t revision,
     chengyin_dictionary_free(verified);
     UpdateLock guard;
     OfficialState state;
-    if (!guard.held || !readOfficialState(index, state) || revision <= state.highest) return false;
-    if (!atomicWrite(artifact(index, revision, L".txt"), notices)
-        || !atomicWrite(artifact(index, revision, L".mswydict"), binary)) return false;
+    if (!guard.held || !readOfficialState(index, state)) return false;
+    const auto noticeFile = artifact(index, revision, L".txt"), binaryFile = artifact(index, revision, L".mswydict");
+    if (revision == state.current && revision == state.highest) {
+        // Another worker may have repaired this revision, or the user may have
+        // rolled back during download. Only the still-active revision is eligible.
+        const auto matches = [](const std::wstring &path, const std::vector<uint8_t> &expected) {
+            std::vector<uint8_t> local;
+            return readSmallFile(path, local, expected.size()) && local == expected;
+        };
+        const bool noticesMatch = matches(noticeFile, notices), binaryMatches = matches(binaryFile, binary);
+        if (noticesMatch && binaryMatches) return true;
+        if ((!noticesMatch && !atomicWrite(noticeFile, notices)) || (!binaryMatches && !atomicWrite(binaryFile, binary)))
+            return false;
+        return publish(index, state); // wake pending hosts, preserving both rollback revisions
+    }
+    if (revision <= state.highest || !atomicWrite(noticeFile, notices) || !atomicWrite(binaryFile, binary)) return false;
     const auto retired = state.previous;
     if (!publish(index, {revision, state.current, revision})) return false;
     if (retired && retired != state.current) {
