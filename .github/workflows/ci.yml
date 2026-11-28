@@ -76,12 +76,6 @@ jobs:
         id: build_windows
         shell: powershell
         run: ./platforms/windows/Build.ps1
-      - name: Type with the installed input method in Windows Edit and RichEdit
-        shell: powershell
-        run: |
-          $packageName = python scripts/version.py --print package-name --toolchain msvc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/test_windows_installed_host.py --package "build/packages/$packageName" --build-dir build/windows-msvc
       - name: Install, upgrade, rollback and uninstall in this isolated runner
         if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
         shell: powershell
@@ -92,6 +86,13 @@ jobs:
           Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/zzttzzmyswy/chengyin-ime/releases/download/v0.1.0-preview37/chengyin-windows-x64-0.1.0-preview37-msvc.exe' -OutFile $old
           if ((Get-FileHash $old).Hash -ne 'bd03b6fd31dca270898ed5a4df0acdf267e84087a030b6b3c91a641c6ac481d7') { throw 'Previous installer checksum mismatch' }
           python scripts/test_windows_installer.py --previous-package $old --package "build/packages/$packageName" --build-dir build/windows-msvc --makensis (Get-Content -LiteralPath build/nsis-compiler-path.txt -Raw).Trim()
+      - name: Type with the installed input method in Windows Edit and RichEdit
+        if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $packageName = python scripts/version.py --print package-name --toolchain msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/test_windows_installed_host.py --package "build/packages/$packageName" --build-dir build/windows-msvc
       - uses: actions/upload-artifact@v4
         with:
           name: chengyin-windows-x64-msvc-preview

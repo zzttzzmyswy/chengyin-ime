@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Type into Windows Edit and RichEdit using the installed TIP on a clean GitHub-hosted VM."""
 import argparse
+import ctypes
+import hashlib
 import os
 from pathlib import Path
 import subprocess
+import time
 
 
 def type_with_installed_profile(host: Path, dll: Path) -> None:
@@ -26,7 +29,7 @@ if ($chinese.InputMethodTips -notcontains $tip) { $chinese.InputMethodTips.Add($
 try {
     Set-WinUserLanguageList $requested -Force
     Set-WinDefaultInputMethodOverride -InputTip $tip
-    Get-WinUserLanguageList | Select-Object LanguageTag,InputMethodTips | Format-List | Out-Host
+    foreach ($item in (Get-WinUserLanguageList)) { Write-Host ($item.LanguageTag + ' ' + ($item.InputMethodTips -join ', ')) }
     & $env:CHENGYIN_TEST_HOST $env:CHENGYIN_TEST_DLL
     $result = $LASTEXITCODE
 } finally {
@@ -39,6 +42,72 @@ exit $result
 """
     subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", configure], check=True, timeout=120,
                    env={**os.environ, "CHENGYIN_TEST_HOST": str(host), "CHENGYIN_TEST_DLL": str(dll)})
+
+
+def pending_deletions() -> list[Path]:
+    """Read source/destination pairs without dropping the empty deletion destinations."""
+    import winreg
+    from ctypes import wintypes
+
+    query = ctypes.WinDLL("advapi32").RegQueryValueExW
+    query.argtypes = (wintypes.HKEY, wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+                      ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD))
+    query.restype = wintypes.LONG
+    paths = []
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager") as manager:
+        for name in ("PendingFileRenameOperations", "PendingFileRenameOperations2"):
+            size = wintypes.DWORD()
+            kind = wintypes.DWORD()
+            result = query(int(manager), name, None, ctypes.byref(kind), None, ctypes.byref(size))
+            if result == 2:  # ERROR_FILE_NOT_FOUND
+                continue
+            if result or kind.value != winreg.REG_MULTI_SZ:
+                raise RuntimeError(f"cannot read queued Windows file operations ({name}, status={result})")
+            buffer = ctypes.create_string_buffer(size.value)
+            result = query(int(manager), name, None, None, buffer, ctypes.byref(size))
+            if result:
+                raise ctypes.WinError(result)
+            entries = buffer.raw[:size.value].decode("utf-16-le").split("\0")
+            for source, destination in zip(entries[::2], entries[1::2]):
+                if source and not destination:
+                    paths.append(Path(source.removeprefix("\\??\\")))
+    return paths
+
+
+def verify_cleanup(installed: Path, owned: dict[Path, bytes]) -> None:
+    # Real keyboard activation may also map the installed DLL into the runner
+    # shell. NSIS explicitly promises deletion after reboot for a mapped file.
+    deadline = time.monotonic() + 5
+    while installed.is_dir():
+        remaining = set(installed.iterdir())
+        if not remaining:
+            installed.rmdir()
+            break
+        unexpected = remaining - owned.keys()
+        if unexpected:
+            raise RuntimeError(f"uninstall left unexpected files: {unexpected}")
+        uninstaller = installed / "Uninstall.exe"
+        if uninstaller in remaining:
+            if hashlib.sha256(uninstaller.read_bytes()).digest() != owned[uninstaller]:
+                raise RuntimeError("uninstall left a changed uninstaller")
+            try:
+                uninstaller.unlink()  # the synchronous _?= uninstaller has exited
+                continue
+            except PermissionError:
+                pass
+        if time.monotonic() < deadline:
+            time.sleep(0.2)
+            continue
+        queued = pending_deletions()
+        for path in remaining:
+            if hashlib.sha256(path.read_bytes()).digest() != owned[path]:
+                raise RuntimeError(f"uninstall left a changed file: {path}")
+            if not any(candidate.is_file() and candidate.samefile(path) for candidate in queued):
+                raise RuntimeError(f"installed file is still present without a verified reboot deletion: {path}")
+            print(f"Verified NSIS scheduled the original {path.name} for deletion at reboot", flush=True)
+        return
+    if installed.parent.is_dir():
+        installed.parent.rmdir()
 
 
 def main() -> None:
@@ -87,6 +156,8 @@ def main() -> None:
         installed = Path(location).resolve(strict=True)
         if installed.parent != product:
             raise RuntimeError(f"unexpected registered install path {installed}")
+        owned = {path: hashlib.sha256(path.read_bytes()).digest()
+                 for path in (installed / "Uninstall.exe", installed / "chengyin_tsf.dll")}
         probe = build / "Release/chengyin_probe.exe"
         try:
             run(probe, "--verify-files", installed, installed / "SHA256SUMS.txt")
@@ -97,15 +168,7 @@ def main() -> None:
             run(probe, "--uninstall-exe", installed / "Uninstall.exe")
             if registered(arp, "InstallLocation") or registered(clsid, ""):
                 raise RuntimeError("test package still registered after uninstall")
-            # The deterministic _?= uninstall may leave its own running image
-            # until process exit. Restore the clean runner before lifecycle tests.
-            if installed.is_dir():
-                uninstaller = installed / "Uninstall.exe"
-                if set(installed.iterdir()) == {uninstaller}:
-                    uninstaller.unlink()
-                installed.rmdir()
-            if product.is_dir():
-                product.rmdir()
+            verify_cleanup(installed, owned)
     finally:
         if preferences.is_file() and preferences.read_bytes() == prefs:
             preferences.unlink()
