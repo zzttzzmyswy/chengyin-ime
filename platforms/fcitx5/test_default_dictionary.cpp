@@ -225,7 +225,7 @@ int main() {
     const auto stateDir = directory.path + "/config/chengyin/dictionary-subscription";
     const auto cacheDir = directory.path + "/cache/chengyin/official/r100002-" + digest;
     const auto activate = [&] {
-        writeFile(stateDir + "/new", "1 100002 100002 " + digest + "\n");
+        writeFile(stateDir + "/new", "1 100002 100002 " + digest + " 100000 " + std::string(64, 'a') + "\n");
         std::filesystem::rename(stateDir + "/new", stateDir + "/state");
     };
     steps.push_back([&] {
@@ -237,7 +237,7 @@ int main() {
         attached.name.setValue("fixture");
         attached.path.setValue(custom);
         chengyin::EngineConfig withAttachment(full);
-        withAttachment.dictionaries.setValue({attached});
+        withAttachment.dictionaries.setValue(std::vector<chengyin::DictionaryEntryConfig>{attached});
         fcitx::RawConfig config;
         withAttachment.save(config);
         engine.setConfig(config);

@@ -281,7 +281,7 @@ static std::string readMarker(const std::filesystem::path &path) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) { return {}; }
     struct stat info {};
-    std::array<char, 160> marker{};
+    std::array<char, 192> marker{};
     const bool regular = ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
                          info.st_size >= 2 && static_cast<uint64_t>(info.st_size) <= marker.size();
     const auto n = regular ? ::read(fd, marker.data(), marker.size()) : -1;
@@ -325,7 +325,15 @@ static std::vector<DictionaryLoader::Alternative> officialBases(const std::strin
     std::istringstream index(subscriptionState());
     std::string digest, extra;
     uint32_t enabled = 0, high = 0, active = 0;
-    if ((index >> enabled >> high >> active >> digest) && !(index >> extra) && enabled == 1 && high <= INT32_MAX &&
+    const bool activeFields = static_cast<bool>(index >> enabled >> high >> active >> digest);
+    bool priorValid = true;
+    if (activeFields && !index.eof()) {
+        uint32_t previous = 0;
+        std::string previousDigest;
+        priorValid = (index >> previous >> previousDigest) && !(index >> extra) && previous > 0 && previous < active &&
+            previousDigest.size() == 64 && previousDigest.find_first_not_of("0123456789abcdef") == std::string::npos;
+    }
+    if (activeFields && priorValid && enabled == 1 && high <= INT32_MAX &&
         active <= high && active > CHENGYIN_BUNDLED_DICTIONARY_REVISION &&
         digest.size() == 64 && digest.find_first_not_of("0123456789abcdef") == std::string::npos) {
         const auto root = xdgDirectory("XDG_CACHE_HOME", ".cache");

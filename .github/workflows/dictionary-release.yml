@@ -97,3 +97,24 @@ jobs:
           done
           target/release/chengyin --dict "$dir/daily.mswydict" --query weixin > "$dir/candidates.txt"
           grep -E '^1\. 微信 \[' "$dir/candidates.txt"
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$TESTED_SHA" ]]; then
+            # Simulate an older installed data revision and use the real public
+            # subscription transport. Only the temporary directory receives files.
+            python3 - "$dir" <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "platforms/fcitx5")
+          import dictionary_update as updater
+          root = Path(sys.argv[1])
+          state, cache = root / "subscription", root / "cache"
+          revision = json.loads((root / "dictionary-release.json").read_bytes())["revision"]
+          updater.set_state(state, True)
+          def validate(data):
+              inputs = root / "validation.tsv"
+              inputs.write_bytes(data)
+              subprocess.run(["target/release/chengyin", "--compile", inputs, root / "validation.mswydict"], check=True)
+          updater.update(state, cache, revision - 1, 0, updater.fetch, validate)
+          assert updater.state(state)[2] == revision
+          assert (root / "validation.mswydict").read_bytes() == (root / "daily.mswydict").read_bytes()
+          PY
+          fi

@@ -23,7 +23,8 @@ constexpr size_t MaxAttachedBytes = 64 * 1024 * 1024;
 
 class File {
 public:
-    explicit File(const std::string &path) : fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)) {}
+    File(const std::string &path, bool noFollow)
+        : fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | (noFollow ? O_NOFOLLOW : 0))) {}
     ~File() { if (fd >= 0) { ::close(fd); } }
     const int fd;
 };
@@ -108,11 +109,11 @@ struct ReadResult {
 // device from blocking the worker), bounded size, and a cancellation check per
 // chunk so a superseded request stops early instead of finishing work nobody wants.
 ReadResult readBytes(const std::string &path, const std::atomic<bool> &stopping,
-                     const std::atomic<uint64_t> &latest, uint64_t generation) {
+                     const std::atomic<uint64_t> &latest, uint64_t generation, bool noFollow = false) {
     if (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos) {
         throw ReadError::NotAbsolute;
     }
-    File file(path);
+    File file(path, noFollow);
     if (file.fd < 0) { throw ReadError::Missing; }
     struct stat info {};
     if (::fstat(file.fd, &info) != 0 || !S_ISREG(info.st_mode)) { throw ReadError::NotRegular; }
@@ -241,7 +242,7 @@ DictionaryPtr DictionaryLoader::load(const Request &request) {
         base = Owned(chengyin_dictionary_new_demo());
     } else {
         const auto loadBase = [&](const std::string &path, const std::string &digest = {}) {
-            const auto read = readBytes(path, stopping_, latest_, request.generation);
+            const auto read = readBytes(path, stopping_, latest_, request.generation, !digest.empty());
             if (read.cancelled) { return Owned{}; }
             if (!digest.empty() && !matchesSha256(read.bytes, digest)) { return Owned{}; }
             return Owned(chengyin_dictionary_new_tsv(reinterpret_cast<const uint8_t *>(read.bytes.data()),

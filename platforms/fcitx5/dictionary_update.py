@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Opt-in official dictionary subscription. No Fcitx profile or private lexicon is opened."""
 import argparse
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -50,20 +52,28 @@ def integer(value, maximum):
     return value
 
 
+def read_regular(path, limit):
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("expected a regular file")
+        return handle.read(limit)
+
+
 def state(path):
     try:
-        with path.open("rb") as handle:
-            raw = handle.read(161)
+        raw = read_regular(path, 193)
     except FileNotFoundError:
-        return False, 0, 0, "-"
-    match = re.fullmatch(rb"([01]) ([0-9]{1,10}) ([0-9]{1,10}) (-|[a-f0-9]{64})\n", raw)
+        return False, 0, 0, "-", 0, "-"
+    match = re.fullmatch(rb"([01]) (\d{1,10}) (\d{1,10}) (-|[a-f0-9]{64})(?: (\d{1,10}) ([a-f0-9]{64}))?\n", raw)
     if not match:
         raise ValueError("invalid subscription state")
-    flag, high, active, digest = match.groups()
-    high, active = int(high), int(active)
-    if not 0 <= active <= high <= MAX_REV or (active == 0) != (digest == b"-"):
+    flag, high, active, digest, previous, prior_digest = match.groups()
+    high, active, previous = int(high), int(active), int(previous or 0)
+    if (not 0 <= active <= high <= MAX_REV or (active == 0) != (digest == b"-")
+            or (prior_digest is not None and not 0 < previous < active)):
         raise ValueError("invalid subscription index")
-    return flag == b"1", high, active, digest.decode()
+    return flag == b"1", high, active, digest.decode(), previous, (prior_digest or b"-").decode()
 
 
 def sync_dir(directory):
@@ -88,12 +98,46 @@ def replace(path, raw):
         staged.unlink(missing_ok=True)
 
 
-def set_state(path, enabled, high=0, active=0, digest="-"):
-    replace(path, f"{int(enabled)} {high} {active} {digest}\n".encode())
+def set_state(path, enabled, high=0, active=0, digest="-", previous=0, prior_digest="-"):
+    prior = f" {previous} {prior_digest}" if previous else ""
+    replace(path, f"{int(enabled)} {high} {active} {digest}{prior}\n".encode())
+
+
+def discard(cache, revision, digest):
+    directory = cache / f"r{revision}-{digest}"
+    if revision and not directory.is_symlink():
+        try:
+            for name in ("daily.tsv", "dictionary-notices.txt"):
+                (directory / name).unlink(missing_ok=True)
+            directory.rmdir()
+        except OSError:
+            pass
+
+
+def rollback(path, cache, bundled, system_revision, validate):
+    enabled, high, active, digest, previous, prior_digest = state(path)
+    prior = cache / f"r{previous}-{prior_digest}"
+    if previous > max(bundled, system_revision) and not prior.is_symlink():
+        try:
+            raw = read_regular(prior / "daily.tsv", (64 << 20) + 1)
+            notices = read_regular(prior / "dictionary-notices.txt", (2 << 20) + 1)
+            if not 0 < len(notices) <= (2 << 20) or len(raw) > (64 << 20) or hashlib.sha256(raw).hexdigest() != prior_digest:
+                raise ValueError("unusable previous dictionary")
+            validate(raw)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        else:
+            set_state(path, enabled, high, previous, prior_digest)
+            discard(cache, active, digest)
+            return f"已回退到上一个已验证的用户词库 r{previous}。"
+    set_state(path, enabled, high)
+    discard(cache, previous, prior_digest)
+    discard(cache, active, digest)
+    return "已回退到包管理版本。"
 
 
 def update(path, cache, bundled, system_revision, reader, validate):
-    enabled, high, active, current_hash = state(path)
+    enabled, high, active, current_hash, previous, prior_hash = state(path)
     if not enabled:
         return "订阅已关闭。"
     commits = json.loads(reader(API + "/commits?sha=main&per_page=1", 128 * 1024))
@@ -109,7 +153,7 @@ def update(path, cache, bundled, system_revision, reader, validate):
     if integer(manifest["schema"], 1) != 1 or integer(manifest["format"], 2) != 2:
         raise ValueError("unsupported dictionary manifest")
     revision = integer(manifest["revision"], MAX_REV)
-    if revision <= max(bundled, system_revision) or revision < high or (revision == high and not active):
+    if revision <= max(bundled, system_revision) or revision < high or (revision == high and active != high):
         return "使用已安装版本或保留手动回退。"
     files = manifest["files"]
     tag = f"dictionary-r{revision}"
@@ -125,14 +169,19 @@ def update(path, cache, bundled, system_revision, reader, validate):
     if revision == active and digest != current_hash:
         raise ValueError("published revision changed content")
     directory = cache / f"r{revision}-{digest}"
+    if directory.is_symlink():
+        raise ValueError("unexpected cache directory link")
     def matches(name):
         length, wanted = expected[name]
         try:
-            with (directory / name).open("rb") as local:
-                raw = local.read(length + 1)
+            raw = read_regular(directory / name, length + 1)
             return len(raw) == length and hashlib.sha256(raw).hexdigest() == wanted
-        except FileNotFoundError:
+        except ValueError:
             return False
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.ELOOP):
+                return False
+            raise
     if revision == active and all(matches(name) for name in expected):
         return f"用户缓存 r{revision} 已校验。"
     release = json.loads(reader(API + "/releases/tags/" + tag, 512 * 1024))
@@ -149,16 +198,11 @@ def update(path, cache, bundled, system_revision, reader, validate):
     for name, raw in data.items():
         replace(directory / name, raw)
     sync_dir(cache)
-    set_state(path, True, revision, revision, digest)
-    # Only remove previously activated files with names owned by this client.
-    if active and active != revision:
-        old = cache / f"r{active}-{current_hash}"
-        try:
-            for name in expected:
-                (old / name).unlink(missing_ok=True)
-            old.rmdir()
-        except OSError:
-            pass
+    if revision == active:
+        set_state(path, True, high, active, digest, previous, prior_hash)
+    else:
+        set_state(path, True, revision, revision, digest, active, current_hash)
+        discard(cache, previous, prior_hash)
     return f"官方词库 r{revision} 已就绪。"
 
 
@@ -184,8 +228,8 @@ def main():
     bundled = int("@CHENGYIN_BUNDLED_DICTIONARY_REVISION@")
     system = system_version(Path("@CMAKE_INSTALL_FULL_DATADIR@/chengyin"))
     if args.action == "status":
-        enabled, high, active, _ = state(path)
-        print(f"订阅={'开启' if enabled else '关闭'}，内置 r{bundled}，独立包 r{system}，用户缓存 r{active}，已见 r{high}。")
+        enabled, high, active, _, previous, _ = state(path)
+        print(f"订阅={'开启' if enabled else '关闭'}，内置 r{bundled}，独立包 r{system}，用户缓存 r{active}，上一版 r{previous}，已见 r{high}。")
         return
     if args.action == "check" and not path.exists():
         print("订阅已关闭。")
@@ -193,20 +237,18 @@ def main():
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (path.parent / "lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        def validate(raw):
+            subprocess.run(["@CMAKE_INSTALL_FULL_LIBEXECDIR@/chengyin-dictionary-validate"], input=raw, check=True)
         if args.action == "disable":
             set_state(path, False)
-        else:
-            enabled, high, active, digest = state(path)
-        if args.action == "rollback":
-            set_state(path, enabled, high)
-            print("已回退到包管理版本；定时检查等待更高的词库修订。")
+        elif args.action == "rollback":
+            print(rollback(path, cache, bundled, system, validate))
         elif args.action == "enable":
+            _, high, active, digest, previous, prior_digest = state(path)
             if not args.manual:
                 subprocess.run(["systemctl", "--user", "enable", "--now", TIMER], check=True)
-            set_state(path, True, high, active, digest)
+            set_state(path, True, high, active, digest, previous, prior_digest)
         elif args.action == "check":
-            def validate(raw):
-                subprocess.run(["@CMAKE_INSTALL_FULL_LIBEXECDIR@/chengyin-dictionary-validate"], input=raw, check=True)
             print(update(path, cache, bundled, system, fetch, validate))
     if args.action == "disable":
         try:

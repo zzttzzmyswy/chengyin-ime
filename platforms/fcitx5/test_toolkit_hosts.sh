@@ -39,9 +39,11 @@ cleanup() {
         echo "Toolkit failure evidence: $work" >&2
         xdotool getactivewindow getwindowname >&2
         xdotool getwindowfocus getwindowname >&2
-        fcitx5-remote -n >&2
-        gdbus call --session --dest org.fcitx.Fcitx5 --object-path /controller \
-            --method org.fcitx.Fcitx.Controller1.DebugInfo >&2
+        if [[ -n "$daemon" ]] && kill -0 "$daemon" 2>/dev/null; then
+            fcitx5-remote -n >&2
+            gdbus call --session --dest org.fcitx.Fcitx5 --object-path /controller \
+                --method org.fcitx.Fcitx.Controller1.DebugInfo >&2
+        fi
         for log in "$work"/*.log "$work"/*/*.log; do
             [[ -f "$log" ]] && { echo "--- $log" >&2; tail -100 "$log" >&2; }
         done
@@ -60,10 +62,19 @@ if [[ "$backend" == wayland ]]; then
     # its Wayland seat to the real client running inside its kiosk shell.
     export WAYLAND_DISPLAY=chengyin-test-wayland
     weston --backend=x11-backend.so --shell=kiosk-shell.so --socket="$WAYLAND_DISPLAY" \
-        --width=640 --height=480 --use-pixman --no-config --idle-time=0 >"$work/weston.log" 2>&1 &
+        --width=640 --height=480 --renderer=pixman --no-config --idle-time=0 >"$work/weston.log" 2>&1 &
     compositor=$!
-    window=$(timeout 15 xdotool search --sync --onlyvisible --name 'Weston Compositor' | head -n 1)
-    timeout 10 xdotool windowactivate --sync "$window"
+    # Weston's X11 backend reports the host window it actually created; its
+    # localized title and WM_CLASS vary across compositor releases.
+    window=
+    for _ in {1..100}; do
+        window=$(sed -nE 's/.*x11 output [0-9]+x[0-9]+, window id ([0-9]+).*/\1/p' "$work/weston.log")
+        if [[ -n "$window" ]]; then break; fi
+        kill -0 "$compositor" || exit 1
+        sleep 0.1
+    done
+    [[ "$window" =~ ^[0-9]+$ ]]
+    timeout 10 xdotool windowmap --sync "$window" windowfocus --sync "$window"
     export GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland
 fi
 
@@ -124,6 +135,7 @@ for toolkit in GTK3 Qt5; do
     xdotool key space
     wait_field text 微信
     wait_field preedit ''
+    grep -F "$toolkit backend " "$dir/editor.log"
     echo "$toolkit ($backend) accepted a raw key, displayed preedit weixin and committed 微信 in its first composition"
     kill "$editor"
     wait "$editor" || true

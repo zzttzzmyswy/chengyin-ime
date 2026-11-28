@@ -18,13 +18,15 @@ preview38 内置 r2，空白学习档案输入 `weixin` 或 `wei'xin` 即可首�
 chengyin-dictionary enable    # 启用当前用户的 systemd 每日定时器，并立即检查一次
 chengyin-dictionary status    # 查看已安装、已缓存和已见过的修订
 chengyin-dictionary check     # 立即检查并验证；只在已启用时联网
-chengyin-dictionary rollback  # 回到包管理版本，等待严格更高的新修订
+chengyin-dictionary rollback  # 第一次回到上一份已验证的订阅词库，再次执行回到包管理版本
 chengyin-dictionary disable   # 清除订阅选择并停用定时器
 ```
 
 没有 systemd 用户会话时可执行 `chengyin-dictionary enable --manual`，再用现有调度器定期运行 `chengyin-dictionary check`。订阅器从 GitHub 获取签名验证有效的 `main` 提交，按提交固定清单，核验兼容格式、修订、文件大小及 SHA-256，用引擎解析器校验 TSV 后切换。网络或校验失败时保留可用版本。下载仅含官方 TSV 和许可，存于 `$XDG_CACHE_HOME/chengyin/official`（默认 `~/.cache/chengyin/official`），订阅状态位于 `$XDG_CONFIG_HOME/chengyin/dictionary-subscription`（默认 `~/.config/chengyin/dictionary-subscription`）。订阅器只访问这些专用路径及系统词库修订。
 
 Fcitx 每 30 秒检查本地修订变化。使用默认路径时选择高修订，同修订优先使用已安装的软件包。用户缓存内容损坏时回退到可用的包管理词库。当前组合沿用原快照直到完成或取消，此后的输入采用新词库。自定义基础路径、附加词库和个人学习设置继续有效。
+
+升级时保留上一份订阅词库。回退会在本机核对它的 SHA-256，并用引擎重新解析；缺失、损坏，或系统已有同版及更新版本时，直接使用包管理词库。连续两次回退可以回到系统包。订阅仍开启，定时检查会等待严格高于已回退版本的新修订。
 
 ## 维护流程
 
