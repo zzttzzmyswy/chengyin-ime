@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Offline checks for dictionary nominations and the separate holdout."""
+from collections import Counter
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -51,9 +53,32 @@ class CoverageTest(unittest.TestCase):
         self.assertFalse({"牛肉", "小米"}.intersection(row[2] for row in families))
 
     def test_frozen_samples_are_distinct_from_regression_inputs_and_targets(self):
-        self.assertEqual(audit.sha(audit.HOLDOUT), "68717853a8a4e2b73f5c87d6e5768e154897e49d9b1c0b792dbf3cb23912d160")
-        samples = audit.holdout_rows(audit.HOLDOUT, audit.ROOT / "data/eval/quality.tsv")
-        self.assertEqual((len(samples), len({category for category, _, _ in samples})), (25, 5))
+        self.assertEqual(audit.sha(audit.REGRESSION), "68717853a8a4e2b73f5c87d6e5768e154897e49d9b1c0b792dbf3cb23912d160")
+        self.assertEqual(audit.sha(audit.HOLDOUT), "9de23d0c53fdae0da8180a26ca602168d30e0804ff66fa7e9701c0ac7ede1de3")
+        v1 = audit.holdout_rows(audit.REGRESSION, audit.EVAL / "quality.tsv")
+        v2 = audit.holdout_rows(audit.HOLDOUT, audit.EVAL / "quality.tsv", audit.REGRESSION)
+        self.assertEqual(sorted(Counter(category for category, _, _ in v1).values()), [5] * 5)
+        self.assertEqual(sorted(Counter(category for category, _, _ in v2).values()), [5] * 6)
+        prefix_inputs = {r[0] for r in audit.rows(audit.EVAL / "prefix.tsv")}
+        self.assertFalse(prefix_inputs.intersection(typed for _, typed, _ in v2))
+
+    def test_rank_movements_remain_visible_when_aggregate_counts_cancel(self):
+        corpus = self.write("inputs.tsv", ["fixture"])
+        args = SimpleNamespace(output=self.directory, reporter=None, binary=None, baseline_binary="old")
+        samples = [("甲", "ji", "记"), ("乙", "yi", "已"), ("丙", "du", "读")]
+        old = {("ji", "记"): (1, "记"), ("yi", "已"): (2, "以"), ("du", "读"): (0, "度")}
+        new = {("ji", "记"): (2, "即"), ("yi", "已"): (1, "已"), ("du", "读"): (0, "都")}
+        report, changes = [], []
+        with patch.object(audit, "ranks", side_effect=[new, old, old, old]):
+            declines = audit.report_sample(args, corpus, samples, "v2", "ranks.tsv", set(), report, changes)
+        self.assertFalse(declines)
+        self.assertEqual([row[:2] for row in changes], [("v2", "暂存")] * 3)
+        self.assertEqual(changes[-1][-4:], ("", "", "度", "都"))
+        self.assertIn("1/3 → 1/3", "\n".join(report))
+        bad = old.copy()  # demote one target beyond the tested pages
+        bad["ji", "记"] = (0, "即")
+        with patch.object(audit, "ranks", side_effect=[bad, old, old, old]):
+            self.assertEqual(audit.report_sample(args, corpus, samples, "v1", "ranks.tsv", set(), [], []), ["v1 · 暂存"])
 
     def test_input_or_target_overlap_and_nonblind_setup_are_rejected(self):
         def row(typed, word, train=""):

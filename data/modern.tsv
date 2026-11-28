@@ -9,3 +9,27 @@ yun'wen'dang	云文档	1
 ren'lian'shi'bie	人脸识别	1
 shuang'yin'su'ren'zheng	双因素认证	1
 jian'kang'ma	健康码	1
+# r3. Explicit readings for current everyday terms and related vocabulary.
+# The existing homophone 绵密 has weight 1 upstream. Keep it first for mianmi.
+mian'mi	绵密	2
+mian'mi	免密	1
+shou'kuan'ma	收款码	1
+tou'ping	投屏	1
+xian'shang'hui'yi	线上会议	1
+chong'dian'zhuang	充电桩	1
+dian'zi'deng'ji'pai	电子登机牌	1
+suo'ping	锁屏	1
+du'ping	读屏	1
+yu'yin'zhuan'xie	语音转写	1
+gao'dui'bi'du	高对比度	1
+mian'mi'zhi'fu	免密支付	1
+fu'kuan'ma	付款码	1
+cheng'che'ma	乘车码	1
+wu'xian'tou'ping	无线投屏	1
+ping'mu'yue'du'qi	屏幕阅读器	1
+shi'shi'zi'mu	实时字幕	1
+hui'yi'lian'jie	会议链接	1
+chong'dian'zhan	充电站	1
+deng'ji'pai	登机牌	1
+suo'ping'mi'ma	锁屏密码	1
+dian'shang	电商	1

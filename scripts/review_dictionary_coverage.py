@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Audit dictionary families and a frozen modern-word holdout without modifying inputs."""
+"""Audit dictionary families, targeted v1 regressions and the independent v2 sample."""
 import argparse
 import csv
 import hashlib
@@ -11,7 +11,9 @@ import sys
 import unicodedata
 
 ROOT = Path(__file__).resolve().parents[1]
-HOLDOUT = ROOT / "data/eval/modern_holdout_v1.tsv"
+EVAL = ROOT / "data/eval"
+REGRESSION = EVAL / "modern_holdout_v1.tsv"
+HOLDOUT = EVAL / "modern_holdout_v2.tsv"
 
 
 def rows(path):
@@ -70,10 +72,12 @@ def audit_families(dictionary):
     return qualified, {(spelling.replace("'", ""), word) for spelling, word in exact}
 
 
-def holdout_rows(path, quality):
-    blocked = list(rows(quality))
-    old_inputs = {r[3].replace("'", "") for r in blocked}
-    old_words = {r[4] for r in blocked}
+def holdout_rows(path, *prior_corpora):
+    old_inputs, old_words = set(), set()
+    for corpus in prior_corpora:
+        for row in rows(corpus):
+            old_inputs.add(row[3].replace("'", ""))
+            old_words.add(row[4])
     samples = list(rows(path))
     if not samples:
         raise ValueError("Empty diagnostic holdout")
@@ -122,19 +126,57 @@ def write_tsv(path, header, values):
         writer.writerows(values)
 
 
+def report_sample(args, corpus, samples, label, filename, exact, report, changes):
+    denominator = len(samples)
+    report.extend(["", f"## {label}", "",
+                   f"{denominator} 条；样本 SHA-256 `{sha(corpus)}`。", "",
+                   "|模式|首选|前九|翻页后命中|未检出|", "|---|---:|---:|---:|---:|"])
+    detailed, declines, modes = [], [], {}
+    for name, incremental in (("暂存", False), ("增量", True)):
+        current = ranks(args.reporter, args.binary, corpus, samples, incremental)
+        modes[name] = current
+        top1, top9, reached = coverage_counts(current)
+        counts = (top1, top9, reached - top9, denominator - reached)
+        cells = [f"{value}/{denominator}" for value in counts]
+        if args.baseline_binary:
+            baseline = ranks(args.reporter, args.baseline_binary, corpus, samples, incremental)
+            old1, old9, old_reached = coverage_counts(baseline)
+            old_counts = (old1, old9, old_reached - old9, denominator - old_reached)
+            cells = [f"{old}/{denominator} → {new}" for old, new in zip(old_counts, cells)]
+            if top1 < old1 or top9 < old9 or reached < old_reached:
+                declines.append(f"{label} · {name}")
+        report.append(f"|{name}|" + "|".join(cells) + "|")
+        for category, typed, target in samples:
+            rank, first = current[typed, target]
+            detailed.append((name, category, typed, target, (typed, target) in exact, rank or "", first))
+            if args.baseline_binary:
+                old_rank, old_first = baseline[typed, target]
+                if (old_rank, old_first) != (rank, first):
+                    changes.append((label, name, category, typed, target, old_rank or "", rank or "", old_first, first))
+    report.extend(["", "至少一种模式未排首选的目标如下。完整名次和实际首选见 `" + filename + "`。", "",
+                   "|目标|拼音|独立词条|暂存名次|增量名次|", "|---|---|---|---:|---:|"])
+    for _, typed, target in samples:
+        normal = modes["暂存"][typed, target][0]
+        incremental = modes["增量"][typed, target][0]
+        if (normal, incremental) != (1, 1):
+            report.append(f"|{target}|{typed}|{'有' if (typed, target) in exact else '无'}|"
+                          f"{normal or '—'}|{incremental or '—'}|")
+    write_tsv(args.output / filename, ["mode", "category", "input", "target", "lexical_entry", "rank", "first_candidate"], detailed)
+    return declines
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dictionary", type=Path, default=ROOT / "data/daily.tsv")
     parser.add_argument("--binary", type=Path, default=ROOT / "data/daily.mswydict")
-    parser.add_argument("--baseline-binary", type=Path, help="stop a candidate with lower held-out top-1/top-9/reach")
+    parser.add_argument("--baseline-binary", type=Path, help="compare per-target ranks and stop on lower top-1/top-9/reach in either sample")
     executable = "quality_report.exe" if sys.platform == "win32" else "quality_report"
     parser.add_argument("--reporter", type=Path, default=ROOT / "target/release/examples" / executable)
     parser.add_argument("--output", type=Path, required=True, help="directory for review reports")
     args = parser.parse_args()
-    samples = holdout_rows(HOLDOUT, ROOT / "data/eval/quality.tsv")
+    regression = holdout_rows(REGRESSION, EVAL / "quality.tsv")
+    holdout = holdout_rows(HOLDOUT, EVAL / "quality.tsv", REGRESSION)
     families, exact = audit_families(args.dictionary)
-    modes = {name: ranks(args.reporter, args.binary, HOLDOUT, samples, incremental)
-             for name, incremental in (("暂存", False), ("增量", True))}
     args.output.mkdir(parents=True, exist_ok=True)
     write_tsv(args.output / "shortword-families.tsv",
               ["status", "reading", "word", "parent_count", "neighbor_contexts",
@@ -143,7 +185,7 @@ def main():
     report = [
         "# 词库覆盖审查", "",
         f"TSV SHA-256 `{sha(args.dictionary)}`。二进制 SHA-256 `{sha(args.binary)}`。",
-        f"冻结样本 SHA-256 `{sha(HOLDOUT)}`。", "",
+        "",
         "## 长词族中的短词", "",
         f"{len(families)} 组达到提名条件，其中 {len(missing)} 组缺少相同读音的独立词条。"
         "下表按移除短词后仍能独立成词的长词数列出前 15 个候选，余部至少两字。同分时优先两侧邻字均有变化的候选。"
@@ -152,37 +194,27 @@ def main():
     ]
     report.extend(f"|{word}|{reading}|{count}|{splits}|{examples}|"
                   for _, reading, word, count, _, _, _, splits, examples in missing[:15])
-    report.extend(["", "## 独立现代词留出集", "",
-                   f"共 {len(samples)} 条自拟样本。每条使用全拼、空白学习档案、关闭模糊音，按每页 9 项重放，"
-                   "最多翻页 200 次。名次按可见候选文字匹配。词表收录与可见候选名次分别记录。", "",
-                   "|模式|首选|前九|翻页后命中|未检出|", "|---|---:|---:|---:|---:|"])
-    detailed = []
-    for name, mode in modes.items():
-        positions = [rank for rank, _ in mode.values()]
-        report.append(f"|{name}|{positions.count(1)}|{sum(0 < r <= 9 for r in positions)}|"
-                      f"{sum(r > 9 for r in positions)}|{positions.count(0)}|")
-        for category, typed, word in samples:
-            rank, first = mode[typed, word]
-            detailed.append((name, category, typed, word, (typed, word) in exact, rank or "", first))
-    report.extend(["", "下表列出至少一种模式未排首选的样本。横线表示在检查范围内没有找到。", "",
-                   "|目标|拼音|独立词条|暂存名次|增量名次|", "|---|---|---|---:|---:|"])
-    for _, typed, word in samples:
-        normal = modes["暂存"][typed, word][0]
-        incremental = modes["增量"][typed, word][0]
-        if (normal, incremental) != (1, 1):
-            report.append(f"|{word}|{typed}|{'有' if (typed, word) in exact else '无'}|"
-                          f"{normal or '—'}|{incremental or '—'}|")
-    write_tsv(args.output / "modern-ranks.tsv",
-              ["mode", "category", "input", "target", "lexical_entry", "rank", "first_candidate"], detailed)
-    (args.output / "coverage.md").write_text("\n".join(report) + "\n", encoding="utf-8", newline="\n")
-    print(f"{len(missing)} family nominations, {len(samples)} held-out inputs in both modes: {args.output}")
+    report.extend(["", "## 测量条件", "",
+                   "每条使用新会话、连续全拼、空白学习档案与关闭的模糊音及错键设置。每页 9 项，最多翻页 200 次。"
+                   "名次按完整候选文字匹配，场景提示不传给解码器。两种模式分别计数。",
+                   "v1 用于定向补词后的回归检查。v2 独立拟定，冻结时未查阅本轮新增词或候选结果，六个场景各五条；"
+                   "这是等额自拟样本，结果不能估算实际用户输入的整体命中率。"
+                   "若后续依据 v2 调整词库，需另行冻结样本才能继续评估泛化。"])
     if args.baseline_binary:
-        for name, mode in modes.items():
-            old = ranks(args.reporter, args.baseline_binary, HOLDOUT, samples, name == "增量")
-            before, after = coverage_counts(old), coverage_counts(mode)
-            print(f"{name} held-out top-1/top-9/reachable: {before} -> {after}")
-            if any(candidate < baseline for baseline, candidate in zip(before, after)):
-                raise SystemExit(f"Review required: {name} held-out coverage declined")
+        report.append(f"箭头表示基线 → 候选；基线二进制 SHA-256 `{sha(args.baseline_binary)}`。")
+    changes = []
+    declines = report_sample(args, REGRESSION, regression, "v1 定向回归", "modern-ranks.tsv", exact, report, changes)
+    declines += report_sample(args, HOLDOUT, holdout, "v2 独立留出", "modern-ranks-v2.tsv", exact, report, changes)
+    write_tsv(args.output / "modern-rank-changes.tsv",
+              ["sample", "mode", "category", "input", "target", "baseline_rank", "candidate_rank",
+               "baseline_first", "candidate_first"], changes)
+    if args.baseline_binary:
+        report.extend(["", "## 逐项差异", "",
+                       f"共有 {len(changes)} 个样本与模式组合的目标名次或首选文字改变。详见 `modern-rank-changes.tsv`。"])
+    (args.output / "coverage.md").write_text("\n".join(report) + "\n", encoding="utf-8", newline="\n")
+    print(f"{len(missing)} family nominations, {len(regression)} v1 regression and {len(holdout)} v2 holdout inputs per mode: {args.output}")
+    if declines:
+        raise SystemExit("Review required: top-1/top-9/reach declined in " + ", ".join(declines))
 
 
 if __name__ == "__main__":

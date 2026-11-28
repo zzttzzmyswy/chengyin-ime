@@ -15656,6 +15656,7 @@ cheng'chang'zhu'du	撑肠拄肚	1
 cheng'che	乘车	703
 cheng'che	澄澈	1
 cheng'che'dai'li	乘车戴笠	1
+cheng'che'ma	乘车码	1
 cheng'chen'na'gong	称臣纳贡	1
 cheng'chi	城池	141
 cheng'chi	撑持	1
@@ -17050,6 +17051,8 @@ chong'de'zhen	崇德镇	1
 chong'di	冲抵	1
 chong'dian	充电	1609
 chong'dian'qi	充电器	899
+chong'dian'zhan	充电站	1
+chong'dian'zhuang	充电桩	1
 chong'diao	冲掉	2
 chong'die	重叠	570
 chong'die	重迭	1
@@ -24559,6 +24562,7 @@ deng'ji'guo'hu	登记过户	1
 deng'ji'ji'guan	登记机关	109
 deng'ji'jie'suan	登记结算	110
 deng'ji'kao'shi	等级考试	119
+deng'ji'pai	登机牌	1
 deng'ji'ri	登记日	6
 deng'ji'sheng'xiao'zhu'yi	登记生效主义	1
 deng'ji'shou'xu	登记手续	153
@@ -26350,6 +26354,7 @@ dian'shan	电闪	1
 dian'shan'lei'ming	电闪雷鸣	1
 dian'shang	殿上	1
 dian'shang	点上	538
+dian'shang	电商	1
 dian'shang'jia'gou	电商架构	1
 dian'shang'ping'tai	电商平台	1
 dian'shang'ying'xiao	电商营销	1
@@ -26557,6 +26562,7 @@ dian'zi'chu'ban'wu	电子出版物	1
 dian'zi'ci'dian	电子词典	1
 dian'zi'cun	店子村	1
 dian'zi'dai'li'ren	电子代理人	1
+dian'zi'deng'ji'pai	电子登机牌	1
 dian'zi'di'tu	电子地图	213
 dian'zi'dian'kong	电子电控	1
 dian'zi'dian'lu	电子电路	1
@@ -29414,6 +29420,7 @@ du'pin	毒品	979
 du'pin	独品	1
 du'pin'fan'zui'yan'jiu	毒品犯罪研究	1
 du'pin'yuan'zhi'wu	毒品原植物	1
+du'ping	读屏	1
 du'po	读破	1
 du'qi	毒气	146
 du'qi	肚脐	189
@@ -37645,6 +37652,7 @@ fu'kua'feng	浮夸风	1
 fu'kuan	付款	5750
 fu'kuan	幅宽	1
 fu'kuan'fang'shi	付款方式	158
+fu'kuan'ma	付款码	1
 fu'kuan'wei'tuo	付款委托	1
 fu'kuang	富矿	1
 fu'kuang'ji'tuan	阜矿集团	1
@@ -40246,6 +40254,7 @@ gao'du'ping'jia	高度评价	344
 gao'du'zhong'shi	高度重视	1461
 gao'duan	高端	2826
 gao'duan'chan'pin	高端产品	202
+gao'dui'bi'du	高对比度	1
 gao'dui'xiang	搞对象	1
 gao'e	高额	648
 gao'e	高鹗	1
@@ -56653,6 +56662,7 @@ hui'yi	回忆	6211
 hui'yi'ji'lu	会议记录	108
 hui'yi'ji'yao	会议纪要	185
 hui'yi'jing'shen	会议精神	264
+hui'yi'lian'jie	会议链接	1
 hui'yi'lu	回忆录	299
 hui'yi'shi	会议室	1272
 hui'yi'zhao'kai	会议召开	158
@@ -89675,9 +89685,11 @@ mian'lu	面露	108
 mian'lu'gu	面颅骨	1
 mian'ma'gong'si	棉麻公司	1
 mian'mao	面貌	835
-mian'mi	绵密	1
+mian'mi	免密	1
+mian'mi	绵密	2
 mian'mi'ma	免密码	1
 mian'mi'ma'deng'lu	免密码登录	1
+mian'mi'zhi'fu	免密支付	1
 mian'mian	棉棉	1
 mian'mian	绵绵	364
 mian'mian	面面	110
@@ -99339,6 +99351,7 @@ ping'ming	平明	1
 ping'ming'fa'lun'tai	平明发轮台	1
 ping'ming'fa'xian'yang	平明发咸阳	1
 ping'mu	屏幕	5450
+ping'mu'yue'du'qi	屏幕阅读器	1
 ping'nan	平南	1
 ping'nan'lu	平南路	1
 ping'nan'qiang'zu'xiang	平南羌族乡	1
@@ -118674,6 +118687,7 @@ shi'shi'zheng'ming	事实证明	381
 shi'shi'zhi'nan	矢石之难	1
 shi'shi'zhong	市十中	1
 shi'shi'zi	石狮子	1
+shi'shi'zi'mu	实时字幕	1
 shi'shou	失守	136
 shi'shou	失手	236
 shi'shou	实收	1
@@ -119976,6 +119990,7 @@ shou'ku	受苦	455
 shou'kuan	收款	593
 shou'kuan	首款	543
 shou'kuan'ji	收款机	1
+shou'kuan'ma	收款码	1
 shou'kuan'ping'zheng	收款凭证	1
 shou'kun	受困	105
 shou'la'hu'lu	手拉葫芦	1
@@ -125808,6 +125823,8 @@ suo'ni	索尼	1971
 suo'ni'gong'si	索尼公司	1
 suo'pei	索赔	713
 suo'pei'shi'xiao	索赔时效	1
+suo'ping	锁屏	1
+suo'ping'mi'ma	锁屏密码	1
 suo'po	所迫	129
 suo'po	梭坡	1
 suo'qi	所起	141
@@ -131828,6 +131845,7 @@ tou'pi'xie	头皮屑	1
 tou'piao	投票	3792
 tou'piao'men	投票门	1
 tou'piao'quan	投票权	5
+tou'ping	投屏	1
 tou'po'xue'chu	头破血出	1
 tou'po'xue'lin	头破血淋	1
 tou'po'xue'liu	头破血流	135
@@ -140427,6 +140445,7 @@ wu'xian'shang'wang	无线上网	238
 wu'xian'sheng	吴先生	1
 wu'xian'tong'xin	无线通信	116
 wu'xian'tong'xun	无线通讯	1
+wu'xian'tou'ping	无线投屏	1
 wu'xian'wang'ka	无线网卡	375
 wu'xian'wang'luo	无线网络	461
 wu'xian'xia'dong	五仙霞洞	1
@@ -144337,6 +144356,7 @@ xian'shan'lu'shui	显山露水	1
 xian'shan'qiong'ge	仙山琼阁	1
 xian'shang	献上	365
 xian'shang	线上	1078
+xian'shang'hui'yi	线上会议	1
 xian'shao'bai	咸烧白	1
 xian'shen	献身	443
 xian'shen	现身	983
@@ -166649,6 +166669,7 @@ yu'yin'xin'hao	语音信号	1
 yu'yin'xin'hao'chu'li	语音信号处理	1
 yu'yin'xue	语音学	1
 yu'yin'yuan	余荫院	1
+yu'yin'zhuan'xie	语音转写	1
 yu'ying	鱼鹰	1
 yu'ying'jia	育婴假	1
 yu'ying'jie	育英街	1

@@ -32,12 +32,25 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Audit current dictionary even when upstream sources are unchanged
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           python3 scripts/test_dictionary_coverage.py
           cargo build --release --locked -p chengyin-core --example quality_report
-          python3 scripts/review_dictionary_coverage.py --output "$RUNNER_TEMP/coverage"
+          baseline=()
+          if [[ -n "$BASE_SHA" ]]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            git show "$BASE_SHA:data/daily.mswydict" > "$RUNNER_TEMP/base.mswydict"
+            baseline=(--baseline-binary "$RUNNER_TEMP/base.mswydict")
+          fi
+          python3 scripts/review_dictionary_coverage.py "${baseline[@]}" --output "$RUNNER_TEMP/coverage"
+      - name: Summarize the recall and ranking report
+        if: ${{ !cancelled() }}
+        run: |
+          test -f "$RUNNER_TEMP/coverage/coverage.md" || exit 0
           cat "$RUNNER_TEMP/coverage/coverage.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: dictionary-coverage
           path: ${{ runner.temp }}/coverage/
