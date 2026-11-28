@@ -5,13 +5,18 @@ import argparse
 from contextlib import contextmanager
 import ctypes
 import hashlib
+import json
 import os
 from pathlib import Path
+import shutil
+import struct
 import subprocess
+import tempfile
 import time
 
+from upgrade_fixtures import PRIVATE_TSV, legacy_learning_profile
 
-def type_with_installed_profile(host: Path, dll: Path) -> None:
+def type_with_installed_profile(host: Path, dll: Path, updated_dictionary: bool) -> None:
     # The stock Windows Server image has en-US only. Registering the COM TIP
     # does not itself add Chinese to the signed-in runner's enabled languages.
     # Scope the language and input-method preference to this disposable test.
@@ -31,7 +36,9 @@ try {
     Set-WinUserLanguageList $requested -Force
     Set-WinDefaultInputMethodOverride -InputTip $tip
     foreach ($item in (Get-WinUserLanguageList)) { Write-Host ($item.LanguageTag + ' ' + ($item.InputMethodTips -join ', ')) }
-    & $env:CHENGYIN_TEST_HOST $env:CHENGYIN_TEST_DLL
+    $options = @()
+    if ($env:CHENGYIN_TEST_UPDATED -eq '1') { $options += '--updated-dictionary' }
+    & $env:CHENGYIN_TEST_HOST $env:CHENGYIN_TEST_DLL @options
     $result = $LASTEXITCODE
 } finally {
     Set-WinUserLanguageList $original -Force
@@ -42,7 +49,44 @@ try {
 exit $result
 """
     subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", configure], check=True, timeout=120,
-                   env={**os.environ, "CHENGYIN_TEST_HOST": str(host), "CHENGYIN_TEST_DLL": str(dll)})
+                   env={**os.environ, "CHENGYIN_TEST_HOST": str(host), "CHENGYIN_TEST_DLL": str(dll),
+                        "CHENGYIN_TEST_UPDATED": "1" if updated_dictionary else "0"})
+
+
+def update_released_client(installed: Path, profile: Path, manifest_path: Path, protected: dict[Path, str]) -> None:
+    manifest = json.loads(manifest_path.read_bytes())
+    revision = manifest["revision"]
+    if revision <= 2:
+        raise ValueError("preview38 already contains dictionary r2")
+    # The installed client merges an enabled managed dictionary with its official base.
+    # Compile the fixture with the product's TSV compiler instead of duplicating its trie format.
+    with tempfile.TemporaryDirectory() as temporary:
+        source = Path(temporary) / "fixture.tsv"
+        binary = Path(temporary) / "fixture.mswydict"
+        source.write_bytes(PRIVATE_TSV)
+        subprocess.run(["cargo", "run", "--locked", "--release", "-p", "chengyin-cli", "--",
+                        "--compile", source, binary], cwd=Path(__file__).resolve().parents[1], check=True, timeout=240)
+        dictionary = binary.read_bytes()
+    label = b"fixture.tsv"
+    library = b"CYLIB\x01\0\0" + struct.pack("<IIII", 1, 1, len(label), len(dictionary)) + label + dictionary
+    for name, content in (("dictionary.custom", library), ("learning.profile", legacy_learning_profile())):
+        path = profile / name
+        with path.open("xb") as owned_file:
+            owned_file.write(content)
+        protected[path] = hashlib.sha256(content).hexdigest()
+    subprocess.run([str(installed / "chengyin_settings.exe"), "--update-dictionary"], check=True, timeout=180)
+    index = profile / "official-index"
+    expected = f"{revision}\n0\n{revision}\n".encode("ascii")
+    if index.read_bytes() != expected:
+        raise RuntimeError("released updater did not activate the expected data generation")
+    protected[index] = hashlib.sha256(expected).hexdigest()
+    for name, extension in (("daily.mswydict", "mswydict"), ("dictionary-notices.txt", "txt")):
+        file = profile / f"official-index.{revision}.{extension}"
+        metadata = manifest["files"][name]
+        if file.stat().st_size != metadata["bytes"] or hashlib.sha256(file.read_bytes()).hexdigest() != metadata["sha256"]:
+            raise RuntimeError(f"released client cached different bytes for {name}")
+        protected[file] = metadata["sha256"]
+    print(f"Released preview38 WinHTTP updater activated and verified official data r{revision}", flush=True)
 
 
 def deletion_paths(raw: bytes, report: bool = False) -> list[Path]:
@@ -186,6 +230,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--build-dir", type=Path, required=True)
+    parser.add_argument("--published-dictionary", type=Path,
+                        help="exercise the pinned public preview38 and an already released data manifest")
     args = parser.parse_args()
     if os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
         parser.error("installation and keyboard input require a disposable GitHub-hosted Windows runner")
@@ -205,7 +251,11 @@ def main() -> None:
 
     build = args.build_dir.resolve(strict=True)
     package = args.package.resolve(strict=True)
-    run("cmake", "--build", build, "--config", "Release", "--target", "windows_installed_host_test", timeout=240)
+    if args.published_dictionary:
+        if hashlib.sha256(package.read_bytes()).hexdigest() != "fde6feaa2b8bd6a5e055b7e4917798c00a98dab03503a0319eddba424f9aa5b9":
+            raise ValueError("expected the original public preview38 installer")
+    else:
+        run("cmake", "--build", build, "--config", "Release", "--target", "windows_installed_host_test", timeout=240)
     product = Path(os.environ["ProgramFiles"]) / "ChengyinIME"
     local = Path(os.environ["LOCALAPPDATA"])
     profile = local / "ChengyinIME"
@@ -217,7 +267,8 @@ def main() -> None:
 
     profile.mkdir()
     preferences = profile / "preferences.ini"
-    prefs = "Version=1\nLearning=0\nAutoUpdate=0\nDictionaryUpdates=0\n".encode("utf-16")
+    prefs = f"Version=1\nLearning=0\nAutoUpdate=0\nDictionaryUpdates={int(bool(args.published_dictionary))}\n".encode("utf-16")
+    protected = {preferences: hashlib.sha256(prefs).hexdigest()}
     try:
         with preferences.open("xb") as owned:
             owned.write(prefs)
@@ -232,10 +283,19 @@ def main() -> None:
                  for path in (installed / "Uninstall.exe", installed / "chengyin_tsf.dll")}
         probe = build / "Release/chengyin_probe.exe"
         try:
+            if args.published_dictionary:
+                if probe.exists():
+                    raise RuntimeError("provide a fresh build directory for the public-client check")
+                shutil.copyfile(installed / "chengyin_probe.exe", probe)
             run(probe, "--verify-files", installed, installed / "SHA256SUMS.txt")
-            type_with_installed_profile(build / "Release/windows_installed_host_test.exe", installed / "chengyin_tsf.dll")
-            if set(profile.iterdir()) != {preferences} or preferences.read_bytes() != prefs:
-                raise RuntimeError("typing mutated isolated user data despite disabled learning")
+            if args.published_dictionary:
+                update_released_client(installed, profile, args.published_dictionary, protected)
+            type_with_installed_profile(build / "Release/windows_installed_host_test.exe", installed / "chengyin_tsf.dll",
+                                        bool(args.published_dictionary))
+            if set(profile.iterdir()) != set(protected) or any(hashlib.sha256(p.read_bytes()).hexdigest() != h for p, h in protected.items()):
+                raise RuntimeError("the released client changed a protected fixture or produced an unexpected file")
+            if args.published_dictionary:
+                run(probe, "--verify-files", installed, installed / "SHA256SUMS.txt")
         finally:
             previous = pending_deletions()
             baseline = {path: queued_count(previous, path) for path in owned}
@@ -246,8 +306,9 @@ def main() -> None:
                 raise RuntimeError("test package still registered after uninstall")
             verify_cleanup(installed, owned, dll_delete_pending, baseline)
     finally:
-        if preferences.is_file() and preferences.read_bytes() == prefs:
-            preferences.unlink()
+        for path, digest in protected.items():
+            if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+                path.unlink()
         if not any(profile.iterdir()):
             profile.rmdir()
 

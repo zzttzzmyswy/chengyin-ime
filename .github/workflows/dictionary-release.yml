@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    outputs:
+      test_released_clients: ${{ steps.download.outputs.test_released_clients }}
     env:
       GH_TOKEN: ${{ github.token }}
       TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
@@ -79,13 +81,14 @@ jobs:
             test "$(jq -r .targetCommitish "$metadata")" = "$TESTED_SHA"
           else
             gh release create "$tag" --draft --prerelease --latest=false --target "$TESTED_SHA" \
-              --title "官方基础词库 $tag" --notes "数据、来源许可和各文件的 SHA-256 见随包清单。"
+              --title "官方基础词库 $tag" --notes "数据、来源许可和各文件的 SHA-256 见随包清单。[全拼评测](https://github.com/$GITHUB_REPOSITORY/blob/$TESTED_SHA/docs/DICTIONARY_COVERAGE.md) · [词库更新方式](https://github.com/$GITHUB_REPOSITORY/blob/$TESTED_SHA/docs/DICTIONARY_UPDATES.md)"
           fi
           gh release upload "$tag" "$dir"/* --clobber
           inspect
           verify upload
           gh release edit "$tag" --draft=false --prerelease --latest=false
       - name: Verify the public download using a fresh offline session
+        id: download
         run: |
           set -euo pipefail
           tag="dictionary-r$(jq -r .revision data/dictionary-release.json)"
@@ -118,3 +121,64 @@ jobs:
           assert (root / "validation.mswydict").read_bytes() == (root / "daily.mswydict").read_bytes()
           PY
           fi
+          # An unchanged revision can be re-tested after a verifier fix. The installed
+          # subscribers follow signed main and can only activate its current manifest.
+          if (( $(jq -r .revision "$dir/dictionary-release.json") > 2 )); then
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/data/dictionary-release.json?ref=main" > "$dir/main.json"
+            if cmp -s "$dir/main.json" "$dir/dictionary-release.json"; then
+              echo "test_released_clients=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+  preview38-linux:
+    needs: publish
+    if: needs.publish.outputs.test_released_clients == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: Subscribe using the unchanged public preview38 DEB
+        run: |
+          set -euo pipefail
+          url=https://github.com/zzttzzmyswy/chengyin-ime/releases/download/v0.1.0-preview38/fcitx5-chengyin_0.1.0-preview38_amd64.deb
+          deb=$(mktemp --suffix=.deb)
+          curl -fsSL --retry 3 "$url" -o "$deb"
+          echo "414cc59a7cd4f48b021a045c14ffc30e951410c0d25c6cc8589f7b95c0544157  $deb" | sha256sum -c
+          chmod 644 "$deb"
+          sudo apt-get update -qq
+          sudo apt-get install -y "$deb" fcitx5 libglib2.0-bin dbus-x11 dbus-bin xvfb xauth openbox xdotool python3-gi gir1.2-gtk-3.0 python3-pyqt5 fcitx5-frontend-gtk3 fcitx5-frontend-qt5
+          test "$(dpkg-query -W -f='${Version}' fcitx5-chengyin)" = "$(dpkg-deb -f "$deb" Version)"
+          python3 scripts/test_released_linux_dictionary.py data/dictionary-release.json "$RUNNER_TEMP/subscription"
+          timeout 120 dbus-run-session -- xvfb-run -a bash platforms/fcitx5/test_toolkit_hosts.sh x11 "$RUNNER_TEMP/subscription"
+
+  preview38-windows:
+    needs: publish
+    if: needs.publish.outputs.test_released_clients == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build the test host against the Windows SDK
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "CHENGYIN_VS_PATH=%%i"
+          if not defined CHENGYIN_VS_PATH exit /b 1
+          call "%CHENGYIN_VS_PATH%\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          mkdir "%RUNNER_TEMP%\host-tools\Release"
+          cl /nologo /std:c++17 /utf-8 /EHsc /W4 /WX /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 platforms\windows\test_installed_host.cpp /Fo"%RUNNER_TEMP%\host-tools\host.obj" /Fe"%RUNNER_TEMP%\host-tools\Release\windows_installed_host_test.exe" /link ole32.lib shell32.lib uuid.lib user32.lib
+      - name: Update through the public preview38 WinHTTP client and type into Edit and RichEdit
+        shell: powershell
+        run: |
+          $old = Join-Path $env:RUNNER_TEMP 'preview38.exe'
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/zzttzzmyswy/chengyin-ime/releases/download/v0.1.0-preview38/chengyin-windows-x64-0.1.0-preview38-msvc.exe' -OutFile $old
+          python scripts/test_windows_installed_host.py --package $old --build-dir "$env:RUNNER_TEMP/host-tools" --published-dictionary data/dictionary-release.json

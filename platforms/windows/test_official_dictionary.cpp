@@ -146,6 +146,12 @@ int wmain(int argc, wchar_t **argv) try {
     auto adopted = compose(current(next).get());
     require(selectFirstPage(adopted, "微信") && selectFirstPage(oldSession, "维新"),
             "new session can commit WeChat while the ongoing composition keeps its old candidate");
+    auto cast = compose(current(next).get(), "touping");
+    std::array<uint8_t, CHENGYIN_MAX_TEXT_BYTES + 1> committed{};
+    require(chengyin_session_process(cast.get(), CHENGYIN_KEY_SELECT_1, 0) >= 0 &&
+            chengyin_session_text(cast.get(), CHENGYIN_TEXT_COMMIT, 0, committed.data(), committed.size()) > 0 &&
+            std::string(reinterpret_cast<const char *>(committed.data())) == "投屏",
+            "the downloaded dictionary commits 投屏 as the first touping candidate");
     const auto activeIndex = read(index);
     const auto freshBytes = serialize(fromText("wei'xin\t崭新候选\t500\n"));
     auto rejected = [&](Release &bad, size_t expectedRequests) {
