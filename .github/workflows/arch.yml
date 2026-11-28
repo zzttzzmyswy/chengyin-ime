@@ -28,6 +28,15 @@ jobs:
             chown -R builder:builder /home/builder/{old,new}
             runuser -u builder -- bash -ec "cd /home/builder/old && makepkg --cleanbuild --nocheck --noconfirm"
             runuser -u builder -- bash -ec "cd /home/builder/new && makepkg --cleanbuild --check --noconfirm"
+            # The application stays pinned to its published source and bundled data.
+            # Independent data revisions can advance in the outer checkout.
+            sources=(/home/builder/new/src/chengyin-ime-*/data/dictionary-release.json)
+            packages=(/home/builder/new/fcitx5-chengyin-*.pkg.tar.zst)
+            test "${#sources[@]}" = 1
+            test "${#packages[@]}" = 1
+            for name in daily.tsv daily.mswydict; do
+              bsdtar -xOf "${packages[0]}" "usr/share/chengyin/$name" | cmp - "$(dirname "${sources[0]}")/$name"
+            done
             cp /home/builder/old/fcitx5-chengyin-*.pkg.tar.zst /recipes/packages/old.pkg.tar.zst
             cp /home/builder/new/fcitx5-chengyin-*.pkg.tar.zst /recipes/packages/
           '

@@ -17,6 +17,60 @@ fn page_words(s: &Session) -> Vec<String> {
 }
 
 #[test]
+fn current_payment_device_and_travel_terms_commit_the_full_input() {
+    let dictionary =
+        Arc::new(Dictionary::from_binary(include_bytes!("../../../data/daily.mswydict")).unwrap());
+    // Ranks are one-based. Preserve established readings for ambiguous inputs
+    // and verify the selected target consumes even explicitly separated input.
+    let cases = [
+        ("mian'mi", "绵密", 1),
+        ("mian'mi", "免密", 2),
+        ("shou'kuan'ma", "收款码", 1),
+        ("tou'ping", "投屏", 1),
+        ("xian'shang'hui'yi", "线上会议", 1),
+        ("chong'dian'zhuang", "充电桩", 1),
+        ("dian'zi'deng'ji'pai", "电子登机牌", 1),
+        ("suo'ping", "锁屏", 1),
+        ("du'ping", "读屏", 1),
+        ("yu'yin'zhuan'xie", "语音转写", 1),
+        ("gao'dui'bi'du", "高对比度", 1),
+        ("mian'mi'zhi'fu", "免密支付", 1),
+        ("fu'kuan'ma", "付款码", 1),
+        ("cheng'che'ma", "乘车码", 1),
+        ("wu'xian'tou'ping", "无线投屏", 1),
+        ("ping'mu'yue'du'qi", "屏幕阅读器", 1),
+        ("shi'shi'zi'mu", "实时字幕", 1),
+        ("hui'yi'lian'jie", "会议链接", 1),
+        ("chong'dian'zhan", "充电站", 1),
+        ("deng'ji'pai", "登机牌", 1),
+        ("suo'ping'mi'ma", "锁屏密码", 1),
+        ("dian'shang", "点上", 1),
+        ("dian'shang", "殿上", 2),
+        ("dian'shang", "电商", 3),
+        ("huan'cheng", "换成", 1),
+        ("huan'cheng", "换乘", 2),
+    ];
+    for incremental in [false, true] {
+        for flags in [0, fuzzy::OPTIONS_MASK] {
+            for (canonical, wanted, rank) in cases {
+                let compact = canonical.replace('\'', "");
+                for typed in [compact.as_str(), canonical] {
+                    let mut s = Session::new(Arc::clone(&dictionary));
+                    assert!(s.configure_incremental(incremental) && s.configure_matching(flags));
+                    input(&mut s, typed);
+                    let row = rank - 1;
+                    assert_eq!(s.candidate(row).map(|c| c.text), Some(wanted), "{typed}");
+                    assert_eq!(s.candidate_consumed(row), Some(typed.len()), "{typed}");
+                    press(&mut s, Key::Select(row));
+                    assert_eq!(s.commit(), wanted, "{typed}");
+                    assert!(s.preedit().is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn modern_daily_words_are_visible_in_all_four_input_configurations() {
     let dictionary =
         Arc::new(Dictionary::from_binary(include_bytes!("../../../data/daily.mswydict")).unwrap());

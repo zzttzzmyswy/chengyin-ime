@@ -101,21 +101,23 @@ struct Host {
         }
         dispatch(60);
     }
-    void test(HWND field, const char *kind, bool systemInput) const {
+    void test(HWND field, const char *kind, bool systemInput, const wchar_t *keystrokes, const wchar_t *expected) const {
         SetFocus(field);
         dispatch(250);
         require(GetFocus() == field, "Windows did not focus the native control");
-        for (wchar_t key : std::wstring(L"WEIXIN1")) send(field, key, systemInput);
+        require(SetWindowTextW(field, L"") != FALSE, "clear the owned field before typing");
+        for (wchar_t key : std::wstring(keystrokes)) send(field, key, systemInput);
         wchar_t text[64]{};
         const auto deadline = GetTickCount64() + 3000;
         do {
             dispatch(30);
             GetWindowTextW(field, text, static_cast<int>(std::size(text)));
-            if (!std::wcscmp(text, L"微信")) {
+            if (!std::wcscmp(text, expected)) {
                 send(field, VK_ESCAPE, systemInput);
                 GetWindowTextW(field, text, static_cast<int>(std::size(text)));
-                require(!std::wcscmp(text, L"微信"), "Escape cancelled an uncommitted composition");
-                std::printf("PASS: %s committed U+5FAE U+4FE1 via %s\n", kind, systemInput ? "SendInput" : "window queue");
+                require(!std::wcscmp(text, expected), "Escape cancelled an uncommitted composition");
+                std::printf("PASS: %s typed %s and committed %s via %s\n", kind, utf8(keystrokes).c_str(),
+                            utf8(expected).c_str(), systemInput ? "SendInput" : "window queue");
                 return;
             }
         } while (GetTickCount64() < deadline);
@@ -141,7 +143,8 @@ bool environmentIs(const wchar_t *name, const wchar_t *expected) {
 int wmain(int argc, wchar_t **argv) try {
     using namespace chengyin;
     if (argc == 4 && !std::wcscmp(argv[1], L"--verify-shortcut")) return verifyShortcut(argv[2], argv[3]);
-    require(argc == 2 && environmentIs(L"GITHUB_ACTIONS", L"true") && environmentIs(L"RUNNER_ENVIRONMENT", L"github-hosted"),
+    const bool updatedDictionary = argc == 3 && std::wcscmp(argv[2], L"--updated-dictionary") == 0;
+    require((argc == 2 || updatedDictionary) && environmentIs(L"GITHUB_ACTIONS", L"true") && environmentIs(L"RUNNER_ENVIRONMENT", L"github-hosted"),
             "usage on a disposable GitHub-hosted runner: windows_installed_host_test.exe <installed DLL>");
     const std::filesystem::path expected(argv[1]);
     require(expected.is_absolute() && std::filesystem::is_regular_file(expected), "installed release DLL is required");
@@ -219,12 +222,17 @@ int wmain(int argc, wchar_t **argv) try {
                     active.clsid.Data1, active.guidProfile.Data1);
         require(active.langid == kLanguage && active.clsid == kService && active.guidProfile == kProfile,
                 "wrong installed profile active");
-        host.test(edit, "Edit", systemInput);
+        host.test(edit, "Edit", systemInput, L"WEIXIN1", L"微信");
         std::array<wchar_t, 32768> modulePath{};
         HMODULE loaded = GetModuleHandleW(L"chengyin_tsf.dll");
         require(loaded && GetModuleFileNameW(loaded, modulePath.data(), static_cast<DWORD>(modulePath.size())) &&
                 std::filesystem::equivalent(expected, modulePath.data()), "active host did not load the installed DLL");
-        host.test(rich, "RichEdit", systemInput);
+        host.test(rich, "RichEdit", systemInput, L"WEIXIN1", L"微信");
+        if (updatedDictionary) {
+            host.test(edit, "Edit", systemInput, L"TOUPING1", L"投屏");
+            host.test(rich, "RichEdit", systemInput, L"TOUPING1", L"投屏");
+            host.test(edit, "Edit", systemInput, L"LANJINGBEN1", L"蓝鲸本");
+        }
         DestroyWindow(host.window);
         check(host.profiles->DeactivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, kLanguage, kService, kProfile, nullptr,
                                                 TF_IPPMF_FORPROCESS), "deactivate installed profile");

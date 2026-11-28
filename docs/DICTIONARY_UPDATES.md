@@ -1,6 +1,6 @@
 # 官方基础词库
 
-preview38 内置 r2，空白学习档案输入 `weixin` 或 `wei'xin` 即可首选“微信”。同音的“威信、违心、维新、唯心”仍可选择。r2 共 184,190 个词条，八条维护者补词的读音和权重公开保存在[现代常用词表](../data/modern.tsv)。
+已发布的 preview38 安装包内置 r2，支持独立更新到 [r3](https://github.com/zzttzzmyswy/chengyin-ime/releases/tag/dictionary-r3)。r3 共 184,211 个词条。空白学习档案输入 `touping` 首选“投屏”，输入 `mianmi` 时“绵密”第 1、“免密”第 2；`weixin` 仍首选“微信”。新增词的读音和权重见[现代常用词表](../data/modern.tsv)。
 
 ## Windows
 
@@ -34,5 +34,5 @@ Fcitx 每 30 秒检查本地修订变化。使用默认路径时选择高修订�
 
 1. 每周一 04:23 UTC（北京时间 12:23），仓库检查四个获准词源。仅当固定文件有变更才生成草案 PR。现代词和需要复核的读音分别维护在 [modern.tsv](../data/modern.tsv) 与 [review-hold.tsv](../data/review-hold.tsv)。
 2. 用 `python scripts/import_daily.py` 离线生成 TSV，再用 `cargo run --release --locked -p chengyin-cli -- --compile data/daily.tsv data/daily.mswydict` 编译二进制。用 `python scripts/dictionary_release.py --refresh` 更新修订、哈希及随包许可，省略参数可验证现有清单。
-3. 审查增删、变频、所有首页差异及两种输入模式的历史质量报告。r2 共新增 18 条、移除 1 条错误读音、既有词权重调整 0 条。5,160 组首页记录中变化 13 组，具体候选见[逐页记录](../data/eval/dictionary-r2-pages.tsv)。
+3. 审查增删、变频、所有首页差异及两种输入模式的历史质量报告。r3 新增 21 条，删除 0 条，仅调整“绵密”的既有权重。5,160 组配置与输入记录中有 8 组变化，涉及的 20 个不同前缀页均保留原首选。[r3 逐页记录](../data/eval/dictionary-r3-pages.tsv) · [r2 逐页记录](../data/eval/dictionary-r2-pages.tsv)
 4. 已合并的 main 提交通过跨平台检查后，发布工作流核实提交签名，重新构建、比对产物并发布 `dictionary-r<修订>`。二进制、TSV、许可、清单及 Linux 数据包在同一发行页。

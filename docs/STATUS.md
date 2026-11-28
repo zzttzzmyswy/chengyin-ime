@@ -1,5 +1,11 @@
 # 项目状态
 
+## 官方词库 r3 · 全拼现代词召回
+
+- preview38 通过原有词库订阅接收 r3。新版有 184,211 条，新增 21 个词，保留全部旧词，唯一既有权重调整是“绵密”从 1 到 2。空白档案输入 `mianmi` 时，“绵密”仍居首、“免密”第二；其余九个原先找不到的词均成为首选。数据 SHA-256 为 `b09b3985d9bcd072bb2a3d34a1baea36dd41580b62324717ac5db516e615617c`。[数据发行](https://github.com/zzttzzmyswy/chengyin-ime/releases/tag/dictionary-r3) · [更新方式](DICTIONARY_UPDATES.md)
+- 暂存与增量各自回放，v1 的 25 项由 14 项首选、15 项前九升至 23 项首选、25 项前九。提前冻结的 v2 共 30 项，两库的 18 项首选、24 项前九以及逐条名次均相同。580 条历史评测的逐项名次和首选也保持一致。5,160 组输入的逐键对照只有 8 组变化；逐一检查其 20 个不同前缀页，首选全部保留。[评测与方法](DICTIONARY_COVERAGE.md) · [逐页差异](../data/eval/dictionary-r3-pages.tsv) · [性能对照](PERFORMANCE.md)
+- 下一批优先分析 v2 中未召回的 6 项和排在第 2 至 9 位的 6 项；涉及整句组合时，同时保护中途选取准确前缀的能力。若使用 v2 作调校依据，另冻新样本验证泛化。
+
 ## preview38 · 官方词库 r2 与桌面学习修复
 
 Windows x64 单文件 EXE、Ubuntu 和 Arch 软件包已从通过检查的主分支提交 `b03a1f1d` 发布。Windows EXE 的 SHA-256 为 `fde6feaa2b8bd6a5e055b7e4917798c00a98dab03503a0319eddba424f9aa5b9`。Windows WinHTTP 更新器和 Linux 订阅器均已用隔离的旧修订，通过公开网络取得并验证独立发布的 r2。Windows 新会话输入 `weixin` 后首选并上屏“微信”。合并后的首次每周词源任务也已实跑，四个词源均无内容变化，生成了覆盖率报告。[程序下载](https://github.com/zzttzzmyswy/chengyin-ime/releases/tag/v0.1.0-preview38) · [官方词库 r2](https://github.com/zzttzzmyswy/chengyin-ime/releases/tag/dictionary-r2) · [主分支检查](https://github.com/zzttzzmyswy/chengyin-ime/actions/runs/46107559108) · [词源巡检](https://github.com/zzttzzmyswy/chengyin-ime/actions/runs/46107569399)

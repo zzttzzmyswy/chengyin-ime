@@ -14,10 +14,9 @@ import subprocess
 import tempfile
 import time
 import threading
-import struct
-import zlib
 
 from package_windows import build_installer
+from upgrade_fixtures import legacy_learning_profile
 
 CLASS = r"Software\Classes\CLSID\{65C32A54-219A-4F0A-B44C-B963D7BA532F}\InprocServer32"
 ARP = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ChengyinIME"
@@ -145,12 +144,10 @@ def main() -> None:
             else:
                 settings_root=Path(os.environ["LOCALAPPDATA"]) / ("MyswyIME" if previous_is_legacy else "ChengyinIME")
             # Only create owned fixtures after checking every user path first.
-            learning_record = struct.pack("<HHII", 5, 6, 7, 1) + b"nihao" + "你好".encode("utf-8")
-            learning_bytes = b"MSWYUSR1" + struct.pack("<III", 1, 1, zlib.crc32(learning_record)) + learning_record
             proposed = {
                 settings_root / "dictionary.custom": settings_bytes,
                 settings_root / "preferences.ini": b"\xff\xfe" + "Version=1\nFont=Microsoft YaHei UI\nFontSize=18\nPageSize=7\n".encode("utf-16le"),
-                settings_root / "learning.profile": learning_bytes,
+                settings_root / "learning.profile": legacy_learning_profile(),
             }
             assert all(not path.exists() for path in proposed), "Use a clean runner without existing user data"
             settings_root.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: MIT
+# 本项目根据六种日常情景独立撰写，每组五条。场景提示只说明目标词义，不输入解码器。
+# 冻结前仅与既有评测去重；禁止按本表调权、补词或筛选候选版本。重复用于定向修复前需另建验收集。
+# category / split / flags / input / expected / train / bucket / note
+收寄与售后	test	0	qianshou	签收		收寄与售后	快递已由本人接收
+收寄与售后	test	0	baoguo	包裹		收寄与售后	询问寄来的箱子
+收寄与售后	test	0	baoxiu	保修		收寄与售后	询问维修保障期限
+收寄与售后	test	0	shangmenqujian	上门取件		收寄与售后	预约快递员来家里
+收寄与售后	test	0	genggaishouhuodizhi	更改收货地址		收寄与售后	发货前换地址
+饮食与采购	test	0	shushi	熟食		饮食与采购	购买做好可直接吃的食物
+饮食与采购	test	0	shicai	食材		饮食与采购	列出做饭需要的东西
+饮食与采购	test	0	guomin	过敏		饮食与采购	向餐馆说明食物禁忌
+饮食与采购	test	0	qubingshaotang	去冰少糖		饮食与采购	填写饮品备注
+饮食与采购	test	0	dabaodaizou	打包带走		饮食与采购	要求餐馆外带
+家居与维修	test	0	shujia	书架		家居与维修	安放图书的家具
+家居与维修	test	0	chazuo	插座		家居与维修	墙面的电源接口
+家居与维修	test	0	loushui	漏水		家居与维修	告知邻居水管情况
+家居与维修	test	0	chongzhidianfei	充值电费		家居与维修	为预付费电表补余额
+家居与维修	test	0	genghuanlvxin	更换滤芯		家居与维修	净水器耗材到期
+看诊与照护	test	0	fuzhen	复诊		看诊与照护	按约再去看医生
+看诊与照护	test	0	tijian	体检		看诊与照护	预约定期健康检查
+看诊与照护	test	0	bingli	病历		看诊与照护	找出上次问诊记录
+看诊与照护	test	0	zaochenkongfu	早晨空腹		看诊与照护	提醒家人抽血前禁食
+看诊与照护	test	0	quyaochuangkou	取药窗口		看诊与照护	询问领药的地点
+日程与休闲	test	0	yanqi	延期		日程与休闲	告知约好的活动改期
+日程与休闲	test	0	changci	场次		日程与休闲	选择电影开演时间
+日程与休闲	test	0	nianjia	年假		日程与休闲	登记年底前应休的假期
+日程与休闲	test	0	zhoumoyouyue	周末有约		日程与休闲	回复朋友的邀约
+日程与休闲	test	0	quxiaoyuding	取消预订		日程与休闲	更改餐厅订位
+家庭与联络	test	0	koudai	口袋		家庭与联络	提醒衣服里装了钥匙
+家庭与联络	test	0	lianluo	联络		家庭与联络	保持联系
+家庭与联络	test	0	liuyan	留言		家庭与联络	给未接电话的朋友捎话
+家庭与联络	test	0	daojiale	到家了		家庭与联络	报平安
+家庭与联络	test	0	wandianhuidianhua	晚点回电话		家庭与联络	正在开会不方便接听

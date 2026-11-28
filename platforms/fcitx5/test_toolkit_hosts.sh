@@ -3,6 +3,7 @@
 # Called inside a private Xvfb and session bus, after a real Debian package upgrade.
 set -euo pipefail
 backend=${1:-x11}
+subscription=${2:-}
 case "$backend" in x11|wayland) ;; *) echo "usage: $0 [x11|wayland]" >&2; exit 2 ;; esac
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/chengyin-toolkit.XXXXXX")
 export XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data" XDG_CACHE_HOME="$work/cache" XDG_RUNTIME_DIR="$work/run"
@@ -95,6 +96,13 @@ for toolkit in GTK3 Qt5; do
     # separate configuration, vocabulary load and empty learning file.
     export XDG_CONFIG_HOME="$dir/config" XDG_DATA_HOME="$dir/data" XDG_CACHE_HOME="$dir/cache"
     mkdir -p "$XDG_CONFIG_HOME/fcitx5" "$XDG_DATA_HOME"
+    if [[ -n "$subscription" ]]; then
+        mkdir -p "$XDG_CACHE_HOME" "$XDG_DATA_HOME/fcitx5"
+        cp -R "$subscription/config/chengyin" "$XDG_CONFIG_HOME/"
+        cp -R "$subscription/cache/chengyin" "$XDG_CACHE_HOME/"
+        cp -R "$subscription/config/fcitx5/conf" "$XDG_CONFIG_HOME/fcitx5/"
+        cp -R "$subscription/data/fcitx5/chengyin" "$XDG_DATA_HOME/fcitx5/"
+    fi
     cp "$work/profile" "$XDG_CONFIG_HOME/fcitx5/profile"
     fcitx5 -D --disable=all --enable=dbus,dbusfrontend,xcb,keyboard,chengyin >"$dir/daemon.log" 2>&1 &
     daemon=$!
@@ -137,6 +145,26 @@ for toolkit in GTK3 Qt5; do
     wait_field preedit ''
     grep -F "$toolkit backend " "$dir/editor.log"
     echo "$toolkit ($backend) accepted a raw key, displayed preedit weixin and committed 微信 in its first composition"
+    if [[ -n "$subscription" ]]; then
+        # preview38 loads its bundled dictionary synchronously and the subscription
+        # on a worker. It exposes no ready signal for the second dictionary.
+        for attempt in 1 2 3; do
+            xdotool key Escape ctrl+a BackSpace
+            wait_field text ''
+            xdotool key --delay 60 t o u p i n g
+            wait_field preedit touping
+            xdotool key space
+            wait_field preedit ''
+            if wait_field text 投屏; then break; fi
+            if (( attempt == 3 )); then exit 1; fi
+        done
+        echo "$toolkit ($backend) committed 投屏 with the subscribed dictionary in public preview38"
+        xdotool key --delay 60 l a n j i n g b e n
+        wait_field preedit lanjingben
+        xdotool key space
+        wait_field text 投屏蓝鲸本
+        wait_field preedit ''
+    fi
     kill "$editor"
     wait "$editor" || true
     editor=
@@ -147,4 +175,8 @@ for toolkit in GTK3 Qt5; do
     fcitx5-remote -e
     wait "$daemon"
     daemon=
+    if [[ -n "$subscription" ]]; then
+        cmp "$subscription/data/fcitx5/chengyin/profile.bin" "$XDG_DATA_HOME/fcitx5/chengyin/profile.bin"
+        cmp "$subscription/config/fcitx5/conf/chengyin.conf" "$XDG_CONFIG_HOME/fcitx5/conf/chengyin.conf"
+    fi
 done
