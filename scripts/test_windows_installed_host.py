@@ -16,7 +16,7 @@ import time
 
 from upgrade_fixtures import PRIVATE_TSV, legacy_learning_profile
 
-def type_with_installed_profile(host: Path, dll: Path, updated_dictionary: bool) -> None:
+def type_with_installed_profile(host: Path, dll: Path, subscribed: bool, check_compounds: bool) -> None:
     # The stock Windows Server image has en-US only. Registering the COM TIP
     # does not itself add Chinese to the signed-in runner's enabled languages.
     # Scope the language and input-method preference to this disposable test.
@@ -38,6 +38,7 @@ try {
     foreach ($item in (Get-WinUserLanguageList)) { Write-Host ($item.LanguageTag + ' ' + ($item.InputMethodTips -join ', ')) }
     $options = @()
     if ($env:CHENGYIN_TEST_UPDATED -eq '1') { $options += '--updated-dictionary' }
+    if ($env:CHENGYIN_TEST_COMPOUNDS -eq '1') { $options += '--compounds' }
     & $env:CHENGYIN_TEST_HOST $env:CHENGYIN_TEST_DLL @options
     $result = $LASTEXITCODE
 } finally {
@@ -50,10 +51,11 @@ exit $result
 """
     subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", configure], check=True, timeout=120,
                    env={**os.environ, "CHENGYIN_TEST_HOST": str(host), "CHENGYIN_TEST_DLL": str(dll),
-                        "CHENGYIN_TEST_UPDATED": "1" if updated_dictionary else "0"})
+                        "CHENGYIN_TEST_UPDATED": "1" if subscribed else "0",
+                        "CHENGYIN_TEST_COMPOUNDS": "1" if check_compounds else "0"})
 
 
-def update_released_client(installed: Path, profile: Path, manifest_path: Path, protected: dict[Path, str]) -> None:
+def update_released_client(installed: Path, profile: Path, manifest_path: Path, protected: dict[Path, str]) -> int:
     manifest = json.loads(manifest_path.read_bytes())
     revision = manifest["revision"]
     if revision <= 2:
@@ -87,6 +89,7 @@ def update_released_client(installed: Path, profile: Path, manifest_path: Path, 
             raise RuntimeError(f"released client cached different bytes for {name}")
         protected[file] = metadata["sha256"]
     print(f"Released preview38 WinHTTP updater activated and verified official data r{revision}", flush=True)
+    return revision
 
 
 def deletion_paths(raw: bytes, report: bool = False) -> list[Path]:
@@ -232,6 +235,8 @@ def main() -> None:
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--published-dictionary", type=Path,
                         help="exercise the pinned public preview38 and an already released data manifest")
+    parser.add_argument("--check-compounds", action="store_true",
+                        help="check r4 segment selection with the candidate installer's bundled data")
     args = parser.parse_args()
     if os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
         parser.error("installation and keyboard input require a disposable GitHub-hosted Windows runner")
@@ -288,10 +293,11 @@ def main() -> None:
                     raise RuntimeError("provide a fresh build directory for the public-client check")
                 shutil.copyfile(installed / "chengyin_probe.exe", probe)
             run(probe, "--verify-files", installed, installed / "SHA256SUMS.txt")
+            revision = 0
             if args.published_dictionary:
-                update_released_client(installed, profile, args.published_dictionary, protected)
+                revision = update_released_client(installed, profile, args.published_dictionary, protected)
             type_with_installed_profile(build / "Release/windows_installed_host_test.exe", installed / "chengyin_tsf.dll",
-                                        bool(args.published_dictionary))
+                                        bool(args.published_dictionary), args.check_compounds or revision >= 4)
             if set(profile.iterdir()) != set(protected) or any(hashlib.sha256(p.read_bytes()).hexdigest() != h for p, h in protected.items()):
                 raise RuntimeError("the released client changed a protected fixture or produced an unexpected file")
             if args.published_dictionary:

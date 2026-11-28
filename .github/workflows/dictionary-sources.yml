@@ -14,6 +14,12 @@ on:
       - 'scripts/test_dictionary_coverage.py'
       - 'scripts/compare_dictionary_latency.py'
       - 'crates/ime-core/examples/quality_report.rs'
+      - 'crates/ime-core/tests/first_page_baseline.rs'
+      - 'crates/ime-core/tests/first_page_baseline/**'
+      - 'crates/ime-core/src/**'
+      - 'crates/ime-core/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'crates/ime-core/examples/latency_scenarios.rs'
       - 'scripts/dictionary_release.py'
       - 'scripts/test_arch_dictionary.sh'
@@ -40,10 +46,26 @@ jobs:
           baseline=()
           if [[ -n "$BASE_SHA" ]]; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
-            git show "$BASE_SHA:data/daily.mswydict" > "$RUNNER_TEMP/base.mswydict"
-            baseline=(--baseline-binary "$RUNNER_TEMP/base.mswydict")
+            base="$RUNNER_TEMP/coverage-base"
+            mkdir "$base"
+            git archive "$BASE_SHA" | tar -x -C "$base"
+            cargo build --release --locked --manifest-path "$base/Cargo.toml" --target-dir "$base/target" \
+              -p chengyin-core --example quality_report
+            baseline=(--baseline-binary "$base/data/daily.mswydict" --baseline-reporter "$base/target/release/examples/quality_report")
           fi
           python3 scripts/review_dictionary_coverage.py "${baseline[@]}" --output "$RUNNER_TEMP/coverage"
+      - name: Compare selectable first-page segments on the same decoder
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        timeout-minutes: 60
+        run: |
+          export CHENGYIN_BASE_DICTIONARY="$RUNNER_TEMP/coverage-base/data/daily.mswydict"
+          export CHENGYIN_REPORT_DIR="$RUNNER_TEMP/coverage"
+          if [[ -f "$CHENGYIN_BASE_DICTIONARY" ]] && ! cmp -s "$CHENGYIN_BASE_DICTIONARY" data/daily.mswydict; then
+            cargo test --release --locked -p chengyin-core --test first_page_baseline -- \
+              --ignored --exact selectable_segments::review_selectable_segments --nocapture
+            test -s "$CHENGYIN_REPORT_DIR/selectable-segment-summary.tsv"
+            test -s "$CHENGYIN_REPORT_DIR/selectable-segment-losses.tsv"
+          fi
       - name: Summarize the recall and ranking report
         if: ${{ !cancelled() }}
         run: |

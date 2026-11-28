@@ -16,6 +16,20 @@ fn page_words(s: &Session) -> Vec<String> {
         .collect()
 }
 
+fn first_page_segment(s: &Session, word: &str, consumed: usize) -> usize {
+    (0..s.candidate_count())
+        .find(|&i| {
+            s.candidate(i).unwrap().text == word && s.candidate_consumed(i) == Some(consumed)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{}: {word}/{consumed} missing from {:?}",
+                s.preedit(),
+                page_words(s)
+            )
+        })
+}
+
 #[test]
 fn current_payment_device_and_travel_terms_commit_the_full_input() {
     let dictionary =
@@ -100,6 +114,154 @@ fn modern_daily_words_are_visible_in_all_four_input_configurations() {
                     assert_eq!(s.candidate_consumed(0), Some(typed.len()));
                     press(&mut s, Key::Space);
                     assert_eq!(s.commit(), wanted);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn full_pinyin_offers_modern_phrases_and_composes_reusable_words() {
+    let d =
+        Arc::new(Dictionary::from_binary(include_bytes!("../../../data/daily.mswydict")).unwrap());
+    for incremental in [false, true] {
+        for flags in [0, fuzzy::OPTIONS_MASK] {
+            for (pinyin, expected, first, composed) in [
+                (
+                    "geng'gai'shou'huo'di'zhi",
+                    "更改收货地址",
+                    "更改收货地址",
+                    true,
+                ),
+                (
+                    "tian'xie'shou'huo'di'zhi",
+                    "填写收货地址",
+                    "填写收货地址",
+                    true,
+                ),
+                (
+                    "que'ren'shou'huo'di'zhi",
+                    "确认收货地址",
+                    "确认收货地址",
+                    true,
+                ),
+                ("chuang'kou'qu'yao", "窗口取药", "窗口取药", true),
+                ("qu'yao'chuang'kou", "取药窗口", "取药窗口", true),
+                ("qu'bing'shao'tang", "去冰少糖", "去冰少糖", true),
+                ("shang'men'qu'jian", "上门取件", "上门取件", false),
+                ("zhou'mo'you'yue", "周末有约", "周末有约", false),
+                ("you'yue", "有约", "优越", false),
+                ("shi'cai", "食材", "石材", false),
+            ] {
+                let compact = pinyin.replace('\'', "");
+                for typed in [compact.as_str(), pinyin] {
+                    let mut s = Session::new(Arc::clone(&d));
+                    assert!(s.configure_incremental(incremental) && s.configure_matching(flags));
+                    input(&mut s, typed);
+                    assert_eq!(
+                        s.candidate(0).unwrap().text,
+                        first,
+                        "{typed}/{incremental}/{flags}"
+                    );
+                    let row = first_page_segment(&s, expected, typed.len());
+                    if composed {
+                        assert_eq!(
+                            s.candidate(row).unwrap().frequency,
+                            0,
+                            "{typed} must compose existing words"
+                        );
+                    }
+                    press(&mut s, Key::Select(row));
+                    assert_eq!(s.commit(), expected);
+                    assert!(s.preedit().is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn select_an_exact_segment_after_typing_the_whole_phrase() {
+    let d =
+        Arc::new(Dictionary::from_binary(include_bytes!("../../../data/daily.mswydict")).unwrap());
+    for incremental in [false, true] {
+        for flags in [0, fuzzy::OPTIONS_MASK] {
+            for (leading, tail, prefix, suffix, suffix_rank) in [
+                ("genggai", "shouhuodizhi", "更改", "收货地址", Some(0)),
+                ("geng'gai'", "shou'huo'di'zhi", "更改", "收货地址", Some(0)),
+                // Context can promote 有约 after 周末. A fresh youyue session is
+                // checked separately above to preserve the usual reading 优越.
+                ("zhoumo", "youyue", "周末", "有约", None),
+            ] {
+                let raw = format!("{leading}{tail}");
+                let whole = format!("{prefix}{suffix}");
+                let mut s = Session::new(Arc::clone(&d));
+                assert!(s.configure(9, true, false));
+                assert!(s.configure_incremental(incremental) && s.configure_matching(flags));
+                input(&mut s, &raw);
+                let row = first_page_segment(&s, prefix, leading.len());
+                press(&mut s, Key::Select(row));
+                assert_eq!(s.profile().entry_count(), 0);
+                if incremental {
+                    assert_eq!((s.commit(), s.preedit()), (prefix, tail));
+                    assert_eq!(s.learning_key(), leading.trim_end_matches('\''));
+                } else {
+                    assert_eq!(s.commit(), "");
+                    assert_eq!(s.preedit(), format!("{prefix}{tail}"));
+                    assert!(s.learning_key().is_empty());
+                }
+                assert_eq!(s.learn_commit(), incremental);
+                assert!(!s.learn_commit());
+                let row = first_page_segment(&s, suffix, tail.len());
+                if let Some(expected) = suffix_rank {
+                    assert_eq!(row, expected);
+                }
+                press(&mut s, Key::Select(row));
+                assert!(s.preedit().is_empty());
+                if incremental {
+                    assert_eq!((s.commit(), s.learning_key()), (suffix, tail));
+                    assert_eq!(s.learning_phrase(), Some((raw.as_str(), whole.as_str())));
+                    assert_eq!(s.profile().entry_count(), 1);
+                } else {
+                    assert_eq!(
+                        (s.commit(), s.learning_key()),
+                        (whole.as_str(), raw.as_str())
+                    );
+                    assert_eq!(s.learning_phrase(), None);
+                    assert_eq!(s.profile().entry_count(), 0);
+                }
+                assert!(s.learn_commit());
+                assert!(!s.learn_commit());
+                assert_eq!(s.profile().entry_count(), if incremental { 3 } else { 1 });
+                assert!(!s.process(Key::Space, Modifiers::default()).handled);
+                assert!(s.commit().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn distant_partial_syllables_do_not_crowd_an_exact_place_name_off_the_first_page() {
+    let d =
+        Arc::new(Dictionary::from_binary(include_bytes!("../../../data/daily.mswydict")).unwrap());
+    // Four keystroke snapshots previously filled the page with expanded sentences
+    // and displaced the exact place name already fully spelled at the beginning.
+    for incremental in [false, true] {
+        for flags in [0, fuzzy::OPTIONS_MASK] {
+            for ending in ["y", "yund", "yundo", "yundon"] {
+                let tail = format!("yantangcungansunazhusheye{ending}");
+                let mut s = Session::new(Arc::clone(&d));
+                assert!(s.configure_incremental(incremental) && s.configure_matching(flags));
+                for c in format!("yibin{tail}").chars() {
+                    press(&mut s, Key::Character(c));
+                }
+                let row = first_page_segment(&s, "宜宾", 5);
+                press(&mut s, Key::Select(row));
+                if incremental {
+                    assert_eq!((s.commit(), s.preedit()), ("宜宾", tail.as_str()));
+                } else {
+                    assert_eq!(s.commit(), "");
+                    assert_eq!(s.preedit(), format!("宜宾{tail}"));
                 }
             }
         }

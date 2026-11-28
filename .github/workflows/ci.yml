@@ -96,7 +96,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $packageName = python scripts/version.py --print package-name --toolchain msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/test_windows_installed_host.py --package "build/packages/$packageName" --build-dir build/windows-msvc
+          python scripts/test_windows_installed_host.py --package "build/packages/$packageName" --build-dir build/windows-msvc --check-compounds
       - uses: actions/upload-artifact@v4
         with:
           name: chengyin-windows-x64-msvc-preview
@@ -153,6 +153,7 @@ jobs:
           test "$(dpkg-query -W -f='${Version}' fcitx5-chengyin)" = "$expected"
           cmp data/daily.tsv /usr/share/chengyin/daily.tsv
           sha256sum -c "$repo/personal.sha256"
+          export CHENGYIN_TEST_COMPOUNDS=1
           timeout 90 dbus-run-session -- xvfb-run -a bash platforms/fcitx5/test_toolkit_hosts.sh
           timeout 90 dbus-run-session -- xvfb-run -a bash platforms/fcitx5/test_toolkit_hosts.sh wayland
           sudo apt-get remove -y fcitx5-chengyin

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Offline checks for dictionary nominations and the separate holdout."""
 from collections import Counter
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -53,24 +55,34 @@ class CoverageTest(unittest.TestCase):
         self.assertFalse({"牛肉", "小米"}.intersection(row[2] for row in families))
 
     def test_frozen_samples_are_distinct_from_regression_inputs_and_targets(self):
-        self.assertEqual(audit.sha(audit.REGRESSION), "68717853a8a4e2b73f5c87d6e5768e154897e49d9b1c0b792dbf3cb23912d160")
-        self.assertEqual(audit.sha(audit.HOLDOUT), "9de23d0c53fdae0da8180a26ca602168d30e0804ff66fa7e9701c0ac7ede1de3")
-        v1 = audit.holdout_rows(audit.REGRESSION, audit.EVAL / "quality.tsv")
-        v2 = audit.holdout_rows(audit.HOLDOUT, audit.EVAL / "quality.tsv", audit.REGRESSION)
+        first, second, third = [path for path, _, _ in audit.CORPORA]
+        self.assertEqual(audit.sha(first), "68717853a8a4e2b73f5c87d6e5768e154897e49d9b1c0b792dbf3cb23912d160")
+        self.assertEqual(audit.sha(second), "9de23d0c53fdae0da8180a26ca602168d30e0804ff66fa7e9701c0ac7ede1de3")
+        self.assertEqual(audit.sha(third), "f5855f791416d2bf00d7000067dbdaa1cbdea938de7444215839aea05067abd0")
+        v1 = audit.holdout_rows(first, audit.EVAL / "quality.tsv")
+        v2 = audit.holdout_rows(second, audit.EVAL / "quality.tsv", first)
+        v3 = audit.holdout_rows(third, audit.EVAL / "quality.tsv", first, second)
         self.assertEqual(sorted(Counter(category for category, _, _ in v1).values()), [5] * 5)
         self.assertEqual(sorted(Counter(category for category, _, _ in v2).values()), [5] * 6)
+        self.assertEqual(sorted(Counter(category for category, _, _ in v3).values()), [6] * 8)
+        self.assertTrue(all(len(target) >= 2 for _, _, target in v3))
+        self.assertEqual(sorted(Counter((category, len(target) == 2) for category, _, target in v3).values()), [3] * 16)
         prefix_inputs = {r[0] for r in audit.rows(audit.EVAL / "prefix.tsv")}
         self.assertFalse(prefix_inputs.intersection(typed for _, typed, _ in v2))
 
     def test_rank_movements_remain_visible_when_aggregate_counts_cancel(self):
         corpus = self.write("inputs.tsv", ["fixture"])
-        args = SimpleNamespace(output=self.directory, reporter=None, binary=None, baseline_binary="old")
+        args = SimpleNamespace(output=self.directory, reporter="candidate reporter", binary="candidate dictionary",
+                               baseline_reporter="baseline reporter", baseline_binary="baseline dictionary")
         samples = [("甲", "ji", "记"), ("乙", "yi", "已"), ("丙", "du", "读")]
         old = {("ji", "记"): (1, "记"), ("yi", "已"): (2, "以"), ("du", "读"): (0, "度")}
         new = {("ji", "记"): (2, "即"), ("yi", "已"): (1, "已"), ("du", "读"): (0, "都")}
         report, changes = [], []
-        with patch.object(audit, "ranks", side_effect=[new, old, old, old]):
+        with patch.object(audit, "ranks", side_effect=[new, old, old, old]) as replay:
             declines = audit.report_sample(args, corpus, samples, "v2", "ranks.tsv", set(), report, changes)
+        self.assertEqual([(c.args[0], c.args[1], c.args[-1]) for c in replay.call_args_list],
+                         [(args.reporter, args.binary, False), (args.baseline_reporter, args.baseline_binary, False),
+                          (args.reporter, args.binary, True), (args.baseline_reporter, args.baseline_binary, True)])
         self.assertFalse(declines)
         self.assertEqual([row[:2] for row in changes], [("v2", "暂存")] * 3)
         self.assertEqual(changes[-1][-4:], ("", "", "度", "都"))
@@ -79,6 +91,9 @@ class CoverageTest(unittest.TestCase):
         bad["ji", "记"] = (0, "即")
         with patch.object(audit, "ranks", side_effect=[bad, old, old, old]):
             self.assertEqual(audit.report_sample(args, corpus, samples, "v1", "ranks.tsv", set(), [], []), ["v1 · 暂存"])
+        # An incremental-only loss in v3 must not be masked by the unchanged staged mode.
+        with patch.object(audit, "ranks", side_effect=[old, old, bad, old]):
+            self.assertEqual(audit.report_sample(args, corpus, samples, "v3", "ranks.tsv", set(), [], []), ["v3 · 增量"])
 
     def test_input_or_target_overlap_and_nonblind_setup_are_rejected(self):
         def row(typed, word, train=""):
@@ -91,6 +106,31 @@ class CoverageTest(unittest.TestCase):
                         [row("pingan", "平安", "record:pingan=>平安")]):
             with self.subTest(samples=samples), self.assertRaises(ValueError):
                 audit.holdout_rows(self.write("holdout.tsv", samples), baseline)
+
+    def test_each_corpus_and_mode_can_fail_the_final_gate(self):
+        self.write("quality.tsv", ["# empty historical fixture"])
+        terms = (("shijian", "时间"), ("zhuanhuan", "转换"), ("jinshimen", "金石门"))
+        corpora = [(self.write(f"v{i}.tsv", [f"组\ttest\t0\t{key}\t{word}\t\t组\tfixture"]),
+                    f"v{i}", f"ranks{i}.tsv") for i, (key, word) in enumerate(terms, start=1)]
+        vocabulary = self.write("vocabulary.tsv", ["shi'jian\t时间\t10"])
+        base = self.write("base.bin", ["fixture"])
+        candidate = self.write("new.bin", ["fixture"])
+        argv = ["audit", "--dictionary", str(vocabulary), "--binary", str(candidate),
+                "--baseline-binary", str(base), "--reporter", str(vocabulary), "--output", str(self.directory)]
+        for corpus, label, _ in corpora:
+            for mode, incremental in (("暂存", False), ("增量", True)):
+                def replay(_, binary, dataset, samples, inc):
+                    _, key, word = samples[0]
+                    failed = binary == candidate and dataset == corpus and inc == incremental
+                    return {(key, word): (0, "") if failed else (1, word)}
+                with self.subTest(label=label, mode=mode), patch.object(audit, "EVAL", self.directory), \
+                        patch.object(audit, "CORPORA", corpora), patch.object(audit.sys, "argv", argv), \
+                        patch.object(audit, "ranks", side_effect=replay), redirect_stdout(StringIO()):
+                    with self.assertRaisesRegex(SystemExit, f"{label} · {mode}$"):
+                        audit.main()
+                    changed = list(audit.rows(self.directory / "modern-rank-changes.tsv"))
+                    self.assertEqual(len(changed), 2)  # header plus the one affected corpus and mode
+                    self.assertEqual(changed[1][:2], [label, mode])
 
     def test_reporter_requires_one_rank_per_sample_including_misses(self):
         inputs = [("交通", "huancheng", "换乘"), ("设备", "duping", "读屏")]

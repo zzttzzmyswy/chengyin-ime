@@ -4,6 +4,12 @@
 set -euo pipefail
 backend=${1:-x11}
 subscription=${2:-}
+check_compounds=${CHENGYIN_TEST_COMPOUNDS:-0}
+if [[ -n "$subscription" ]]; then
+    read -r _ _ subscription_revision _ < "$subscription/config/chengyin/dictionary-subscription/state"
+    [[ "$subscription_revision" =~ ^[0-9]+$ ]]
+    if (( subscription_revision >= 4 )); then check_compounds=1; fi
+fi
 case "$backend" in x11|wayland) ;; *) echo "usage: $0 [x11|wayland]" >&2; exit 2 ;; esac
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/chengyin-toolkit.XXXXXX")
 export XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data" XDG_CACHE_HOME="$work/cache" XDG_RUNTIME_DIR="$work/run"
@@ -164,6 +170,19 @@ for toolkit in GTK3 Qt5; do
         xdotool key space
         wait_field text 投屏蓝鲸本
         wait_field preedit ''
+    fi
+    if [[ "$check_compounds" == 1 ]]; then
+        xdotool key Escape ctrl+a BackSpace
+        wait_field text ''
+        xdotool type --delay 60 genggaishouhuodizhi
+        wait_field preedit genggaishouhuodizhi
+        xdotool key 2
+        wait_field preedit 更改shouhuodizhi
+        wait_field text ''
+        xdotool key 1
+        wait_field text 更改收货地址
+        wait_field preedit ''
+        echo "$toolkit ($backend) selected 更改 mid-composition and committed 更改收货地址"
     fi
     kill "$editor"
     wait "$editor" || true
