@@ -1,0 +1,44 @@
+name: Arch package upgrade
+on:
+  pull_request:
+    paths: ['packaging/arch/**', 'scripts/test_arch_package.sh', '.github/workflows/arch.yml', 'version.json']
+  push:
+    branches: [main]
+    paths: ['packaging/arch/**', 'scripts/test_arch_package.sh', '.github/workflows/arch.yml', 'version.json']
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  preview-upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare the published preview37 recipe and candidate recipe
+        run: |
+          mkdir -p build/arch/{old,new,packages}
+          git show 7826a0386b62c0d9235bbf24285cc72387438693:packaging/arch/PKGBUILD > build/arch/old/PKGBUILD
+          cp packaging/arch/{PKGBUILD,README.arch} build/arch/new/
+      - name: Build both complete packages in Arch
+        run: |
+          docker run --rm --platform linux/amd64 -v "$PWD/build/arch:/recipes" archlinux:base-devel bash -euo pipefail -c '
+            pacman -Syu --noconfirm --needed rust cmake python glib2 dbus fcitx5 git
+            useradd --create-home builder
+            cp -a /recipes/{old,new} /home/builder/
+            chown -R builder:builder /home/builder/{old,new}
+            runuser -u builder -- bash -ec "cd /home/builder/old && makepkg --cleanbuild --nocheck --noconfirm"
+            runuser -u builder -- bash -ec "cd /home/builder/new && makepkg --cleanbuild --check --noconfirm"
+            cp /home/builder/old/fcitx5-chengyin-*.pkg.tar.zst /recipes/packages/old.pkg.tar.zst
+            cp /home/builder/new/fcitx5-chengyin-*.pkg.tar.zst /recipes/packages/
+          '
+      - name: Upgrade preview37 from a sync repository with pacman -Su
+        run: bash scripts/test_arch_package.sh build/arch/packages/old.pkg.tar.zst build/arch/packages/fcitx5-chengyin-*.pkg.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chengyin-arch-x86_64
+          path: build/arch/packages/fcitx5-chengyin-*.pkg.tar.zst
+          if-no-files-found: error

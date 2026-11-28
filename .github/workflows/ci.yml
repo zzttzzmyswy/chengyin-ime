@@ -112,6 +112,29 @@ jobs:
           curl --fail --location --retry 3 https://github.com/zzttzzmyswy/chengyin-ime/releases/download/v0.1.0-preview37/fcitx5-chengyin_0.1.0-1_amd64.deb -o "$RUNNER_TEMP/preview37.deb"
           echo "589b211e638edf7164c7b17d066245fa737a6e605f93c44916e8e59b435426b1  $RUNNER_TEMP/preview37.deb" | sha256sum -c
           fakeroot python3 scripts/test_deb.py --require-full-lexicon --from-package "$RUNNER_TEMP/preview37.deb" build/packages/*.deb
+      - name: Resolve the real preview upgrade through APT on the isolated runner
+        run: |
+          set -euo pipefail
+          # Use normal dependency resolution and allow APT to choose the new version.
+          repo=$(mktemp -d)
+          chmod 755 "$repo"
+          cp build/packages/*.deb "$repo/"
+          (cd "$repo" && dpkg-scanpackages . /dev/null > Packages)
+          echo "deb [trusted=yes] file:$repo ./" > "$repo/local.list"
+          apt_options=(-o "Dir::Etc::sourcelist=$repo/local.list" -o Dir::Etc::sourceparts=-)
+          sudo apt-get install -y "$RUNNER_TEMP/preview37.deb"
+          mkdir -p "$HOME/.config/fcitx5/conf" "$HOME/.local/share/fcitx5/chengyin"
+          echo 'DictionaryPath=/tmp/chengyin-private.tsv' > "$HOME/.config/fcitx5/conf/chengyin.conf"
+          echo 'fixture learning history' > "$HOME/.local/share/fcitx5/chengyin/profile.bin"
+          sha256sum "$HOME/.config/fcitx5/conf/chengyin.conf" "$HOME/.local/share/fcitx5/chengyin/profile.bin" > "$repo/personal.sha256"
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --only-upgrade fcitx5-chengyin
+          expected=$(python3 scripts/version.py --print deb-version)
+          test "$(dpkg-query -W -f='${Version}' fcitx5-chengyin)" = "$expected"
+          cmp data/daily.tsv /usr/share/chengyin/daily.tsv
+          sha256sum -c "$repo/personal.sha256"
+          sudo apt-get remove -y fcitx5-chengyin
+          sha256sum -c "$repo/personal.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: chengyin-ubuntu-24.04-amd64-preview

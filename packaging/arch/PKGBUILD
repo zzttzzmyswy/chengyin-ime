@@ -1,7 +1,7 @@
 # Maintainer: zzttzz
 # Native x86_64 Fcitx 5 package for the Chengyin full-pinyin input method (PREVIEW).
 #
-# Built from the tagged source archive, never a binary drop: makepkg rebuilds
+# Built from an immutable source archive: makepkg rebuilds
 # the module from source. The full lexicon ships with the package, and the module
 # compiles its installed location in as the default, so a new user gets the full
 # vocabulary without configuring a path.
@@ -32,15 +32,15 @@ depends=('fcitx5' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'cmake' 'python' 'glib2')
 checkdepends=('dbus')
 options=('!debug')
-# Source is the release tag, so what is built is exactly what was published as
-# v${pkgver/.preview/-preview}. The tag archive is reproducible: repeated downloads
-# were byte-identical, so the checksum is verifiable rather than a one-off capture.
-_tag="v${pkgver/.preview/-preview}"
-source=("$pkgname-$pkgver.tar.gz::https://github.com/zzttzzmyswy/chengyin-ime/archive/refs/tags/$_tag.tar.gz")
-sha256sums=('55ff3721e92f62325ff8eed6ef90be5e0b550ed6a0a162404ea110b9388ed3b0')
+# Pin the reviewed preview38 candidate even before its release tag exists.
+# README.arch is part of this outer recipe and is shipped with the PKGBUILD.
+_commit=564e1ef5de04f731f02c5fdcd6e40ae5685197c3
+source=("$pkgname-$_commit.tar.gz::$url/archive/$_commit.tar.gz" 'README.arch')
+sha256sums=('58e4e1e56c77684855384f15331ddf68ee9f6ee4d0cd88a522de8b9dd0c83503'
+            '47a10e038f6cb998c69d4e4d601d88be5b6762fcf2dca18e039181bffe9d1c17')
 
 prepare() {
-  cd "$srcdir/chengyin-ime-${_tag#v}"
+  cd "$srcdir/chengyin-ime-$_commit"
   # pkgver is derived from the repository's single version source, never typed
   # here as a second copy. Re-derive it from the fetched tree and refuse to
   # proceed if the two disagree, so a stale pkgver cannot ship a mislabelled
@@ -54,7 +54,7 @@ prepare() {
 }
 
 build() {
-  cd "$srcdir/chengyin-ime-${_tag#v}"
+  cd "$srcdir/chengyin-ime-$_commit"
   # The workspace has no external crates; --locked proves Cargo.lock is honoured
   # and the build never reaches the network.
   cargo build --release -p chengyin-ffi --locked
@@ -68,7 +68,7 @@ build() {
 }
 
 check() {
-  cd "$srcdir/chengyin-ime-${_tag#v}"
+  cd "$srcdir/chengyin-ime-$_commit"
   # Rebuild with tests and run them against the same sources makepkg packaged.
   cmake -S platforms/fcitx5 -B build/fcitx5-test \
     -DCMAKE_BUILD_TYPE=Release \
@@ -80,11 +80,11 @@ check() {
 }
 
 package() {
-  cd "$srcdir/chengyin-ime-${_tag#v}"
+  cd "$srcdir/chengyin-ime-$_commit"
   DESTDIR="$pkgdir" cmake --install build/fcitx5
   # Package-owned documentation: the lexicon's own provenance record already
   # landed with the data, so only the module's readme and the code license remain.
-  install -Dm644 packaging/arch/README.arch "$pkgdir/usr/share/doc/$pkgname/README.arch"
+  install -Dm644 "$srcdir/README.arch" "$pkgdir/usr/share/doc/$pkgname/README.arch"
   # Arch requires the licence texts that carry a copyright holder (MIT) under
   # /usr/share/licenses/<pkgname>/; GPL and Apache-2.0 are common licences and need
   # no copy, but the Apache text is kept next to the others since it ships anyway.
