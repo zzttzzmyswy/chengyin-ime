@@ -193,6 +193,7 @@ for toolkit in GTK3 Qt5; do
         xdotool key 1
         wait_field text 单独清洗
         wait_field preedit ''
+        echo "$toolkit ($backend) committed 单独清洗 from continuous pinyin"
     fi
     if [[ "${CHENGYIN_TEST_CONTEXT:-0}" == 1 ]] || (( subscription_revision >= 5 )); then
         xdotool key Escape ctrl+a BackSpace
@@ -204,6 +205,7 @@ for toolkit in GTK3 Qt5; do
         xdotool key 1
         wait_field text 还书日期
         wait_field preedit ''
+        echo "$toolkit ($backend) selected 还书 and committed 还书日期 after rematching riqi"
     fi
     kill "$editor"
     wait "$editor" || true
