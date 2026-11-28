@@ -2,6 +2,8 @@
 
 ## preview38 · 官方词库 r2 与桌面学习修复
 
+Windows x64 单文件 EXE、Ubuntu 和 Arch 软件包已从通过检查的主分支提交 `b03a1f1d` 发布。Windows EXE 的 SHA-256 为 `fde6feaa2b8bd6a5e055b7e4917798c00a98dab03503a0319eddba424f9aa5b9`。Windows WinHTTP 更新器和 Linux 订阅器均已用隔离的旧修订，通过公开网络取得并验证独立发布的 r2。Windows 新会话输入 `weixin` 后首选并上屏“微信”。合并后的首次每周词源任务也已实跑，四个词源均无内容变化，生成了覆盖率报告。[程序下载](https://github.com/zzttzzmyswy/chengyin-ime/releases/tag/v0.1.0-preview38) · [官方词库 r2](https://github.com/zzttzzmyswy/chengyin-ime/releases/tag/dictionary-r2) · [主分支检查](https://github.com/zzttzzmyswy/chengyin-ime/actions/runs/46107559108) · [词源巡检](https://github.com/zzttzzmyswy/chengyin-ime/actions/runs/46107569399)
+
 - 已安装的 Fcitx 包在首个输入上下文开放前加载官方基础快照，修复首次 `weixin` 误走演示库并得到“我eixin”预编辑的问题。隔离 Ubuntu 24.04.4 已验证 GTK3、Qt5 的 X11 编辑框和 Weston 13 下的原生 Wayland 编辑框。输入由真实按键送达，两端均断言预编辑和最终正文。Wayland 本次覆盖工具包输入法模块，桌面合成器原生输入协议、候选定位和物理缩放仍待实测。
 - Linux 提供显式启用的用户级订阅。直接下载发行包的用户可运行 `chengyin-dictionary enable` 开通每日更新。独立系统包同版优先，订阅版可先退到前一个已验证版本，再退到系统包；用户的词库和学习档案各自保留。含订阅的 Alpine 原生套件通过 11/11 项。
 
