@@ -233,7 +233,7 @@ python3 scripts/package_deb.py
 fakeroot python3 scripts/test_deb.py --require-full-lexicon build/packages/*.deb
 ```
 
-支持原生 Debian amd64/arm64 的打包路径；arm64 尚未实机验证。脚本从实际 ELF 链接关系生成运行依赖，缺少依赖元数据时停止。默认输出到 `build/packages`，已有同名文件不会覆盖。新构建的 Debian 版本由 `version.json` 派生（例如 `0.1.0-2~preview38`）并可用 `python3 scripts/version.py --print deb-version` 查看；旧发布资产不变。默认维护者地址是开发占位值，正式分发前应通过 `--maintainer 'Name <real-address>'` 配置真实维护者。
+支持原生 Debian amd64/arm64 的打包路径；arm64 尚未实机验证。脚本从实际 ELF 链接关系生成运行依赖，缺少依赖元数据时停止。默认输出到 `build/packages`，已有同名文件不会覆盖。新构建的 Debian 版本由 `version.json` 派生（例如 `0.1.0-2~preview39`）并可用 `python3 scripts/version.py --print deb-version` 查看；旧发布资产不变。默认维护者地址是开发占位值，正式分发前应通过 `--maintainer 'Name <real-address>'` 配置真实维护者。
 
 历史开发包：`build/packages/fcitx5-chengyin_0.1.0-1_amd64.deb`，基于 **Debian 13 amd64 / Fcitx 5.1.12**。该包早于本轮共享核心更新；本轮重建和回归了模块，没有覆盖历史包。依赖至少 libc6 2.39、Fcitx Core/Config/Utils 5.1.12、libstdc++6 13.1；不是面向任意 Debian/Ubuntu 版本的通用包。
 
@@ -247,14 +247,14 @@ fakeroot python3 scripts/test_deb.py --require-full-lexicon build/packages/*.deb
 
 ```sh
 (cd packaging/arch && makepkg)
-bash scripts/test_arch_package.sh /path/to/preview37.pkg.tar.zst packaging/arch/fcitx5-chengyin-0.1.0.preview38-1-x86_64.pkg.tar.zst
+bash scripts/test_arch_package.sh /path/to/preview38.pkg.tar.zst packaging/arch/fcitx5-chengyin-0.1.0.preview39-1-x86_64.pkg.tar.zst
 ```
 
 `pkgver` 由 `scripts/version.py --print arch-pkgver` 派生（上游 tag 的连字符是 pkgver/pkgrel 分隔符，不能在 pkgver 里出现），`prepare()` 会重新推导并拒绝与 `version.json` 不一致的值。`makepkg` 的 `check()` 会用同一份源码跑模块自身的 CTest。
 
 包默认完整词库：`CHENGYIN_PACKAGED_DATA=ON` 同时安装 `daily.tsv` 与许可、并把安装路径编译为默认值，新用户无需填路径。安装说明（`sudo pacman -U`、配置工具添加、卸载、许可与已知限制）见 `packaging/arch/README.arch`，随包装到 `/usr/share/doc/fcitx5-chengyin/`。
 
-`test_arch_package.sh` 需要可运行 Linux 容器的 Docker。它在全新 Arch 容器里创建临时同步仓库，安装旧包，再发布候选包并执行无包名的 `pacman -Su`。pacman 从正式镜像解析运行依赖。测试检查升级后的版本、词库字节和文件归属，随后验证重装、卸载及合成个人词库和配置保留。CI 使用 preview37 已发布的配方重建第一个参数中的旧包。
+`test_arch_package.sh` 需要可运行 Linux 容器的 Docker。它在全新 Arch 容器里创建临时同步仓库，安装旧包，再发布候选包并执行无包名的 `pacman -Su`。pacman 从正式镜像解析运行依赖。测试检查升级后的版本、词库字节和文件归属，随后验证重装、卸载及合成个人词库和配置保留。CI 使用 preview38 已发布的配方重建第一个参数中的旧包。
 
 ## 原型行为
 

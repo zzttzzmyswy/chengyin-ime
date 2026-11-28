@@ -1,6 +1,8 @@
 # 官方基础词库
 
-已发布的 preview38 安装包内置 r2，可直接订阅 [r4](https://github.com/zzttzzmyswy/chengyin-ime/releases/tag/dictionary-r4)。r4 有 184,223 个词条。空白学习档案输入 `genggaishouhuodizhi` 首选“更改收货地址”，可先选“更改”再选余串；`weixin` 和 `touping` 仍首选“微信”和“投屏”。[现代常用词及权重](../data/modern.tsv)
+preview39 内置 [r5](https://github.com/zzttzzmyswy/chengyin-ime/releases/tag/dictionary-r5)，共 184,235 条。preview38 也可独立订阅 r5，直接取得“借书证”“节拍器”等词以及“还书日期”等组合。程序更新到 preview39 后，还能利用前后文优先给出“单独清洗”“考试座位”等同音组合。[逐项对照](DICTIONARY_COVERAGE.md#preview39-与-r5-的长输入)
+
+上一批 preview38 安装包内置 r2，曾独立订阅 [r4](https://github.com/zzttzzmyswy/chengyin-ime/releases/tag/dictionary-r4)。r4 有 184,223 个词条。空白学习档案输入 `genggaishouhuodizhi` 首选“更改收货地址”，可先选“更改”再选余串；`weixin` 和 `touping` 仍首选“微信”和“投屏”。[现代常用词及权重](../data/modern.tsv)
 
 ## Windows
 

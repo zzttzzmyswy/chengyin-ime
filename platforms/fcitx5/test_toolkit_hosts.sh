@@ -5,6 +5,7 @@ set -euo pipefail
 backend=${1:-x11}
 subscription=${2:-}
 check_compounds=${CHENGYIN_TEST_COMPOUNDS:-0}
+subscription_revision=0
 if [[ -n "$subscription" ]]; then
     read -r _ _ subscription_revision _ < "$subscription/config/chengyin/dictionary-subscription/state"
     [[ "$subscription_revision" =~ ^[0-9]+$ ]]
@@ -183,6 +184,26 @@ for toolkit in GTK3 Qt5; do
         wait_field text 更改收货地址
         wait_field preedit ''
         echo "$toolkit ($backend) selected 更改 mid-composition and committed 更改收货地址"
+    fi
+    if [[ "${CHENGYIN_TEST_CONTEXT:-0}" == 1 ]]; then
+        xdotool key Escape ctrl+a BackSpace
+        wait_field text ''
+        xdotool type --delay 60 danduqingxi
+        wait_field preedit danduqingxi
+        xdotool key 1
+        wait_field text 单独清洗
+        wait_field preedit ''
+    fi
+    if [[ "${CHENGYIN_TEST_CONTEXT:-0}" == 1 ]] || (( subscription_revision >= 5 )); then
+        xdotool key Escape ctrl+a BackSpace
+        wait_field text ''
+        xdotool type --delay 60 huanshuriqi
+        wait_field preedit huanshuriqi
+        xdotool key 2
+        wait_field preedit 还书riqi
+        xdotool key 1
+        wait_field text 还书日期
+        wait_field preedit ''
     fi
     kill "$editor"
     wait "$editor" || true

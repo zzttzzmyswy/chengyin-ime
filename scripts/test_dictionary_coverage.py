@@ -55,10 +55,16 @@ class CoverageTest(unittest.TestCase):
         self.assertFalse({"牛肉", "小米"}.intersection(row[2] for row in families))
 
     def test_frozen_samples_are_distinct_from_regression_inputs_and_targets(self):
-        first, second, third = [path for path, _, _ in audit.CORPORA]
+        first, second, third, fourth = [path for path, _, _ in audit.CORPORA]
         self.assertEqual(audit.sha(first), "68717853a8a4e2b73f5c87d6e5768e154897e49d9b1c0b792dbf3cb23912d160")
         self.assertEqual(audit.sha(second), "9de23d0c53fdae0da8180a26ca602168d30e0804ff66fa7e9701c0ac7ede1de3")
         self.assertEqual(audit.sha(third), "f5855f791416d2bf00d7000067dbdaa1cbdea938de7444215839aea05067abd0")
+        self.assertEqual(audit.sha(fourth), "87e0d5e390eccae18f1f2b555aeb8283e5b97cd82f8c0b7f60b6d8b2102e9d1e")
+        v4 = audit.holdout_rows(fourth, audit.EVAL / "quality.tsv", first, second, third)
+        self.assertEqual(Counter((category, len(target) == 2) for category, _, target in v4),
+                         {(category, short): count for category in {r[0] for r in v4}
+                          for short, count in ((True, 2), (False, 4))})
+        self.assertEqual(len(v4), 48)
         v1 = audit.holdout_rows(first, audit.EVAL / "quality.tsv")
         v2 = audit.holdout_rows(second, audit.EVAL / "quality.tsv", first)
         v3 = audit.holdout_rows(third, audit.EVAL / "quality.tsv", first, second)
@@ -68,7 +74,7 @@ class CoverageTest(unittest.TestCase):
         self.assertTrue(all(len(target) >= 2 for _, _, target in v3))
         self.assertEqual(sorted(Counter((category, len(target) == 2) for category, _, target in v3).values()), [3] * 16)
         prefix_inputs = {r[0] for r in audit.rows(audit.EVAL / "prefix.tsv")}
-        self.assertFalse(prefix_inputs.intersection(typed for _, typed, _ in v2))
+        self.assertFalse(prefix_inputs.intersection(typed for _, typed, _ in v2 + v4))
 
     def test_rank_movements_remain_visible_when_aggregate_counts_cancel(self):
         corpus = self.write("inputs.tsv", ["fixture"])
@@ -109,7 +115,7 @@ class CoverageTest(unittest.TestCase):
 
     def test_each_corpus_and_mode_can_fail_the_final_gate(self):
         self.write("quality.tsv", ["# empty historical fixture"])
-        terms = (("shijian", "时间"), ("zhuanhuan", "转换"), ("jinshimen", "金石门"))
+        terms = (("shijian", "时间"), ("zhuanhuan", "转换"), ("jinshimen", "金石门"), ("shui", "水"))
         corpora = [(self.write(f"v{i}.tsv", [f"组\ttest\t0\t{key}\t{word}\t\t组\tfixture"]),
                     f"v{i}", f"ranks{i}.tsv") for i, (key, word) in enumerate(terms, start=1)]
         vocabulary = self.write("vocabulary.tsv", ["shi'jian\t时间\t10"])

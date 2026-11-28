@@ -16,7 +16,7 @@ import time
 
 from upgrade_fixtures import PRIVATE_TSV, legacy_learning_profile
 
-def type_with_installed_profile(host: Path, dll: Path, subscribed: bool, check_compounds: bool) -> None:
+def type_with_installed_profile(host: Path, dll: Path, revision: int, check_compounds: bool) -> None:
     # The stock Windows Server image has en-US only. Registering the COM TIP
     # does not itself add Chinese to the signed-in runner's enabled languages.
     # Scope the language and input-method preference to this disposable test.
@@ -39,6 +39,8 @@ try {
     $options = @()
     if ($env:CHENGYIN_TEST_UPDATED -eq '1') { $options += '--updated-dictionary' }
     if ($env:CHENGYIN_TEST_COMPOUNDS -eq '1') { $options += '--compounds' }
+    if ($env:CHENGYIN_TEST_LIBRARY_TERMS -eq '1') { $options += '--library-terms' }
+    if ($env:CHENGYIN_TEST_CONTEXT -eq '1') { $options += '--context' }
     & $env:CHENGYIN_TEST_HOST $env:CHENGYIN_TEST_DLL @options
     $result = $LASTEXITCODE
 } finally {
@@ -51,8 +53,10 @@ exit $result
 """
     subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", configure], check=True, timeout=120,
                    env={**os.environ, "CHENGYIN_TEST_HOST": str(host), "CHENGYIN_TEST_DLL": str(dll),
-                        "CHENGYIN_TEST_UPDATED": "1" if subscribed else "0",
-                        "CHENGYIN_TEST_COMPOUNDS": "1" if check_compounds else "0"})
+                        "CHENGYIN_TEST_CONTEXT": "1" if check_compounds else "0",
+                        "CHENGYIN_TEST_LIBRARY_TERMS": "1" if check_compounds or revision >= 5 else "0",
+                        "CHENGYIN_TEST_UPDATED": "1" if revision else "0",
+                        "CHENGYIN_TEST_COMPOUNDS": "1" if check_compounds or revision >= 4 else "0"})
 
 
 def update_released_client(installed: Path, profile: Path, manifest_path: Path, protected: dict[Path, str]) -> int:
@@ -236,7 +240,7 @@ def main() -> None:
     parser.add_argument("--published-dictionary", type=Path,
                         help="exercise the pinned public preview38 and an already released data manifest")
     parser.add_argument("--check-compounds", action="store_true",
-                        help="check r4 segment selection with the candidate installer's bundled data")
+                        help="check segment selection and contextual ranking with the candidate installer's bundled data")
     args = parser.parse_args()
     if os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
         parser.error("installation and keyboard input require a disposable GitHub-hosted Windows runner")
@@ -297,7 +301,7 @@ def main() -> None:
             if args.published_dictionary:
                 revision = update_released_client(installed, profile, args.published_dictionary, protected)
             type_with_installed_profile(build / "Release/windows_installed_host_test.exe", installed / "chengyin_tsf.dll",
-                                        bool(args.published_dictionary), args.check_compounds or revision >= 4)
+                                        revision, args.check_compounds and not args.published_dictionary)
             if set(profile.iterdir()) != set(protected) or any(hashlib.sha256(p.read_bytes()).hexdigest() != h for p, h in protected.items()):
                 raise RuntimeError("the released client changed a protected fixture or produced an unexpected file")
             if args.published_dictionary:

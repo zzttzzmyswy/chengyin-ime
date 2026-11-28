@@ -14,7 +14,7 @@
 # Before publishing stable, require vercmp(stable, highest published preview) > 0
 # (e.g. a higher base version, or a retained epoch on the same base).
 pkgname=fcitx5-chengyin
-pkgver=0.1.0.preview38
+pkgver=0.1.0.preview39
 pkgrel=1
 pkgdesc="Chengyin IME (preview) - Fcitx 5 full-pinyin input method with a bundled lexicon"
 arch=('x86_64')
@@ -36,7 +36,7 @@ options=('!debug')
 _commit=72c03d951e4d405030a800d0fff83fd96295a6fa
 source=("$pkgname-$_commit.tar.gz::$url/archive/$_commit.tar.gz" 'README.arch')
 sha256sums=('d9eaec40e16b58f9423c995c358bd1c08366fdbfe2db03f1f76e3b9fc8f38f04'
-            '47a10e038f6cb998c69d4e4d601d88be5b6762fcf2dca18e039181bffe9d1c17')
+            'c5fa816da5b4fa349a78cfe311934577529811e34fc42ab5387ef7c1d562ed66')
 
 prepare() {
   cd "$srcdir/chengyin-ime-$_commit"
