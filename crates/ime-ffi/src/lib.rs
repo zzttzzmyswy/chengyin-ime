@@ -230,7 +230,7 @@ pub unsafe extern "C" fn chengyin_profile_merge_sync(
     length: usize,
 ) -> i32 {
     guard(|| {
-        if profile.is_null() || sync.is_null() || (length > 0 && data.is_null()) {
+        if profile.is_null() || sync.is_null() || data.is_null() || length > MAX_SYNC_BYTES {
             return INVALID;
         }
         // SAFETY: caller grants exclusive access to both handles and readable bounded bytes.
@@ -286,7 +286,7 @@ pub unsafe extern "C" fn chengyin_sync_new_binary(
     data: *const u8,
     length: usize,
 ) -> *mut ChengyinSync {
-    if length > MAX_SYNC_BYTES || (length > 0 && data.is_null()) {
+    if length > MAX_SYNC_BYTES || data.is_null() {
         return ptr::null_mut();
     }
     catch_unwind(|| {

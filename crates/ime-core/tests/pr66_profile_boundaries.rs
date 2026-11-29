@@ -49,6 +49,41 @@ fn exchange(a: &mut Device, b: &mut Device) {
     b.receive(&left);
 }
 
+#[test]
+fn a_replica_with_no_local_learning_can_forward_a_clear() {
+    let (mut author, mut relay, mut original) = (Device::new(1), Device::new(2), Device::new(3));
+    original.select("nihao", "你好");
+    author.receive(&original.envelope());
+    author.sync.clear(&mut author.profile);
+    relay.receive(&author.envelope());
+    relay.restart();
+    original.receive(&relay.envelope());
+    assert_eq!(original.count("nihao", "你好"), 0);
+    assert_eq!(original.sync.generation(), author.sync.generation());
+}
+
+#[test]
+fn full_peer_table_refuses_only_new_identities_and_survives_restart() {
+    let mut local = Device::new(0);
+    for id in 1..=64 {
+        local.receive(&Device::new(id).envelope());
+    }
+    local.restart();
+    let before = (local.profile.to_binary(), local.sync.encode());
+    let new_peer = Device::new(65).envelope();
+    assert_eq!(
+        local.sync.merge(&mut local.profile, &new_peer),
+        Err(SyncError::Full)
+    );
+    assert_eq!(local.profile.to_binary(), before.0);
+    assert_eq!(local.sync.encode(), before.1);
+    let mut known = Device::new(64);
+    known.select("nihao", "你好");
+    local.receive(&known.envelope());
+    local.restart();
+    assert_eq!(local.count("nihao", "你好"), 1);
+}
+
 /// Two clean installs sync while both are empty, restart, and only then each confirm the same
 /// word once and twice. The empty exchange is what makes them a synced pair, so the two
 /// confirmations are attributed and sum to three; forgetting it collapsed them into an initial

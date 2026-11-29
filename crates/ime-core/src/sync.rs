@@ -191,6 +191,8 @@ pub const MAX_SYNC_BYTES: usize = MAX_PROFILE_BYTES + 64 * 1024;
 /// At most this many devices may be attributed in one row before the metadata would grow
 /// without bound. A desktop, a phone, a tablet and a repaired install are nowhere near it.
 pub const MAX_CONTRIBUTORS: usize = 16;
+/// Maximum number of remote identities that one local metadata file can restore.
+const MAX_PEERS: usize = 64;
 /// The longest spelling a row identity can hold, restated so decoding cannot drift from
 /// the profile's own limit.
 pub const MAX_SYNC_KEY_BYTES: usize = 63;
@@ -199,7 +201,7 @@ pub const MAX_SYNC_TEXT_BYTES: usize = 256;
 /// The sync metadata file's own magic, deliberately different from the envelope's so the two
 /// cannot be confused for one another on disk.
 const STATE_MAGIC: &[u8; 8] = b"MSWYSYN0";
-/// Metadata header: magic, version, reserved, CRC-32, device, clear mark, peers flag, generation,
+/// Metadata header: magic, version, reserved, CRC-32, device, clear mark, peer count, generation,
 /// row count, coverage record count.
 const STATE_HEADER: usize = 52;
 /// Envelope header: `magic(8) version(2) reserved(2) device(16) cleared_at(4) clock(4) rows(4)
@@ -350,8 +352,7 @@ pub enum SyncError {
     /// many rows or contributors, a zero total, a total below its own base, an invalid
     /// key/text pair, a clear mark after the clock, or unsorted/duplicated `(key, text)`.
     Invalid,
-    /// Folding this envelope in would exceed [`MAX_PROFILE_RECORDS`]. Refused whole so a
-    /// peer cannot evict the local user's rows.
+    /// Folding this envelope in would exceed the row or peer capacity.
     Full,
 }
 
@@ -1115,15 +1116,16 @@ impl SyncState {
         if !peer.device.is_usable() || peer.clock < peer.cleared_at {
             return Err(SyncError::Invalid);
         }
-        if peer.rows.is_empty() && peer.clock == 0 && peer.cleared_at == 0 {
-            // A device that has never learnt anything: nothing to fold in. It is *not*
-            // nothing to learn about it, though. Two fresh installs meet exactly here, and
-            // if that meeting were forgotten the pair would stay in the initial-import case
-            // forever: the next word both of them confirm would be read as shared history
-            // and one side's confirmation would vanish. Remembering the peer is what turns
-            // the pair into a synced set, so the word both confirm afterwards is attributed
-            // and sums. That is the whole fix, and it is why this branch falls through to
-            // the bookkeeping below instead of returning early.
+        if self.peers.len() >= MAX_PEERS && !self.peers.contains(&peer.device) {
+            return Err(SyncError::Full);
+        }
+        // Two fresh installs still need to remember their first exchange. A device with
+        // no local history can also relay another device's clear; fold that normally.
+        if peer.clock == 0
+            && peer.generation == 0
+            && peer.rows.is_empty()
+            && peer.cleared.is_empty()
+        {
             self.peers.insert(peer.device);
             return Ok(outcome);
         }
@@ -1373,7 +1375,7 @@ impl SyncState {
         // A peer *count*, walked as that many 16-byte identities below. The bound keeps one
         // damaged header from asking for an unbounded read; it is far above any real device set.
         let peers = word(bytes, 36) as usize;
-        if peers > 64 {
+        if peers > MAX_PEERS {
             return None;
         }
         state.generation = word(bytes, 40);
@@ -1384,11 +1386,10 @@ impl SyncState {
         }
         let mut at = STATE_HEADER;
         for _ in 0..peers {
-            let peer = read_device(bytes, at);
-            if !peer.is_usable() {
+            let peer = read_device(bytes.get(at..at + 16)?, 0);
+            if !peer.is_usable() || peer == device || !state.peers.insert(peer) {
                 return None;
             }
-            state.peers.insert(peer);
             at += 16;
         }
         for _ in 0..rows {
