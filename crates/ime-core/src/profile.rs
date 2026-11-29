@@ -171,7 +171,9 @@ pub(crate) fn chinese(text: &str) -> bool {
             .chars()
             .all(|c| matches!(c as u32, 0x3400..=0x9fff | 0x20000..=0x3134f))
 }
-fn valid(key: &str, text: &str) -> bool {
+/// A learned row's identity: the `(key, text)` pair the loader keeps unique and
+/// sorted.
+pub(crate) fn valid(key: &str, text: &str) -> bool {
     !key.is_empty()
         && key.len() <= MAX_INPUT_BYTES
         && crate::dictionary::valid_input(key)
@@ -180,7 +182,27 @@ fn valid(key: &str, text: &str) -> bool {
         && text.len() <= MAX_TEXT_BYTES
         && chinese(text)
 }
+/// What a sync peer reports about one `(key, text)` row, as a plain snapshot of
+/// the counter state rather than a stream of events. Both numbers are dated in
+/// the *source* device's own event clock, so they are never comparable with this
+/// device's `sequence`; see `crate::sync`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RowState {
+    pub count: u32,
+    pub hits: u16,
+    pub trials: u16,
+    pub epoch: u32,
+}
 impl Preference {
+    pub(crate) fn state(&self, sequence: u32) -> RowState {
+        let (hits, trials) = self.recent(sequence);
+        RowState {
+            count: self.count,
+            hits,
+            trials,
+            epoch: sequence / 256,
+        }
+    }
     fn recent(&self, sequence: u32) -> (u16, u16) {
         let shift = (sequence / 256).saturating_sub(self.epoch).min(16);
         (
@@ -241,6 +263,152 @@ impl Profile {
     pub fn entry_count(&self) -> usize {
         self.rows.len()
     }
+    /// This device's event clock: how many confirmations this profile has ever
+    /// seen. Row `sequence` values and every epoch derived from them are meaningless
+    /// outside this device; only differences within one profile order events.
+    pub fn event_clock(&self) -> u32 {
+        self.sequence
+    }
+    /// Advance the event clock one tick without training anything. A merge uses it
+    /// so imported rows have a "now" to be dated against even on a profile that has
+    /// never been typed into. False at the counter's ceiling, where `record` has its
+    /// own renumbering path.
+    pub(crate) fn advance_clock(&mut self) -> bool {
+        if self.sequence == u32::MAX {
+            return false;
+        }
+        self.sequence += 1;
+        true
+    }
+    /// Every row as `(key, text, state-at-now, row sequence)`, in the profile's own
+    /// `(key, text)` order. Sync exports this; nothing else walks the rows directly.
+    pub(crate) fn row_states(&self) -> impl Iterator<Item = (&str, &str, RowState, u32)> {
+        let sequence = self.sequence;
+        self.rows.iter().map(move |r| {
+            (
+                r.key.as_ref(),
+                r.text.as_ref(),
+                r.state(sequence),
+                r.sequence,
+            )
+        })
+    }
+    /// One row's lifetime count and its recent evidence `(hits, trials)`, decayed to
+    /// the current event clock, plus the epoch that evidence was measured in.
+    /// `None` when the profile does not hold the pair.
+    ///
+    /// Read-only access for sync workers and for tests that need to assert on
+    /// counters rather than on the candidate page a profile happens to produce.
+    pub fn row_state(&self, key: &str, text: &str) -> Option<(u32, u16, u16, u32)> {
+        let at = self
+            .rows
+            .partition_point(|r| (r.key.as_ref(), r.text.as_ref()) < (key, text));
+        self.rows
+            .get(at)
+            .filter(|r| (r.key.as_ref(), r.text.as_ref()) == (key, text))
+            .map(|r| {
+                let state = r.state(self.sequence);
+                (state.count, state.hits, state.trials, state.epoch)
+            })
+    }
+    /// Insert a row this profile has never seen, dated as an event at `sequence` in
+    /// this device's own clock. Returns false for an invalid identifier, a row that
+    /// is already present, or a full profile, so a caller sees "new" exactly once.
+    ///
+    /// The bounds checked here are the loader's own invariants (`hits <= trials`,
+    /// `epoch <= sequence / 256`, `count > 0`): a merge that respected them on the
+    /// way in cannot produce bytes `from_binary` would refuse on the way out.
+    pub(crate) fn insert_row(
+        &mut self,
+        key: &str,
+        text: &str,
+        state: RowState,
+        sequence: u32,
+    ) -> bool {
+        if state.count == 0
+            || state.hits > state.trials
+            || sequence == 0
+            || sequence > self.sequence
+            || state.epoch > sequence / 256
+            || !valid(key, text)
+            || key != key.to_ascii_lowercase()
+            || self.rows.len() >= MAX_PROFILE_RECORDS
+        {
+            return false;
+        }
+        let at = self
+            .rows
+            .partition_point(|r| (r.key.as_ref(), r.text.as_ref()) < (key, text));
+        if self
+            .rows
+            .get(at)
+            .is_some_and(|r| (r.key.as_ref(), r.text.as_ref()) == (key, text))
+        {
+            return false;
+        }
+        self.rows.insert(
+            at,
+            Preference {
+                pinyin: crate::syllables::profile_spelling(key).into(),
+                key: key.into(),
+                text: text.into(),
+                count: state.count,
+                sequence,
+                hits: state.hits,
+                trials: state.trials,
+                epoch: state.epoch,
+            },
+        );
+        true
+    }
+    /// Overwrite one existing row's counters. `sequence` is deliberately not
+    /// settable: it records when *this* device last saw the selection, and a peer's
+    /// evidence says nothing about that. Returns false for an absent row or a state
+    /// the loader would not accept.
+    pub(crate) fn set_row_state(&mut self, key: &str, text: &str, state: RowState) -> bool {
+        if state.count == 0 || state.hits > state.trials || state.epoch > self.sequence / 256 {
+            return false;
+        }
+        let at = self
+            .rows
+            .partition_point(|r| (r.key.as_ref(), r.text.as_ref()) < (key, text));
+        let Some(row) = self
+            .rows
+            .get_mut(at)
+            .filter(|r| (r.key.as_ref(), r.text.as_ref()) == (key, text))
+        else {
+            return false;
+        };
+        row.count = state.count;
+        row.hits = state.hits;
+        row.trials = state.trials;
+        row.epoch = state.epoch;
+        true
+    }
+    /// The row capacity pressure discards first: the lowest smoothed recent hit
+    /// rate, then the least recently touched, then the least confirmed. One rule for
+    /// every caller, so a full profile behaves the same however the pressure arose.
+    fn eviction_candidate(&self) -> usize {
+        self.rows
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let (ah, at) = a.recent(self.sequence);
+                let (bh, bt) = b.recent(self.sequence);
+                ((u64::from(ah) + 1) * (u64::from(bt) + 2))
+                    .cmp(&((u64::from(bh) + 1) * (u64::from(at) + 2)))
+                    .then(a.sequence.cmp(&b.sequence))
+                    .then(a.count.cmp(&b.count))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+    /// Empty the profile in place, as the hosts' "clear learning" already does.
+    /// The event clock deliberately keeps climbing: a stale peer envelope must never
+    /// look newer than the clear that removed it.
+    pub(crate) fn clear_rows(&mut self) {
+        self.rows.clear();
+    }
     pub fn record(&mut self, spelling: &str, text: &str) -> bool {
         let key: String = spelling.to_ascii_lowercase();
         if !valid(&key, text) {
@@ -271,21 +439,7 @@ impl Profile {
             }
             Err(_) => {
                 if self.rows.len() == MAX_PROFILE_RECORDS {
-                    let i = self
-                        .rows
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| {
-                            let (ah, at) = a.recent(self.sequence);
-                            let (bh, bt) = b.recent(self.sequence);
-                            // Smoothed recent hit rate; recency only breaks ties.
-                            ((u64::from(ah) + 1) * (u64::from(bt) + 2))
-                                .cmp(&((u64::from(bh) + 1) * (u64::from(at) + 2)))
-                                .then(a.sequence.cmp(&b.sequence))
-                                .then(a.count.cmp(&b.count))
-                        })
-                        .unwrap()
-                        .0;
+                    let i = self.eviction_candidate();
                     self.rows.remove(i);
                 }
                 let i = self.rows.partition_point(|r| {
