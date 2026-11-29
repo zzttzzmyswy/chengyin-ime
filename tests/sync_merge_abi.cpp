@@ -140,6 +140,81 @@ int main() {
     assert(chengyin_profile_count(a) <= 1);
     assert(chengyin_profile_clear_sync(nullptr, sync_a) == CHENGYIN_INVALID);
 
+    // The reconnect half of the contract: a clear issued while offline is completed later by
+    // reading the remote, and the two new entry points must behave like the rest of the ABI —
+    // exclusive handles, nothing changed on a refusal, and a no-op before any clear.
+    auto *fresh = chengyin_profile_new(nullptr, 0);
+    auto *fresh_sync = chengyin_sync_new(a_id);
+    assert(fresh && fresh_sync);
+    const auto fresh_before = profile_bytes(fresh);
+    // No clear has happened yet, so completing one is a harmless no-op.
+    assert(chengyin_profile_complete_clear_sync(fresh, fresh_sync, b_out.data(), b_out.size()) == 0);
+    assert(profile_bytes(fresh) == fresh_before);
+    // A refusal changes nothing: corrupt bytes and null handles are both rejected.
+    std::vector<uint8_t> bad(b_out.begin(), b_out.end() - 1);
+    assert(chengyin_profile_complete_clear_sync(fresh, fresh_sync, bad.data(), bad.size()) ==
+           CHENGYIN_INVALID);
+    assert(chengyin_profile_clear_covering_sync(fresh, fresh_sync, bad.data(), bad.size()) ==
+           CHENGYIN_INVALID);
+    assert(chengyin_profile_complete_clear_sync(nullptr, fresh_sync, b_out.data(), b_out.size()) ==
+           CHENGYIN_INVALID);
+    assert(profile_bytes(fresh) == fresh_before);
+
+    // `unpublished_rows` reports rather than mutates, and refuses a missing handle.
+    const int unpublished = chengyin_sync_unpublished_rows(fresh, fresh_sync);
+    assert(unpublished >= 0);
+    assert(profile_bytes(fresh) == fresh_before);
+    assert(chengyin_sync_unpublished_rows(nullptr, fresh_sync) == CHENGYIN_INVALID);
+    assert(chengyin_sync_unpublished_rows(fresh, nullptr) == CHENGYIN_INVALID);
+
+    // A covering clear with length 0 is exactly the plain clear.
+    assert(chengyin_profile_clear_covering_sync(fresh, fresh_sync, nullptr, 0) == 0);
+    assert(chengyin_profile_count(fresh) == 0);
+    // And completing it afterwards over a peer envelope is accepted and leaves the profile empty
+    // of anything the peer published before the clear.
+    assert(chengyin_profile_complete_clear_sync(fresh, fresh_sync, b_out.data(), b_out.size()) == 0);
+
+    chengyin_profile_free(fresh);
+    chengyin_sync_free(fresh_sync);
+
+    // A desktop-shaped round trip, entirely through the ABI: A clears while it cannot read the
+    // remote, learns a new word while still offline, then completes the clear on reconnect. The
+    // cleared word must be gone on both sides and the offline word must survive on both — the
+    // exact contract the desktop adapter is built on.
+    {
+        auto *da = chengyin_sync_new(a_id), *db = chengyin_sync_new(b_id);
+        auto *pa = chengyin_profile_new(nullptr, 0), *pb = chengyin_profile_new(nullptr, 0);
+        assert(da && db && pa && pb);
+        record(pb, "shi", "是", 1);
+        auto pb_out = export_sync(pb, db);
+        assert(chengyin_profile_merge_sync(pa, da, pb_out.data(), pb_out.size()) >= 0);
+        auto pa_out = export_sync(pa, da);
+        assert(chengyin_profile_merge_sync(pb, db, pa_out.data(), pa_out.size()) >= 0);
+        assert(chengyin_profile_count(pa) == 1 && chengyin_profile_count(pb) == 1);
+
+        // Offline clear, then a word learned while still offline.
+        assert(chengyin_profile_clear_sync(pa, da) == 0);
+        assert(chengyin_profile_count(pa) == 0);
+        record(pa, "nihao", "你好", 1);
+
+        // Reconnect: read the remote, complete the same clear, then exchange.
+        const auto remote = export_sync(pb, db);
+        assert(chengyin_profile_complete_clear_sync(pa, da, remote.data(), remote.size()) == 0);
+        auto a_now = export_sync(pa, da);
+        assert(chengyin_profile_merge_sync(pb, db, a_now.data(), a_now.size()) >= 0);
+        auto b_now = export_sync(pb, db);
+        assert(chengyin_profile_merge_sync(pa, da, b_now.data(), b_now.size()) >= 0);
+
+        // Exactly one row each: the cleared word is gone, the offline word survived and spread.
+        assert(chengyin_profile_count(pa) == 1);
+        assert(chengyin_profile_count(pb) == 1);
+
+        chengyin_profile_free(pa);
+        chengyin_profile_free(pb);
+        chengyin_sync_free(da);
+        chengyin_sync_free(db);
+    }
+
     chengyin_profile_free(a);
     chengyin_profile_free(b);
     chengyin_sync_free(sync_a);

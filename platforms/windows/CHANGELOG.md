@@ -1,5 +1,11 @@
 # 发行说明
 
+## 0.1.0-preview41
+
+- 跨设备合并的清除改为按「贡献」而非「整行」记账：一次清除只抹掉它覆盖的那些确认，清除之后本机重新学习或另一台设备离线新增的确认都保留。断网清除可在重连后补齐，重复投递同一次清除是无操作。
+- C ABI 按 v1 追加 `chengyin_profile_clear_covering_sync`、`chengyin_profile_complete_clear_sync`、`chengyin_sync_unpublished_rows`，供桌面端在同一次清除中覆盖远端已发布而本机未下载的记录，并在重连时补齐。
+- `MSWYUSR1`/`MSWYUSR2` 格式与旧档案恢复行为不变，输入与排序路径未改动。
+
 ## 0.1.0-preview40
 
 - 共享核心新增学习档案的跨设备合并（`docs/PROFILE_SYNC.md`）：两台离线设备交换字节后保留各自的确认，重复、乱序与重启重放都收敛到同一份档案。C ABI 按 v1 追加导出/合并/清除接口与独立的同步元数据。

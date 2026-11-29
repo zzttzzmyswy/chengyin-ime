@@ -671,6 +671,23 @@ impl SyncState {
             .collect::<BTreeSet<_>>()
             .len()
     }
+    /// How many profile rows this device holds that no peer has been told about: rows with at
+    /// least one confirmation of this device's own that has never appeared in an envelope.
+    ///
+    /// A transport reads this before treating a clear as complete. Such a row is the learner's own
+    /// work — a word learned while offline, or after the clear — and is outside the clear's scope,
+    /// so it must be uploaded rather than assumed covered.
+    pub fn unpublished_rows(&self, profile: &Profile) -> usize {
+        profile
+            .row_states()
+            .filter(|(key, text, _, _)| {
+                let id = (key.to_string(), text.to_string());
+                let own = self.own_lifetime(profile, &id);
+                let published = self.covered_of(&id, self.device);
+                own > published
+            })
+            .count()
+    }
     /// Whether a clear has named this row, so its shared base is gone and its figures are measured
     /// against the boundary alone.
     fn is_cleared(&self, id: &RowId) -> bool {

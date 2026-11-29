@@ -299,7 +299,7 @@ pub unsafe extern "C" fn chengyin_sync_new_binary(
     .unwrap_or(ptr::null_mut())
 }
 
-/// Empties a profile and replaces its attribution with a clear floor. Run it on the settings
+/// Empties a profile and replaces its attribution with a clear boundary. Run it on the settings
 /// thread: it allocates and must not interleave with an input context's own mutation.
 #[no_mangle]
 pub unsafe extern "C" fn chengyin_profile_clear_sync(
@@ -314,6 +314,96 @@ pub unsafe extern "C" fn chengyin_profile_clear_sync(
         let (profile, sync) = unsafe { (&mut *profile, &mut *sync) };
         sync.0.clear(Arc::make_mut(&mut profile.0));
         0
+    })
+}
+
+/// Empties a profile and makes the same clear cover `length` bytes of an envelope the remote
+/// already publishes. The desktop uses this instead of the plain clear when it can read the
+/// remote at the moment of clearing, so one clear reaches records this device never downloaded.
+///
+/// The bytes are a whole `MSWYSYN1` envelope, exactly what `chengyin_profile_export_sync`
+/// produced on the peer: a caller does not build rows by hand, it passes the file it fetched.
+/// A refusal (corrupt bytes, wrong format) returns CHENGYIN_INVALID and changes nothing.
+#[no_mangle]
+pub unsafe extern "C" fn chengyin_profile_clear_covering_sync(
+    profile: *mut ChengyinProfile,
+    sync: *mut ChengyinSync,
+    data: *const u8,
+    length: usize,
+) -> i32 {
+    guard(|| {
+        if profile.is_null() || sync.is_null() || (length > 0 && data.is_null()) {
+            return INVALID;
+        }
+        // SAFETY: caller grants exclusive access to both handles and readable bounded bytes.
+        let (profile, sync) = unsafe { (&mut *profile, &mut *sync) };
+        let rows = if length == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: caller provides initialized readable bytes for length.
+            let bytes = unsafe { std::slice::from_raw_parts(data, length) };
+            let Ok(peer) = chengyin_core::SyncExport::decode(bytes) else {
+                return INVALID;
+            };
+            peer.rows
+        };
+        sync.0.clear_covering(Arc::make_mut(&mut profile.0), &rows);
+        0
+    })
+}
+
+/// Completes a clear that is still pending by widening it over `length` bytes of a remote
+/// envelope read after the clear happened. Returns 0, or CHENGYIN_INVALID.
+///
+/// This is the reconnect half of the contract: a device that cleared while offline calls this
+/// once it can read the remote again, so a clear issued before the remote content was visible
+/// still reaches it. It only ever widens the boundary, so a transport may retry it freely after
+/// a lost acknowledgement; and it never touches this device's own contributions, which is what
+/// preserves a word learned *after* the clear. A no-op when no clear has happened.
+#[no_mangle]
+pub unsafe extern "C" fn chengyin_profile_complete_clear_sync(
+    profile: *mut ChengyinProfile,
+    sync: *mut ChengyinSync,
+    data: *const u8,
+    length: usize,
+) -> i32 {
+    guard(|| {
+        if profile.is_null() || sync.is_null() || (length > 0 && data.is_null()) {
+            return INVALID;
+        }
+        // SAFETY: caller grants exclusive access to both handles and readable bounded bytes.
+        let (profile, sync) = unsafe { (&mut *profile, &mut *sync) };
+        let rows = if length == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: caller provides initialized readable bytes for length.
+            let bytes = unsafe { std::slice::from_raw_parts(data, length) };
+            let Ok(peer) = chengyin_core::SyncExport::decode(bytes) else {
+                return INVALID;
+            };
+            peer.rows
+        };
+        sync.0.extend_clear(Arc::make_mut(&mut profile.0), &rows);
+        0
+    })
+}
+
+/// How many profile rows this device has never told a peer about, or CHENGYIN_INVALID.
+///
+/// A transport reads this before treating a clear as complete: anything un-uploaded here is this
+/// device's own work and is outside the clear's scope.
+#[no_mangle]
+pub unsafe extern "C" fn chengyin_sync_unpublished_rows(
+    profile: *const ChengyinProfile,
+    sync: *const ChengyinSync,
+) -> i32 {
+    guard(|| {
+        // SAFETY: live immutable handles.
+        let (Some(profile), Some(sync)) = (unsafe { profile.as_ref() }, unsafe { sync.as_ref() })
+        else {
+            return INVALID;
+        };
+        sync.0.unpublished_rows(&profile.0) as i32
     })
 }
 

@@ -129,8 +129,30 @@ int32_t chengyin_profile_export_sync(const ChengyinProfile *, const ChengyinSync
 int32_t chengyin_profile_merge_sync(ChengyinProfile *, ChengyinSync *,
                                     const uint8_t *data, size_t length);
 /* Empties the profile and records a clear boundary that a peer's pre-existing content cannot
- * cross. Settings thread only. Returns 0 or CHENGYIN_INVALID. */
+ * cross. Settings thread only. Returns 0 or CHENGYIN_INVALID.
+ *
+ * With sync enabled, one clear removes the same learning everywhere it has reached. A desktop
+ * that can read the remote at this moment should call the covering form below instead, so the
+ * clear also reaches records this device never downloaded. */
 int32_t chengyin_profile_clear_sync(ChengyinProfile *, ChengyinSync *);
+/* Same clear, also covering everything in `data` — a whole MSWYSYN1 envelope as fetched from a
+ * peer (pass what chengyin_profile_export_sync produced there; callers never build rows). With
+ * `length` 0 this is identical to chengyin_profile_clear_sync. Corrupt or wrong-format bytes
+ * return CHENGYIN_INVALID and change nothing. Settings thread only. */
+int32_t chengyin_profile_clear_covering_sync(ChengyinProfile *, ChengyinSync *,
+                                             const uint8_t *data, size_t length);
+/* Completes a clear still pending, by widening it over a remote envelope read *after* the clear.
+ * A device that cleared while offline calls this once it can read the remote again; this is how
+ * a clear issued before the remote content was visible still reaches it. Only ever widens the
+ * boundary, so a transport may retry it after a lost acknowledgement; it never touches this
+ * device's own contributions, which is what preserves a word learned after the clear. A no-op
+ * when no clear has happened. Returns 0 or CHENGYIN_INVALID. Settings thread only. */
+int32_t chengyin_profile_complete_clear_sync(ChengyinProfile *, ChengyinSync *,
+                                             const uint8_t *data, size_t length);
+/* Profile rows this device has never told a peer about, or CHENGYIN_INVALID. A transport reads
+ * this before treating a clear as complete: un-uploaded rows are this device's own work and lie
+ * outside the clear's scope. */
+int32_t chengyin_sync_unpublished_rows(const ChengyinProfile *, const ChengyinSync *);
 /* Idle session only; BUSY leaves state unchanged. */
 int32_t chengyin_session_set_profile(ChengyinSession *, const ChengyinProfile *);
 /* Owned immutable snapshot; allocates a handle, free with profile_free. */

@@ -158,6 +158,23 @@ count = base + Σ_device (lifetime[device] - covered[device])
 `lifetime` 高于 `covered` 的部分，会在下一次交换时作为该设备的贡献传给对端。
 
 **仍存的边界**：从不读取远端的传输层无法点名它没见过的记录，那条记录只能由对端在收到清除时删除。
+
+### 桌面端经 C ABI 的同一套操作
+
+核心的三个入口在 ABI v1 里各有一个只追加的对应项，桌面端不要把 `SyncRow` 拼出来，而是把**取回的整份
+信封**传进去（就是 `chengyin_profile_export_sync` 在对端产出的那些字节）：
+
+| C ABI | 对应核心 | 调用时机 |
+| --- | --- | --- |
+| `chengyin_profile_clear_sync` | `clear` | 断网清除，本机立即生效 |
+| `chengyin_profile_clear_covering_sync` | `clear_covering` | 清除当时已能读到远端：一次清除就覆盖远端已发布的记录 |
+| `chengyin_profile_complete_clear_sync` | `extend_clear` | 断网清除后**重连**时补齐同一次清除；重试安全 |
+| `chengyin_sync_unpublished_rows` | `unpublished_rows` | 判断本机是否还有没上传的独立学习 |
+
+`length == 0` 时两个带信封的入口分别退化为 `clear` 与空补齐。字节损坏或格式不符返回
+`CHENGYIN_INVALID` 且**不改动任何状态**；三者都只在设置/后台线程调用（会分配，且不得与输入上下文的
+改动交错）。`tests/sync_merge_abi.cpp` 用纯 ABI 跑通完整桌面时序：A 断网清除、离线学新词、重连补齐、再交换，
+最后两端都只剩那个新词。
 这是协议可证明的下限，不是实现缺陷。
 
 ## 同步元数据（`MSWYSYN0`）
