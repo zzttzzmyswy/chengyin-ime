@@ -381,7 +381,7 @@ int main() {
             CHECK(client.retried());
             // The counter is the round's, not the last request's: two challenge round trips per
             // request plus the retry all count.
-            CHECK(client.attempts() == 2);
+            CHECK(client.attempts() == 2u);
         }
     }
 
