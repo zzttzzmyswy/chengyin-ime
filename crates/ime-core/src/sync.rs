@@ -52,11 +52,10 @@
 //! rather than papered over, so it is one explicit, pinned case:
 //!
 //! * **Initial import** — this device holds a row and the peer's envelope carries no
-//!   base for it. The shared part is unknowable, so the larger of the two totals becomes
+//!   base for it. The shared part is unknowable, so the smaller of the two totals becomes
 //!   the row's base, recorded identically by both sides. The result never inflates (a
 //!   habit both devices share is not counted twice) and converges, because both compare
-//!   the same pair of totals and keep the same winner. The cost: the smaller side's extra
-//!   pre-sync confirmations are folded into the base instead of being counted.
+//!   the same pair of totals and keep the same winner.
 //! * **After that first exchange** — exact accounting. Both sides hold the same base, so
 //!   every later confirmation is attributed to its device and deduplicated for good. The
 //!   3 → 6 example above is this case, which is why it needs one completed sync before
@@ -86,35 +85,79 @@
 //!   exceed [`MAX_PROFILE_RECORDS`] is refused whole, so a peer cannot evict the local
 //!   user's rows. A local confirmation still evicts by the profile's own rule.
 //!
-//! # Deletion, clear, and their causal boundary
+//! # Clear: a replicated boundary on *contributions*, not on rows
 //!
-//! There are no per-row tombstones. Both ways a row disappears today — capacity eviction
-//! and the quality floor — are local *derived* state recomputed from the same rules on
-//! every device, so a merge reinstates a row whose evidence a peer still holds. That is
-//! the current, pinned behaviour.
+//! There are no per-row tombstones. The two ways a row disappears on its own — capacity
+//! eviction and the quality floor — are local *derived* state recomputed from the same
+//! rules on every device, so a merge reinstates a row whose evidence a peer still holds.
+//! That is the current, pinned behaviour.
 //!
-//! "Clear learning" is a real causal boundary and is handled without trusting wall-clock
-//! time. [`SyncState::clear`] empties the profile, forgets the whole split, and stamps
-//! this device's own event clock as the clear mark. An envelope whose content predates
-//! that mark is then discarded whole, so an upload already in flight when the user
-//! cleared cannot resurrect what was cleared. A confirmation made *after* the clear is
-//! admitted normally.
+//! "Clear learning" is a real causal boundary, and the confirmed product rule is that with
+//! sync on, **one clear removes the same learning everywhere it has reached** — including
+//! records another device uploaded that the clearing device never downloaded. It is handled
+//! without trusting wall-clock time, and — the correction this revision makes — without
+//! treating a row as all-or-nothing.
 //!
-//! The residual boundary, stated rather than hidden: a peer that has not yet seen this
-//! device's clear mark reports everything it holds, and the counters cannot say which of
-//! those rows the user cleared here and which are genuinely new. Such an envelope is
-//! therefore admitted in full. Closing that needs a peer-visible tombstone or a
-//! generation handshake across devices, which is the clear-scope product decision the
-//! card leaves open; the state transitions here are what that decision will build on, and
-//! the tests pin them independently of any UI.
+//! Deleting a whole row on receipt was the defect: it also deleted confirmations the clear
+//! never covered. Three cases prove it, and each has a test in `pr66_clear_lifecycle`:
+//!
+//! 1. A word both devices already share, which B confirms again while offline. A's clear
+//!    covered the *shared* confirmation, not B's new one, yet the whole-row deletion took
+//!    both.
+//! 2. A word B re-learns after receiving the clear. Re-delivering the same clear (the
+//!    transport is allowed to retry) deleted the re-learned confirmation.
+//! 3. A word learned while offline, after the clear, when the clearing device reconnects and
+//!    finally names the records it had never downloaded.
+//!
+//! So the boundary is recorded per **source device**, as an amount:
+//!
+//! ```text
+//! surviving[device] = max(0, lifetime[device] - covered[device])
+//! ```
+//!
+//! `lifetime` is everything that device has ever confirmed for the row; `covered` is how
+//! much of it the clear removed. A clear raises `covered` and never lowers `lifetime`, so a
+//! confirmation made after it simply sits above the line and survives, on the re-learning
+//! device, on the clearing device, and on any third replica. Because both numbers belong to
+//! one device, no two clocks are ever compared, and because `covered` only rises, applying
+//! the same clear twice is a no-op.
+//!
+//! A clear is identified by a replicated `generation`, which a peer may only raise. An
+//! envelope from an older generation is a delayed snapshot and is discarded whole, so
+//! replaying a pre-clear upload resurrects nothing.
+//!
+//! ## The transport's half of the contract
+//!
+//! A record the clearing device never downloaded cannot be named by the clear it issues,
+//! because that device does not know it exists. Two calls cover that:
+//!
+//! * [`SyncState::clear_covering`] — a clear that already knows what the remote publishes
+//!   (`clear(profile)` is the same call with an empty list).
+//! * [`SyncState::extend_clear`] — the **reconnect** half: after an offline clear, once the
+//!   transport can finally read the remote, it passes what is published there and the same
+//!   clear's boundary is widened to name those records. It deliberately does not touch this
+//!   device's own contribution, so work confirmed between the clear and the reconnect — the
+//!   card's third case — survives.
+//!
+//! Both halves persist through the sync metadata, and a device that fails between them
+//! re-runs `extend_clear` on the next round: the boundary is idempotent, so the pending
+//! clear is completed rather than lost.
+//!
+//! The residual boundary, stated rather than hidden: a transport that never reads the remote
+//! cannot name what it never saw, so a record another device published and this one has
+//! never downloaded is removed by that other device applying the clear, not by the clearer.
 use crate::profile::{valid, RowState};
 use crate::{Profile, MAX_PROFILE_BYTES, MAX_PROFILE_RECORDS};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Wire identifier of the envelope this build writes.
 pub const SYNC_MAGIC: &[u8; 8] = b"MSWYSYN1";
 /// The only envelope version this build accepts or produces.
-pub const SYNC_VERSION: u16 = 1;
+///
+/// Raised to 2 when the clear boundary became a per-source amount: a version-1 tombstone
+/// carries a single `through` figure and would be misread as a device list, so the two
+/// layouts must not share a version number.
+pub const SYNC_VERSION: u16 = 2;
 /// A peer's envelope is bounded like a profile plus its per-row metadata, so one hostile
 /// or truncated file cannot exhaust memory.
 pub const MAX_SYNC_BYTES: usize = MAX_PROFILE_BYTES + 64 * 1024;
@@ -129,18 +172,20 @@ pub const MAX_SYNC_TEXT_BYTES: usize = 256;
 /// The sync metadata file's own magic, deliberately different from the envelope's so the two
 /// cannot be confused for one another on disk.
 const STATE_MAGIC: &[u8; 8] = b"MSWYSYN0";
-/// Metadata header: magic, version, reserved, CRC-32, device, clear mark, row count, reserved.
+/// Metadata header: magic, version, reserved, CRC-32, device, clear mark, peers flag, generation,
+/// row count, coverage record count.
 const STATE_HEADER: usize = 52;
-/// Envelope header: `magic(8) version(2) reserved(2) device(16) cleared(4) clock(4) rows(4)
-/// generation(4) tombstones(4) reserved(4) crc32(4)`, then the tombstones, then the rows, then
+/// Envelope header: `magic(8) version(2) reserved(2) device(16) cleared_at(4) clock(4) rows(4)
+/// generation(4) coverage(4) reserved(4) crc32(4)`, then the coverage records, then the rows, then
 /// the CRC-32 of everything from [`HEADER`] on.
 const HEADER: usize = 56;
 const CRC_AT: usize = 52;
-/// Row record: key length, text length, hits, trials, contributor count, reserved.
+/// Row record: key length, text length, hits, trials, contributor count, generation.
 const ROW_HEADER: usize = 12;
 /// Envelope contributor record: device id, the base that device knew, its own total.
 const CONTRIBUTOR: usize = 24;
-/// Metadata contributor record: device id and one number (a delta or a floor).
+/// Metadata contributor record: device id and one number (a surviving contribution or an amount
+/// a clear covered).
 const STATE_CONTRIBUTOR: usize = 20;
 
 /// A row's identity: the `(key, text)` pair the loader keeps unique and sorted.
@@ -189,7 +234,9 @@ impl DeviceId {
 /// Reporting `(base, total)` rather than a bare delta is what makes the merge derivable
 /// from the bytes alone: a device that has never seen the row can adopt the same split,
 /// and a device that has can tell whether a peer's number is new mass or the base both
-/// already hold.
+/// already hold. `total` is a device's **lifetime** figure, deliberately including what a
+/// clear has covered, so a receiver can subtract its own coverage boundary and keep exactly
+/// the confirmations made after the clear.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncRow {
     pub key: String,
@@ -224,14 +271,18 @@ impl SyncRow {
     }
 }
 
-/// One row a clear removed, and how much evidence it covered.
+/// How much of one row a clear removed, per source device.
+///
+/// `covered[device]` is an amount of that device's confirmations, not a flag on the row: a
+/// replica keeps `lifetime[device] - covered[device]`, so the part confirmed after the clear
+/// survives. One record per identity is what carries the clear to every replica without
+/// comparing two devices' clocks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClearedRow {
     pub key: String,
     pub text: String,
-    /// The confirmations the clearing device had ingested for this row. A replica keeps its copy
-    /// only when it holds more than this — a confirmation made after the clear.
-    pub through: u32,
+    /// `(device, amount covered)`, sorted by device id, at most [`MAX_CONTRIBUTORS`].
+    pub covered: Vec<(DeviceId, u32)>,
 }
 
 /// One device's whole learned state.
@@ -249,9 +300,7 @@ pub struct SyncExport {
     /// The replicated clear generation. A clear bumps it; a peer may only raise it. A peer still
     /// on an older generation is a delayed snapshot and is discarded whole.
     pub generation: u32,
-    /// The rows this generation removed, each with the count it covered. A replica drops its own
-    /// copy when that copy is no larger. One tombstone per identity is what carries the clear to
-    /// every replica without comparing two devices' clocks.
+    /// The rows a clear has boundary-marked, each with the amount it covered per source device.
     pub cleared: Vec<ClearedRow>,
     /// Rows ordered by `(key, text)`.
     pub rows: Vec<SyncRow>,
@@ -336,7 +385,12 @@ impl SyncExport {
             let header = bytes.get(at..at + 8).ok_or(SyncError::TooLarge)?;
             let key_len = u16::from_le_bytes(header[0..2].try_into().unwrap()) as usize;
             let text_len = u16::from_le_bytes(header[2..4].try_into().unwrap()) as usize;
-            let through = word(header, 4);
+            let devices = u16::from_le_bytes(header[4..6].try_into().unwrap()) as usize;
+            // An empty list is legal and meaningful: the clear removed only the row's shared
+            // base, which needs no device named.
+            if devices > MAX_CONTRIBUTORS {
+                return Err(SyncError::Invalid);
+            }
             at += 8;
             let key = std::str::from_utf8(bytes.get(at..at + key_len).ok_or(SyncError::TooLarge)?)
                 .map_err(|_| SyncError::Invalid)?
@@ -355,7 +409,24 @@ impl SyncExport {
             }) {
                 return Err(SyncError::Invalid);
             }
-            cleared.push(ClearedRow { key, text, through });
+            let mut covered: Vec<(DeviceId, u32)> = Vec::with_capacity(devices);
+            for _ in 0..devices {
+                let record = bytes.get(at..at + STATE_CONTRIBUTOR).ok_or(SyncError::TooLarge)?;
+                at += STATE_CONTRIBUTOR;
+                let id = read_device(record, 0);
+                let amount = word(record, 16);
+                // A coverage entry is evidence only if it names a real device and removes
+                // something; a duplicate id would make the boundary ambiguous.
+                if amount == 0
+                    || !id.is_usable()
+                    || covered.iter().any(|(held, _)| *held == id)
+                {
+                    return Err(SyncError::Invalid);
+                }
+                covered.push((id, amount));
+            }
+            covered.sort_unstable_by_key(|(id, _)| *id);
+            cleared.push(ClearedRow { key, text, covered });
         }
         let mut rows: Vec<SyncRow> = Vec::with_capacity(count.min(1024));
         for _ in 0..count {
@@ -461,9 +532,14 @@ impl SyncExport {
         for tomb in &self.cleared {
             out.extend_from_slice(&(tomb.key.len() as u16).to_le_bytes());
             out.extend_from_slice(&(tomb.text.len() as u16).to_le_bytes());
-            out.extend_from_slice(&tomb.through.to_le_bytes());
+            out.extend_from_slice(&(tomb.covered.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(tomb.key.as_bytes());
             out.extend_from_slice(tomb.text.as_bytes());
+            for (device, amount) in &tomb.covered {
+                out.extend_from_slice(&device.0);
+                out.extend_from_slice(&amount.to_le_bytes());
+            }
         }
         for row in &self.rows {
             out.extend_from_slice(&(row.key.len() as u16).to_le_bytes());
@@ -486,20 +562,54 @@ impl SyncExport {
     }
 }
 
+/// What one peer row means for this device once this device's clear boundary is applied: the
+/// base it establishes and each device's **lifetime** contribution, which is what gets stored.
+/// Nothing here is written until the capacity pre-check has passed, so the check and the apply
+/// pass cannot disagree about a total.
+struct Fold {
+    base: u32,
+    own: u32,
+    deltas: BTreeMap<DeviceId, u32>,
+}
+
+impl Fold {
+    /// The count this row would hold here: the base plus every contribution above the boundary.
+    fn total(&self, state: &SyncState, id: &RowId) -> u32 {
+        let own = self
+            .own
+            .saturating_sub(state.covered_of(id, state.device));
+        self.deltas.iter().fold(
+            self.base.saturating_add(own),
+            |sum, (device, lifetime)| {
+                sum.saturating_add(lifetime.saturating_sub(state.covered_of(id, *device)))
+            },
+        )
+    }
+}
+
 /// This device's view of how its profile's counts decompose.
 ///
-/// For every row it tracks, `count == base + own + Σ deltas[peer]`. All three parts are
-/// stored rather than derived, because each has a different owner: `base` is the mass both
-/// devices already shared, `own` is what this device confirmed, and each `deltas` entry is
-/// what exactly one peer confirmed. Ordinary local learning raises the profile's `count`
-/// without touching this state; the next merge attributes the difference to `own`, which is
-/// what keeps the split exact across a session that never syncs.
+/// For every row it tracks,
 ///
-/// `cleared_floor` is the clear boundary. It records, per row and per device, the total that
-/// device held at the instant the user cleared. A later report from that device is measured
-/// against its floor, so only the growth above it counts as new evidence — replaying what
-/// the user cleared contributes nothing. Because the floor is a set of numbers rather than
-/// a comparison between two devices' clocks, no cross-device time keeping is needed.
+/// ```text
+/// count = base + Σ_device (lifetime[device] - covered[device])
+/// ```
+///
+/// where `base` is the mass both devices already shared, `lifetime[device]` is everything that
+/// device has ever confirmed for the row *including* what a clear has removed, and
+/// `covered[device]` is how much of it the clear removed. Splitting it that way is what makes a
+/// clear a boundary on **contributions** instead of on rows:
+///
+/// * A confirmation made after the clear simply raises `lifetime`, so it survives — whether it
+///   is this device re-learning a word it just cleared, or a peer's offline confirmation of a
+///   word that was already shared.
+/// * A clear only ever raises `covered`, so applying the same one twice is a no-op, and a
+///   delayed pre-clear snapshot cannot resurrect anything: its figures are at or below the line.
+/// * Both numbers belong to a single device, so no two devices' clocks are ever compared.
+///
+/// Ordinary local learning raises the profile's `count` without touching this state; the next
+/// merge attributes the difference to `own`, which is what keeps the split exact across a
+/// session that never syncs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncState {
     device: DeviceId,
@@ -510,20 +620,23 @@ pub struct SyncState {
     /// from that same peer describes confirmations made since, so its rows are attributed and sum.
     /// Deciding this from a row's own attribution instead was the original bug: a brand-new row
     /// has none, so two devices that both confirmed a new word took the import path and lost one.
-    peers: std::collections::BTreeSet<DeviceId>,
+    peers: BTreeSet<DeviceId>,
     /// The replicated clear generation. A clear bumps it; a peer may only raise it.
     generation: u32,
-    /// Rows a clear removed, with the confirmations it covered. Replicated, so one clear removes
-    /// the same learning everywhere it has reached.
-    cleared: BTreeMap<RowId, u32>,
-    /// Row identity to the mass both sides already shared when they first met.
+    /// Row identity to the mass both sides already shared when they first met. Zeroed once a
+    /// clear covers the row: the base described mass the user removed.
     base: BTreeMap<RowId, u32>,
-    /// Row identity to what this device confirmed itself.
+    /// Row identity to what this device has confirmed for it, counting what a clear removed.
     own: BTreeMap<RowId, u32>,
-    /// Row identity to what each peer confirmed beyond the base.
+    /// Row identity to what each peer has confirmed beyond the base, counting what a clear removed.
     deltas: BTreeMap<RowId, BTreeMap<DeviceId, u32>>,
-    /// Row identity to each device's total when the user last cleared it here.
-    cleared_floor: BTreeMap<RowId, BTreeMap<DeviceId, u32>>,
+    /// Row identity to how much of each source device's confirmations a clear removed. Replicated,
+    /// so one clear removes the same learning everywhere it has reached.
+    covered: BTreeMap<RowId, BTreeMap<DeviceId, u32>>,
+    /// Row identities a clear has named, whether or not any device's amount was above zero. A
+    /// named row has had its shared base removed even when no device's share was, which is why
+    /// presence here — not the size of an amount — is what retires the base.
+    cleared_ids: BTreeSet<RowId>,
 }
 
 impl SyncState {
@@ -531,13 +644,13 @@ impl SyncState {
         Self {
             device,
             cleared_at: 0,
-            peers: std::collections::BTreeSet::new(),
+            peers: BTreeSet::new(),
             generation: 0,
-            cleared: BTreeMap::new(),
             base: BTreeMap::new(),
             own: BTreeMap::new(),
             deltas: BTreeMap::new(),
-            cleared_floor: BTreeMap::new(),
+            covered: BTreeMap::new(),
+            cleared_ids: BTreeSet::new(),
         }
     }
     pub fn device(&self) -> DeviceId {
@@ -557,39 +670,23 @@ impl SyncState {
             .keys()
             .chain(self.own.keys())
             .chain(self.deltas.keys())
-            .chain(self.cleared_floor.keys())
-            .chain(self.cleared.keys())
-            .collect::<std::collections::BTreeSet<_>>()
+            .chain(self.covered.keys())
+            .chain(self.cleared_ids.iter())
+            .collect::<BTreeSet<_>>()
             .len()
     }
-    /// Drop every trace of one row, so a cleared row leaves nothing for a later merge to
-    /// re-derive.
-    fn forget(&mut self, id: &RowId) {
+    /// Whether a clear has named this row, so its shared base is gone and its figures are measured
+    /// against the boundary alone.
+    fn is_cleared(&self, id: &RowId) -> bool {
+        self.cleared_ids.contains(id)
+    }
+    /// Drop the split of one row and mark it cleared. The `covered_id` entry stays, so a replayed
+    /// clear remains a no-op rather than removing confirmations made after it.
+    fn forget_split(&mut self, id: &RowId) {
         self.base.remove(id);
         self.own.remove(id);
         self.deltas.remove(id);
-        self.cleared_floor.remove(id);
-    }
-    /// Whether this row is a confirmation this device made and never uploaded: it has a count in
-    /// the profile, but nothing in the split attributes any of that count to a peer or to an
-    /// inherited base, which is the state of a row learned since the last successful sync.
-    /// Whether the clearing device has no evidence of this row at all: neither a report for it nor
-    /// a tombstone naming it. Its clear cannot cover what it never saw.
-    fn unknown_to(&self, peer: &SyncExport, id: &RowId) -> bool {
-        !peer
-            .rows
-            .iter()
-            .any(|r| (r.key.as_str(), r.text.as_str()) == (id.0.as_str(), id.1.as_str()))
-            && !peer
-                .cleared
-                .iter()
-                .any(|t| (t.key.as_str(), t.text.as_str()) == (id.0.as_str(), id.1.as_str()))
-    }
-    fn locally_unpublished(&self, id: &RowId, profile: &Profile) -> bool {
-        let count = profile
-            .row_state(&id.0, &id.1)
-            .map_or(0, |(count, _, _, _)| count);
-        count > 0 && self.own_of(id) == 0 && self.base_of(id) == 0 && self.peer_deltas(id) == 0
+        self.cleared_ids.insert(id.clone());
     }
     fn base_of(&self, id: &RowId) -> u32 {
         self.base.get(id).copied().unwrap_or(0)
@@ -597,32 +694,158 @@ impl SyncState {
     fn own_of(&self, id: &RowId) -> u32 {
         self.own.get(id).copied().unwrap_or(0)
     }
-    /// What every peer confirmed beyond the base, summed.
     fn peer_deltas(&self, id: &RowId) -> u32 {
         self.deltas.get(id).map_or(0, |devices| {
             devices.values().fold(0u32, |sum, n| sum.saturating_add(*n))
         })
     }
-    fn floor_of(&self, id: &RowId, device: DeviceId) -> u32 {
-        self.cleared_floor
+    fn covered_of(&self, id: &RowId, device: DeviceId) -> u32 {
+        self.covered
             .get(id)
             .and_then(|devices| devices.get(&device))
             .copied()
             .unwrap_or(0)
     }
-    /// The count this metadata says the row should hold.
-    fn total(&self, id: &RowId) -> u32 {
-        self.base_of(id)
-            .saturating_add(self.own_of(id))
-            .saturating_add(self.peer_deltas(id))
+    /// This device's lifetime confirmations for the row, counting what a clear removed.
+    ///
+    /// Derived from the profile so ordinary local learning needs no sync hook: the invariant is
+    /// `count = base + Σ(lifetime − covered)`, so solving it for this device's term gives
+    /// `lifetime = count − base + covered[self] − Σ_peers(lifetime − covered)`. The stored `own`
+    /// is a floor, because a restored backup can come back lower than what a peer already saw.
+    fn own_lifetime(&self, profile: &Profile, id: &RowId) -> u32 {
+        let count = profile
+            .row_state(&id.0, &id.1)
+            .map_or(0, |(count, _, _, _)| count);
+        let base = if self.is_cleared(id) {
+            0
+        } else {
+            self.base_of(id)
+        };
+        let peers = self.deltas.get(id).map_or(0, |devices| {
+            devices.iter().fold(0u32, |sum, (device, lifetime)| {
+                sum.saturating_add(lifetime.saturating_sub(self.covered_of(id, *device)))
+            })
+        });
+        let derived = count
+            .saturating_sub(base)
+            .saturating_add(self.covered_of(id, self.device))
+            .saturating_sub(peers);
+        self.own_of(id).max(derived)
+    }
+    /// Everything this metadata attributes to each device for one row, counting what a clear has
+    /// already removed. This is the figure the envelope publishes, so a replica can subtract the
+    /// same boundary off and keep exactly the post-clear confirmations.
+    fn lifetimes(&self, profile: &Profile, id: &RowId) -> BTreeMap<DeviceId, u32> {
+        let mut lifetime = self.deltas.get(id).cloned().unwrap_or_default();
+        let own = self.own_lifetime(profile, id);
+        lifetime.insert(self.device, own);
+        lifetime.retain(|_, amount| *amount > 0);
+        lifetime
+    }
+    /// The count the stored maps alone say the row holds, boundary applied.
+    ///
+    /// Deliberately independent of the profile's own count: a clear rewrites this state and the
+    /// profile in that order, so re-reading the profile's not-yet-reduced figure would subtract
+    /// the boundary twice.
+    fn total_from_maps(&self, id: &RowId) -> u32 {
+        let base = if self.is_cleared(id) {
+            0
+        } else {
+            self.base_of(id)
+        };
+        let own = self
+            .own_of(id)
+            .saturating_sub(self.covered_of(id, self.device));
+        self.deltas.get(id).map_or_else(
+            || base.saturating_add(own),
+            |devices| {
+                devices.iter().fold(
+                    base.saturating_add(own),
+                    |sum, (device, lifetime)| {
+                        sum.saturating_add(lifetime.saturating_sub(self.covered_of(id, *device)))
+                    },
+                )
+            },
+        )
+    }
+    /// The count this metadata says the row should hold, boundary applied.
+    fn total(&self, profile: &Profile, id: &RowId) -> u32 {
+        self.lifetimes(profile, id).iter().fold(
+            if self.is_cleared(id) { 0 } else { self.base_of(id) },
+            |sum, (device, lifetime)| {
+                sum.saturating_add(lifetime.saturating_sub(self.covered_of(id, *device)))
+            },
+        )
+    }
+
+    /// Raise one row's clear boundary and bring the profile's count down to what survives.
+    ///
+    /// `add` is a per-source amount that only ever rises; everything above it is a confirmation
+    /// made after the clear and stays. Returns how many rows the boundary removed outright.
+    fn apply_coverage(
+        &mut self,
+        profile: &mut Profile,
+        id: &RowId,
+        add: &BTreeMap<DeviceId, u32>,
+    ) -> Result<usize, SyncError> {
+        // Absorb whatever this device has confirmed since the split was last written, and do it
+        // *before* the boundary moves: `own_lifetime` reads the profile's count, which still nets
+        // out the boundary in force. Doing it afterwards would subtract the new coverage twice.
+        let lifetime = self.own_lifetime(profile, id);
+        if lifetime == 0 {
+            self.own.remove(id);
+        } else {
+            self.own.insert(id.clone(), lifetime);
+        }
+        self.cleared_ids.insert(id.clone());
+        let mut covered = self.covered.remove(id).unwrap_or_default();
+        for (device, amount) in add {
+            let slot = covered.entry(*device).or_insert(0);
+            *slot = (*slot).max(*amount);
+        }
+        if covered.len() > MAX_CONTRIBUTORS {
+            return Err(SyncError::Invalid);
+        }
+        // The shared base described mass the user has just removed, so it is retired and never
+        // restored — naming the row is enough, even when it names no device amount.
+        self.base.remove(id);
+        if covered.is_empty() {
+            self.covered.remove(id);
+        } else {
+            self.covered.insert(id.clone(), covered);
+        }
+        // The profile has to agree with the boundary: the covered confirmations leave the row's
+        // count here, so the next export publishes the lifetime and a replica subtracts the same
+        // boundary back off. Leaving the count alone would resurrect what the user cleared.
+        let Some((count, hits, trials, epoch)) = profile.row_state(&id.0, &id.1) else {
+            return Ok(0);
+        };
+        let total = self.total_from_maps(id);
+        if total == 0 {
+            self.forget_split(id);
+            return Ok(usize::from(profile.remove_row(&id.0, &id.1)));
+        }
+        if total < count {
+            profile.set_row_state(
+                &id.0,
+                &id.1,
+                RowState {
+                    count: total,
+                    hits,
+                    trials,
+                    epoch,
+                },
+            );
+        }
+        Ok(0)
     }
 
     /// Record the "clear learning" the hosts already offer.
     ///
-    /// Empties the profile in place and replaces the split with a floor, because the counts
-    /// it explained are gone. The event clock keeps climbing — `record` does that by itself,
-    /// and reusing a cleared number would let a stale peer look fresh — and its current value
-    /// becomes the clear mark, so an envelope that predates it is recognised as such.
+    /// Empties the profile in place and moves every boundary it knows, because the counts it
+    /// explained are gone. The event clock keeps climbing — `record` does that by itself, and
+    /// reusing a cleared number would let a stale peer look fresh — and its current value becomes
+    /// the clear mark, so an envelope that predates it is recognised as such.
     pub fn clear(&mut self, profile: &mut Profile) {
         self.clear_covering(profile, &[]);
     }
@@ -631,22 +854,22 @@ impl SyncState {
     /// downloaded.
     ///
     /// This is the transport's half of the contract: before treating a clear as complete, fetch
-    /// what the remote publishes and pass those rows here, so the generated tombstones name them
+    /// what the remote publishes and pass those rows here, so the generated boundary names them
     /// too. Without it a row another device uploaded can only be removed by that device learning
     /// about the clear; with it, one clear removes the same learning everywhere, immediately.
     pub fn clear_covering(&mut self, profile: &mut Profile, published: &[SyncRow]) {
         profile.advance_clock();
         self.cleared_at = profile.event_clock();
         self.generation = self.generation.saturating_add(1);
-        // A tombstone per known row, carrying the confirmations this device had ingested for it.
-        // Local rows and rows known only through a peer's report alike: with sync on, one clear
-        // removes the same learning everywhere it has reached.
-        let mut ids: std::collections::BTreeSet<RowId> = self
+        // Every row this device can name: its own, its attribution, anything an earlier clear
+        // already bounded, and everything the remote publishes.
+        let mut ids: BTreeSet<RowId> = self
             .base
             .keys()
             .chain(self.own.keys())
             .chain(self.deltas.keys())
-            .chain(self.cleared_floor.keys())
+            .chain(self.covered.keys())
+            .chain(self.cleared_ids.iter())
             .cloned()
             .collect();
         for (key, text, _, _) in profile.row_states() {
@@ -656,55 +879,154 @@ impl SyncState {
             ids.insert((row.key.clone(), row.text.clone()));
         }
         for id in ids {
-            let local = profile
-                .row_state(&id.0, &id.1)
-                .map_or(0, |(count, _, _, _)| count);
-            // What the remote published for a row this device never held still has to be covered,
-            // so its reported total is part of the tombstone.
-            let remote = published
+            // The boundary covers exactly the lifetimes known at this instant. A record this
+            // device never downloaded is named by the remote's published figures instead, or only
+            // its owner could ever remove it.
+            let mut add = self.lifetimes(profile, &id);
+            add.remove(&self.device);
+            for row in published
                 .iter()
-                .find(|r| (r.key.as_str(), r.text.as_str()) == (id.0.as_str(), id.1.as_str()))
-                .map_or(0, |r| r.total());
-            let through = local
-                .max(remote)
-                .max(self.base.get(&id).copied().unwrap_or(0))
-                .max(self.own.get(&id).copied().unwrap_or(0))
-                .max(self.deltas.get(&id).map_or(0, |d| {
-                    d.values()
-                        .fold(0u32, |sum, count| sum.saturating_add(*count))
-                }));
-            self.cleared.insert(id, through);
-        }
-        // Every device's total at this instant becomes its floor: replaying what the user
-        // cleared then adds nothing, while growth above a floor is new evidence. This is what
-        // makes the clear a causal boundary in a design that deliberately has no wall-clock
-        // time to compare across devices.
-        let base = std::mem::take(&mut self.base);
-        let own = std::mem::take(&mut self.own);
-        let deltas = std::mem::take(&mut self.deltas);
-        // Every device's *own* confirmations at this instant become its floor. The shared base
-        // is deliberately not carried: it describes mass the user has just removed, so a peer
-        // reporting it again must not be mistaken for new evidence.
-        let ids: std::collections::BTreeSet<RowId> =
-            own.keys().chain(deltas.keys()).cloned().collect();
-        for id in ids {
-            let _ = &base;
-            let mut floors: BTreeMap<DeviceId, u32> = deltas.get(&id).cloned().unwrap_or_default();
-            if let Some(mine) = own.get(&id) {
-                floors.insert(self.device, *mine);
+                .filter(|r| (r.key.as_str(), r.text.as_str()) == (id.0.as_str(), id.1.as_str()))
+            {
+                for (device, base, total) in &row.contributors {
+                    if *device == self.device {
+                        continue;
+                    }
+                    let slot = add.entry(*device).or_insert(0);
+                    *slot = (*slot).max(total.saturating_sub(*base));
+                }
             }
-            self.cleared_floor.insert(id, floors);
+            if let Some(local) = self.lifetimes(profile, &id).get(&self.device) {
+                add.insert(self.device, *local);
+            }
+            add.retain(|_, amount| *amount > 0);
+            // A refused bound cannot be reported through this infallible entry point, so keep the
+            // local result: the profile is emptied below either way and the boundary is what the
+            // next envelope carries. `MAX_CONTRIBUTORS` is far above any real device set.
+            let _ = self.apply_coverage(profile, &id, &add);
         }
         profile.clear_rows();
+    }
+
+    /// Finish an offline clear once the transport can finally read what the remote publishes.
+    ///
+    /// The card's third case turns on this: the clear happens while disconnected, the profile is
+    /// persisted, the user confirms something new, and only then does the network come back. That
+    /// new confirmation postdates the clear and must survive, so this call raises the boundary
+    /// only for the devices the remote publishes — never for this device's own contribution — and
+    /// keeps the same generation, because it is the *same* clear being completed rather than a
+    /// second one.
+    ///
+    /// Idempotent: it only ever raises a boundary, so a transport that retries after a failure
+    /// completes the pending clear instead of losing it. A no-op before any clear has happened.
+    pub fn extend_clear(&mut self, profile: &mut Profile, published: &[SyncRow]) {
+        if self.generation == 0 {
+            return;
+        }
+        let ids: BTreeSet<RowId> = published
+            .iter()
+            .map(|row| (row.key.clone(), row.text.clone()))
+            .collect();
+        for id in ids {
+            let mut add: BTreeMap<DeviceId, u32> = BTreeMap::new();
+            for row in published
+                .iter()
+                .filter(|r| (r.key.as_str(), r.text.as_str()) == (id.0.as_str(), id.1.as_str()))
+            {
+                for (device, base, total) in &row.contributors {
+                    if *device == self.device {
+                        continue;
+                    }
+                    let slot = add.entry(*device).or_insert(0);
+                    *slot = (*slot).max(total.saturating_sub(*base));
+                }
+            }
+            add.retain(|_, amount| *amount > 0);
+            if add.is_empty() {
+                continue;
+            }
+            let _ = self.apply_coverage(profile, &id, &add);
+        }
+    }
+
+    /// What one peer row means for this device, with nothing written: the base it establishes and
+    /// every device's lifetime contribution. The profile's own count is not consulted for the
+    /// total, so the capacity pre-check and the apply pass cannot disagree.
+    fn fold_row(&self, profile: &Profile, peer: DeviceId, row: &SyncRow) -> Fold {
+        let id = (row.key.clone(), row.text.clone());
+        let count = profile
+            .row_state(&row.key, &row.text)
+            .map_or(0, |(count, _, _, _)| count);
+        let clearing = self.is_cleared(&id);
+        let old_base = self.base_of(&id);
+        let local_own = self.own_lifetime(profile, &id);
+        // A peer's figure for *this* device is this device's own history seen from the other side.
+        // When an envelope carries one, the row is already attributable even if this device never
+        // recorded it — for instance because the row was learned here and only ever read back out
+        // of a peer. It is a lifetime figure, so the boundary is subtracted below like any other.
+        let named = row
+            .contributors
+            .iter()
+            .find(|(device, _, _)| *device == self.device)
+            .map_or(0, |(_, base, total)| total.saturating_sub(*base));
+        // Whether sync has ever run decides import vs. attribute — a property of the set, not of
+        // the row. A word both devices first confirm *after* sync was turned on is attributed and
+        // sums (1 + 2 = 3); only two profiles that have never talked merge their rows as a base.
+        let synced = self.peers.contains(&peer)
+            || old_base != 0
+            || self.own_of(&id) != 0
+            || self.deltas.contains_key(&id)
+            || count == 0
+            || clearing;
+        let (own, base) = if !synced && named == 0 && count > 0 {
+            // Initial import: two totals for one row, with no way to tell how much they overlap.
+            // The base is the smaller of the two — what both certainly share — and the excess
+            // stays this device's own, so a third device meeting either envelope learns the same
+            // base and the same excess. Taking the larger would swallow one side's confirmations
+            // into the base and lose them on a later exchange.
+            let base = count.min(row.total());
+            (count.saturating_sub(base), base)
+        } else {
+            (local_own, if clearing { 0 } else { old_base.max(row.base()) })
+        };
+        // Each device's share of the row, measured against this receiver's base — which is zero
+        // once a clear has retired it, so the figure becomes that device's full lifetime and the
+        // boundary below can subtract from it directly.
+        let growth = base.saturating_sub(old_base);
+        let mut deltas: BTreeMap<DeviceId, u32> = BTreeMap::new();
+        for (device, _base_at_source, total) in &row.contributors {
+            if *device == self.device {
+                continue;
+            }
+            deltas.insert(*device, total.saturating_sub(base));
+        }
+        if let Some(held) = self.deltas.get(&id) {
+            // A share this device already holds was measured against the old base, so raising the
+            // base re-expresses it against the new one. Without this, mass that moved into the
+            // base would be counted a second time. Devices this envelope does not mention keep
+            // what they already contributed.
+            for (device, lifetime) in held {
+                if *device == self.device {
+                    continue;
+                }
+                let reexpressed = lifetime.saturating_sub(growth);
+                let slot = deltas.entry(*device).or_insert(0);
+                *slot = (*slot).max(reexpressed);
+            }
+        }
+        deltas.retain(|_, lifetime| *lifetime > 0);
+        // What the peer believes *this* device holds raises its own share, never a separate block:
+        // it is the same mass seen from the other side.
+        let own = own.max(named);
+        Fold { base, own, deltas }
     }
 
     /// Fold one peer envelope into `profile` and this state.
     ///
     /// Deterministic, idempotent and commutative over a set of peers: applying one envelope
-    /// twice changes nothing, and two devices that exchange the same envelopes end with
-    /// equal rows. The local event clock and every surviving row's `sequence` are untouched,
-    /// so a merge cannot make decayed evidence look fresh nor reorder what the device already
-    /// knew.
+    /// twice changes nothing, and two devices that exchange the same envelopes end with equal
+    /// rows. The local event clock and every surviving row's `sequence` are untouched, so a
+    /// merge cannot make decayed evidence look fresh nor reorder what the device already knew.
     ///
     /// An envelope carrying this profile's own device id is ignored: that is an echo of an
     /// earlier upload, not a peer.
@@ -726,258 +1048,96 @@ impl SyncState {
             // about it either.
             return Ok(outcome);
         }
-        // A clear is replicated. A peer on a higher generation supersedes what this device still
-        // holds from the one the user removed; a peer on a lower one is a delayed snapshot and is
-        // discarded whole, which is what makes replaying a pre-clear envelope a no-op.
-        let before = self.generation;
+        // A clear is replicated. A peer on a lower generation is a delayed snapshot and is
+        // discarded whole, which is what makes replaying a pre-clear envelope a no-op. A peer on
+        // the same or a higher one has boundaries this device must adopt.
+        if peer.generation < self.generation {
+            outcome.cleared = true;
+            return Ok(outcome);
+        }
         if peer.generation > self.generation {
             self.generation = peer.generation;
             outcome.cleared = true;
-        } else if peer.generation < self.generation {
-            outcome.cleared = true;
-            return Ok(outcome);
         } else if peer.generation != 0 || self.cleared_at != 0 {
             outcome.cleared = true;
         }
-        // A peer on a later generation has cleared everything it had confirmed before that
-        // clear, including rows this device never downloaded — the confirmed rule is that one
-        // clear removes the same learning everywhere it has reached. Adopting the generation
-        // therefore hides every row the peer still reports from before it, and the rows it
-        // confirms afterwards (reported under the new generation) still arrive.
-        let superseding = peer.generation > before;
-        // Adopting a higher generation clears this device's own rows that predate it. That is what
-        // makes the clear reach records the clearing device could not enumerate — it never had to
-        // list them, because the generation is the boundary. Rows confirmed after the clear are
-        // carried by the peer's envelope under the new generation and re-appear below.
-        if superseding {
-            // A row is removed when it is either something the peer can already see, or something
-            // this device never confirmed itself. The two together are "synced learning": content
-            // that has reached the set, which is exactly the scope of a synced clear. A row this
-            // device confirmed and never published is its own work, so it stays and reaches the
-            // peer on the next exchange — including a word it learned while offline.
-            let stale: Vec<RowId> = profile
-                .row_states()
-                .map(|(key, text, _, _)| (key.to_owned(), text.to_owned()))
-                .filter(|id| !self.cleared.contains_key(id))
-                // A row the peer can already see is synced learning, so this clear covers it. A
-                // row this device confirmed and never uploaded is its own work: keep it, and it
-                // reaches the peer on the next exchange. That distinction is what the review's
-                // un-uploaded-increment case turns on.
-                // `stale` is the removal list. Two things are *not* removed: a row this device
-                // confirmed and never uploaded (its own work, which the card says a clear must
-                // preserve), and a row the clearing device never knew about at all — that device's
-                // clear cannot speak for content it never saw, so such a row is left to the
-                // tombstone list, which only names what the clearer actually held.
-                .filter(|id| !self.locally_unpublished(id, profile) && !self.unknown_to(peer, id))
-                .collect();
-            for id in stale {
-                profile.remove_row(&id.0, &id.1);
-                self.forget(&id);
-                outcome.removed += 1;
-            }
-        }
-        // Adopt each tombstone and drop the local copy it covers. Re-adopting the same one changes
-        // nothing, and a copy holding *more* than the tombstone covered is a confirmation made
-        // after the clear, so it stays.
+        // Adopt each replicated boundary and keep only what stands above it. Re-adopting the same
+        // one changes nothing, and a confirmation made after the clear — a re-learned word, or a
+        // shared word a peer confirmed while offline — sits above the line and survives.
         for tomb in &peer.cleared {
             let id = (tomb.key.clone(), tomb.text.clone());
-            let known = self.cleared.get(&id).copied().unwrap_or(0);
-            self.cleared.insert(id.clone(), known.max(tomb.through));
-            if profile
-                .row_state(&tomb.key, &tomb.text)
-                .is_some_and(|(count, _, _, _)| count <= tomb.through)
-            {
-                profile.remove_row(&tomb.key, &tomb.text);
-                self.forget(&id);
-                outcome.removed += 1;
-            }
+            let add: BTreeMap<DeviceId, u32> = tomb.covered.iter().copied().collect();
+            outcome.removed += self.apply_coverage(profile, &id, &add)?;
         }
         // A profile with no clock has nothing to date an imported row against; give it one so
         // the rows stay loadable (`0 < sequence <= profile.sequence`).
         if profile.event_clock() == 0 && !peer.rows.is_empty() {
             profile.advance_clock();
         }
-        // Capacity is checked before anything is written, so a refusal is total.
-        let additions = peer
+        // Everything is computed before anything is written, so a refusal is total.
+        let folds: Vec<(&SyncRow, Fold)> = peer
             .rows
             .iter()
-            .filter(|r| profile.row_state(&r.key, &r.text).is_none())
+            .map(|row| {
+                let fold = self.fold_row(profile, peer.device, row);
+                (row, fold)
+            })
+            .collect();
+        let additions = folds
+            .iter()
+            .filter(|(row, fold)| {
+                let id = (row.key.clone(), row.text.clone());
+                profile.row_state(&row.key, &row.text).is_none()
+                    && fold.total(self, &id) > 0
+            })
             .count();
         if profile.entry_count() + additions > MAX_PROFILE_RECORDS {
             return Err(SyncError::Full);
         }
-        let now = profile.event_clock();
-        let epoch = now / 256;
-        for row in &peer.rows {
-            let id = (row.key.clone(), row.text.clone());
-            let local = profile.row_state(&row.key, &row.text);
-            // A peer's figure for *this* device is this device's own history seen from the
-            // other side. When an envelope carries one, the row is already attributable even
-            // if this device never recorded it — for instance because the row was learned
-            // here and only ever read back out of a peer. Treating that as an unknown import
-            // would let the two sides disagree about who contributed what.
-            let named_by_peer = row
-                .contributors
-                .iter()
-                .find(|(device, _, _)| *device == self.device)
-                .map_or(0, |(_, _, total)| *total);
-            // This device's own confirmations, measured before the peer's evidence is folded
-            // in: the part of its count that neither the base nor an already-recorded peer
-            // explains. Recomputed every time, so a local confirmation counts exactly once
-            // while a replay of the same envelope finds nothing new.
-            let clearing = self.cleared_floor.contains_key(&id);
-            let old_base = self.base_of(&id);
-            // A cleared row has no shared base left — the base described mass the user has
-            // just removed — so its reports are measured against the floors instead.
-            let base = if clearing {
-                0
-            } else {
-                old_base.max(row.base())
-            };
-            let own = self.own_of(&id).max(local.map_or(0, |(count, _, _, _)| {
-                count
-                    .saturating_sub(old_base)
-                    .saturating_sub(self.peer_deltas(&id))
-            }));
-            // A row this device has never tracked is only an import when a peer *also* has no
-            // attribution for it. If the peer attributes part of it to a third device, the
-            // envelope already carries the split, so this device adopts that instead of
-            // inventing a base of its own — otherwise two devices that met the row through
-            // different peers would record different bases and never converge.
-            // Whether sync has ever run decides import vs. attribute — a property of the set,
-            // not of the row. A word both devices first confirm *after* sync was turned on is
-            // attributed and sums (1 + 2 = 3); only two profiles that have never talked merge
-            // their rows as a base.
-            // A row with a recorded base is attributable; one without is meeting another history
-            // for the first time. This is the per-row form of "sync has run", and it is what makes
-            // a word both devices first confirm *after* sync sum instead of merging as a base —
-            // that row is new on both sides, so neither has a base for it yet, and the two totals
-            // are separate confirmations rather than shared history.
-            // Two histories meet only when *both* sides hold the row and neither has recorded a
-            // base for it yet. A row that appeared in this session on both devices is new on both,
-            // so it is attributed and sums; a row this device has already synced, or one arriving
-            // from a peer alone, is not an import.
-            // Has this device ever ingested an envelope from *this* peer? The first one may
-            // describe history the two already share (two old profiles meeting), so its rows merge
-            // as a base. After that the relationship is established and every row is attributable,
-            // which is what makes a word both devices first confirm afterwards sum: 1 + 2 = 3.
-            let known_peer = self.peers.contains(&peer.device);
-            // An import is a one-way door *per row*: once this device has recorded a base for it,
-            // or has any peer's contribution for it, the row is attributable and never imported
-            // again. Without the per-row latch a second peer's first envelope re-ran the import and
-            // took that peer's total as a base, then added the first peer's contribution on top.
-            let synced = known_peer
-                || old_base != 0
-                || self.own_of(&id) != 0
-                || self.deltas.contains_key(&id)
-                || local.is_none();
-            let (own, base) = if !synced && named_by_peer == 0 && local.is_some() {
-                // Initial import: two totals for one row, with no way to tell how much they
-                // overlap. The base is the smaller of the two — what both certainly share —
-                // and the excess stays this device's own, so a third device meeting either
-                // envelope learns the same base and the same excess. Taking the larger would
-                // swallow one side's confirmations into the base and lose them on a later
-                // exchange.
-                let count = local.map_or(0, |(count, _, _, _)| count);
-                let base = count.min(row.total());
-                // The excess is this device's own contribution, and the peer's excess becomes
-                // its contribution once the envelope's entries are folded in below.
-                (count.saturating_sub(base), base)
-            } else {
-                (own, base)
-            };
-            if base == 0 {
-                self.base.remove(&id);
-            } else {
-                self.base.insert(id.clone(), base);
-            }
-            if base > old_base {
-                // A delta is measured against the base, so raising the base re-expresses every
-                // held delta against the new one. Without this, mass that moved into the base
-                // would be counted a second time as a peer's own contribution.
-                if let Some(devices) = self.deltas.get_mut(&id) {
-                    for delta in devices.values_mut() {
-                        *delta = delta.saturating_sub(base - old_base);
-                    }
-                }
-            }
-            if own == 0 {
-                self.own.remove(&id);
-            } else {
-                self.own.insert(id.clone(), own);
-            }
-            // A row that was just imported has its peer's excess re-expressed against the
-            // shared base too; folding the entries below does exactly that, because each entry
-            // reports `total` and the delta is measured against `base`.
-            // Fold in every peer's contribution. A cleared row measures each report against
-            // that device's floor, so only growth above the clear is new evidence.
-            let floors = self.cleared_floor.get(&id).cloned().unwrap_or_default();
-            let mut devices = self.deltas.remove(&id).unwrap_or_default();
-            for (device, _, peer_total) in &row.contributors {
-                if *device == self.device {
-                    continue;
-                }
-                if devices.len() >= MAX_CONTRIBUTORS && !devices.contains_key(device) {
-                    return Err(SyncError::Invalid);
-                }
-                let floor = floors.get(device).copied().unwrap_or(0);
-                let delta = if clearing {
-                    // Only the growth above what the user cleared is new evidence. The peer
-                    // reports `base + its own`, so its own share is measured against its floor
-                    // and the base it still remembers is not new mass either.
-                    peer_total.saturating_sub(row.base()).saturating_sub(floor)
-                } else {
-                    peer_total.saturating_sub(base).saturating_sub(floor)
-                };
-                if delta == 0 {
-                    // A zero delta is not evidence; keeping it would make the stored state
-                    // differ from what a reader reconstructs, and it carries nothing.
-                    continue;
-                }
-                let slot = devices.entry(*device).or_insert(0);
-                *slot = (*slot).max(delta);
-            }
-            devices.retain(|_, delta| *delta > 0);
-            if devices.len() > MAX_CONTRIBUTORS {
+        for (_, fold) in &folds {
+            if fold.deltas.len() > MAX_CONTRIBUTORS {
                 return Err(SyncError::Invalid);
             }
-            // What the peer believes *this* device holds. It is a floor on this device's own
-            // share, not extra mass: a restored backup can come back lower than what a peer
-            // already saw, and that knowledge must not be lost to the rollback.
-            // A peer reports `base + its own share for us`, so what it believes *this* device
-            // holds beyond the base is the part that may raise the own share. The base it
-            // still remembers has just been cleared here and is not evidence of anything.
-            let self_floor = self.floor_of(&id, self.device).max(if clearing {
-                named_by_peer.saturating_sub(row.base())
-            } else {
-                named_by_peer
-            });
-            // A peer's figure for this device only raises its own share, never adds a
-            // separate block: it is the same mass seen from the other side.
-            let peers = self.peer_deltas(&id);
-            let own = self.own_of(&id).max(if clearing {
-                self_floor.saturating_sub(self.floor_of(&id, self.device))
-            } else {
-                self_floor.saturating_sub(base).saturating_sub(peers)
-            });
-            // Zero is the same as absent, and storing it would make this state differ from what
-            // a reader reconstructs from the bytes.
-            if own == 0 {
+        }
+        let now = profile.event_clock();
+        let epoch = now / 256;
+        for (row, fold) in folds {
+            let id = (row.key.clone(), row.text.clone());
+            let local = profile.row_state(&row.key, &row.text);
+            self.base.remove(&id);
+            if fold.base != 0 {
+                self.base.insert(id.clone(), fold.base);
+            }
+            if fold.own == 0 {
                 self.own.remove(&id);
             } else {
-                self.own.insert(id.clone(), own);
+                self.own.insert(id.clone(), fold.own);
             }
-            // A delta of zero is not evidence, so an all-zero map is not worth storing: this
-            // keeps the state equal to what a reader reconstructs from the bytes.
-            if !devices.is_empty() {
-                self.deltas.insert(id.clone(), devices);
+            if fold.deltas.is_empty() {
+                self.deltas.remove(&id);
+            } else {
+                self.deltas.insert(id.clone(), fold.deltas);
             }
-            let total = self.total(&id);
+            let clearing = self.is_cleared(&id);
+            let total = self.total(profile, &id);
             match local {
-                // A cleared row whose every contributor is at or below its floor is not
+                // A cleared row whose every contributor stands at or below the boundary is not
                 // resurrected: the whole point of the clear is that this content is gone here.
-                _ if clearing && total == 0 => continue,
+                _ if clearing && total == 0 => {
+                    if let Some((_, hits, trials, row_epoch)) = local {
+                        // Keep whatever recent evidence this device already had, so a later
+                        // re-learning of the same word starts from the right place.
+                        let _ = (hits, trials, row_epoch);
+                    }
+                    if profile.remove_row(&row.key, &row.text) {
+                        self.forget_split(&id);
+                        outcome.removed += 1;
+                    }
+                }
                 None => {
+                    if total == 0 {
+                        continue;
+                    }
                     let state = RowState {
                         count: total,
                         hits: row.hits,
@@ -1035,17 +1195,15 @@ impl SyncState {
         out.extend_from_slice(&self.cleared_at.to_le_bytes());
         out.extend_from_slice(&u32::from(!self.peers.is_empty()).to_le_bytes());
         out.extend_from_slice(&self.generation.to_le_bytes());
-        // One record per tracked row, so the maps cannot disagree about which rows exist.
-        let ids: std::collections::BTreeSet<&RowId> = self
+        // One record per row that has a split, so the maps cannot disagree about which rows exist.
+        let ids: BTreeSet<&RowId> = self
             .base
             .keys()
             .chain(self.own.keys())
             .chain(self.deltas.keys())
-            .chain(self.cleared_floor.keys())
-            .chain(self.cleared.keys())
             .collect();
         out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.cleared.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.cleared_ids.len() as u32).to_le_bytes());
         for peer in &self.peers {
             out.extend_from_slice(&peer.0);
         }
@@ -1067,26 +1225,46 @@ impl SyncState {
                         .collect()
                 })
                 .unwrap_or_default();
-            let floors = self.cleared_floor.get(*id).cloned().unwrap_or_default();
             out.extend_from_slice(&(deltas.len() as u16).to_le_bytes());
-            out.extend_from_slice(&(floors.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(id.0.as_bytes());
             out.extend_from_slice(id.1.as_bytes());
             for (device, delta) in &deltas {
                 out.extend_from_slice(&device.0);
                 out.extend_from_slice(&delta.to_le_bytes());
             }
-            for (device, floor) in &floors {
-                out.extend_from_slice(&device.0);
-                out.extend_from_slice(&floor.to_le_bytes());
-            }
         }
-        for ((key, text), through) in &self.cleared {
-            out.extend_from_slice(&(key.len() as u16).to_le_bytes());
-            out.extend_from_slice(&(text.len() as u16).to_le_bytes());
-            out.extend_from_slice(&through.to_le_bytes());
-            out.extend_from_slice(key.as_bytes());
-            out.extend_from_slice(text.as_bytes());
+        // The clear boundary travels in its own section, one record per row that any clear has
+        // named, including rows whose split is now empty and rows whose only mass was the shared
+        // base. Without them a replica could not tell a re-learned confirmation from one the user
+        // already cleared, and could not tell a cleared base from one it should restore.
+        let cleared: BTreeSet<&RowId> = self
+            .cleared_ids
+            .iter()
+            .chain(self.covered.keys())
+            .collect();
+        for id in &cleared {
+            let kept: BTreeMap<DeviceId, u32> = self
+                .covered
+                .get(*id)
+                .map(|devices| {
+                    devices
+                        .iter()
+                        .filter(|(_, amount)| **amount > 0)
+                        .map(|(d, n)| (*d, *n))
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.extend_from_slice(&(id.0.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(id.1.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(kept.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(id.0.as_bytes());
+            out.extend_from_slice(id.1.as_bytes());
+            for (device, amount) in &kept {
+                out.extend_from_slice(&device.0);
+                out.extend_from_slice(&amount.to_le_bytes());
+            }
         }
         // The checksum covers everything after the header, which is where the row records
         // are; the small fixed fields inside the header are validated by the decoder's own
@@ -1124,8 +1302,8 @@ impl SyncState {
         }
         state.generation = word(bytes, 40);
         let rows = word(bytes, 44) as usize;
-        let tombstones = word(bytes, 48) as usize;
-        if rows > MAX_PROFILE_RECORDS || tombstones > MAX_PROFILE_RECORDS {
+        let coverage = word(bytes, 48) as usize;
+        if rows > MAX_PROFILE_RECORDS || coverage > MAX_PROFILE_RECORDS {
             return None;
         }
         let mut at = STATE_HEADER;
@@ -1146,7 +1324,6 @@ impl SyncState {
             at += 12;
             let counts = bytes.get(at..at + 4)?;
             let deltas = u16::from_le_bytes(counts[0..2].try_into().ok()?) as usize;
-            let floors = u16::from_le_bytes(counts[2..4].try_into().ok()?) as usize;
             at += 4;
             let key = std::str::from_utf8(bytes.get(at..at + key_len)?)
                 .ok()?
@@ -1156,27 +1333,23 @@ impl SyncState {
                 .ok()?
                 .to_owned();
             at += text_len;
-            if !valid(&key, &text) {
+            if !valid(&key, &text) || deltas > MAX_CONTRIBUTORS {
                 return None;
             }
             let id = (key, text);
-            for (map, count) in [
-                (&mut state.deltas, deltas),
-                (&mut state.cleared_floor, floors),
-            ] {
-                let mut devices = BTreeMap::new();
-                for _ in 0..count {
-                    let record = bytes.get(at..at + STATE_CONTRIBUTOR)?;
-                    at += STATE_CONTRIBUTOR;
-                    let device = read_device(record, 0);
-                    if !device.is_usable() {
-                        return None;
-                    }
-                    devices.insert(device, word(record, 16));
+            let mut devices = BTreeMap::new();
+            for _ in 0..deltas {
+                let record = bytes.get(at..at + STATE_CONTRIBUTOR)?;
+                at += STATE_CONTRIBUTOR;
+                let device = read_device(record, 0);
+                let delta = word(record, 16);
+                if !device.is_usable() || delta == 0 {
+                    return None;
                 }
-                if !devices.is_empty() {
-                    map.insert(id.clone(), devices);
-                }
+                devices.insert(device, delta);
+            }
+            if !devices.is_empty() {
+                state.deltas.insert(id.clone(), devices);
             }
             if base != 0 {
                 state.base.insert(id.clone(), base);
@@ -1185,11 +1358,11 @@ impl SyncState {
                 state.own.insert(id, own);
             }
         }
-        for _ in 0..tombstones {
+        for _ in 0..coverage {
             let header = bytes.get(at..at + 8)?;
             let key_len = u16::from_le_bytes(header[0..2].try_into().ok()?) as usize;
             let text_len = u16::from_le_bytes(header[2..4].try_into().ok()?) as usize;
-            let through = word(header, 4);
+            let count = u16::from_le_bytes(header[4..6].try_into().ok()?) as usize;
             at += 8;
             let key = std::str::from_utf8(bytes.get(at..at + key_len)?)
                 .ok()?
@@ -1199,10 +1372,27 @@ impl SyncState {
                 .ok()?
                 .to_owned();
             at += text_len;
-            if !valid(&key, &text) {
+            if !valid(&key, &text) || count > MAX_CONTRIBUTORS {
                 return None;
             }
-            state.cleared.insert((key, text), through);
+            let mut devices = BTreeMap::new();
+            for _ in 0..count {
+                let record = bytes.get(at..at + STATE_CONTRIBUTOR)?;
+                at += STATE_CONTRIBUTOR;
+                let device = read_device(record, 0);
+                let amount = word(record, 16);
+                if !device.is_usable() || amount == 0 {
+                    return None;
+                }
+                devices.insert(device, amount);
+            }
+            let id = (key, text);
+            if !devices.is_empty() {
+                state.covered.insert(id.clone(), devices);
+            }
+            // Naming the row is what retires its shared base, so it is recorded even when the
+            // record carries no device amount at all.
+            state.cleared_ids.insert(id);
         }
         (at == bytes.len()).then_some(state)
     }
@@ -1212,8 +1402,11 @@ impl Profile {
     /// Serialize this device's learned state, given the sync metadata that explains its
     /// counts.
     ///
-    /// Each row reports the base once, then every peer's total alongside it and this
-    /// device's own total, so a receiver can re-derive the same decomposition exactly.
+    /// Each row reports the base once, then every peer's **lifetime** total alongside it and
+    /// this device's own lifetime total, so a receiver can subtract its own clear boundary and
+    /// re-derive the same decomposition exactly. Reporting the surviving figure instead would
+    /// hide the confirmations a clear covered, and a replica could then no longer tell them from
+    /// ones made after it.
     pub fn export_sync(&self, state: &SyncState) -> SyncExport {
         let rows = self
             .row_states()
@@ -1224,45 +1417,19 @@ impl Profile {
                 // first contact — and claiming it on every export let a third device re-import the
                 // same rows as a base and double them.
                 let base = state.base_of(&id);
-                // Each device reports `base + its own delta`. Reporting anything derived
-                // from the local count instead would make this device publish figures for
-                // its peers, and two devices would then disagree about the same row.
-                let mut contributors: Vec<(DeviceId, u32, u32)> = state
-                    .deltas
-                    .get(&id)
-                    .map(|devices| {
-                        // Only the devices this one actually holds evidence *from*. A device
-                        // that merely adopted a peer's split has no contribution of its own
-                        // to report, and publishing one under its own id would let it pass a
-                        // third device's mass off as its own.
-                        devices
-                            .iter()
-                            .filter(|(device, delta)| **device != state.device && **delta > 0)
-                            .map(|(device, delta)| (*device, base, base.saturating_add(*delta)))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                // The own share is what the count leaves once the base and every peer are
-                // taken out, floored by what this device recorded at the last sync. That
-                // excess is identical on two devices that have exchanged, so both export the
-                // same figures for each other; and it tracks local confirmations made since
-                // the last merge, which `own_of` alone would miss.
-                let own = state.own_of(&id).max(
-                    row.count
-                        .saturating_sub(base)
-                        .saturating_sub(state.peer_deltas(&id)),
-                );
-                // A row with no base and no peer entry is this device's own confirmation, even if
-                // no merge has classified it yet: report it so a peer can attribute it to us
-                // instead of taking it as its own.
-                let own = if own == 0 && base == 0 && state.peer_deltas(&id) == 0 {
-                    row.count
-                } else {
-                    own
-                };
+                let lifetime = state.lifetimes(self, &id);
+                // Each device reports `base + its lifetime`. Reporting anything derived from the
+                // local count instead would make this device publish figures for its peers, and
+                // two devices would then disagree about the same row.
+                let mut contributors: Vec<(DeviceId, u32, u32)> = lifetime
+                    .iter()
+                    .filter(|(device, _)| **device != state.device)
+                    .map(|(device, total)| (*device, base, base.saturating_add(*total)))
+                    .collect();
+                let own = lifetime.get(&state.device).copied().unwrap_or(0);
                 if own > 0 || contributors.is_empty() {
                     // Always report something: the decoder requires at least one entry, so a
-                    // row whose own delta is zero still needs its own figure when no peer
+                    // row whose own contribution is zero still needs its own figure when no peer
                     // has contributed. Otherwise the entry is omitted so that both sides
                     // export identical bytes after an exchange.
                     contributors.push((state.device, base, base.saturating_add(own)));
@@ -1285,12 +1452,25 @@ impl Profile {
             generation: state.generation,
             published: !state.peers.is_empty(),
             cleared: state
-                .cleared
+                .cleared_ids
                 .iter()
-                .map(|((key, text), through)| ClearedRow {
+                .chain(state.covered.keys())
+                .collect::<BTreeSet<&RowId>>()
+                .into_iter()
+                .map(|(key, text)| ClearedRow {
                     key: key.clone(),
                     text: text.clone(),
-                    through: *through,
+                    covered: state
+                        .covered
+                        .get(&(key.clone(), text.clone()))
+                        .map(|devices| {
+                            devices
+                                .iter()
+                                .filter(|(_, amount)| **amount > 0)
+                                .map(|(device, amount)| (*device, *amount))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 })
                 .collect(),
             rows,
