@@ -10,6 +10,7 @@ mod language;
 mod profile;
 mod profile_cache;
 mod session;
+mod sync;
 
 pub use dictionary::{
     Candidate, CandidateCursor, Candidates, Dictionary, DictionaryError, LookupError,
@@ -19,6 +20,10 @@ pub use dictionary::{
 pub use profile::{Profile, MAX_PROFILE_BYTES, MAX_PROFILE_RECORDS};
 pub use profile_cache::HistoryCacheStats;
 pub use session::{Key, Modifiers, ProcessResult, Session};
+pub use sync::{
+    DeviceId, MergeOutcome, SyncError, SyncExport, SyncRow, SyncState, MAX_CONTRIBUTORS,
+    MAX_SYNC_BYTES, MAX_SYNC_KEY_BYTES, MAX_SYNC_TEXT_BYTES, SYNC_MAGIC, SYNC_VERSION,
+};
 
 use std::sync::{Arc, OnceLock};
 
