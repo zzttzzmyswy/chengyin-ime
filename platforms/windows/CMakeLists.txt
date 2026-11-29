@@ -151,6 +151,24 @@ if(BUILD_TESTING)
   add_test(NAME windows_key_test COMMAND windows_key_test)
   add_test(NAME windows_com_probe COMMAND chengyin_probe $<TARGET_FILE:chengyin_tsf>)
   add_test(NAME windows_tsf_edits COMMAND chengyin_probe $<TARGET_FILE:chengyin_tsf_fixture> --edits)
+  # The desktop sync transport's network-free half: hash test vectors, URL and directory
+  # validation, the Digest challenge parser's callers, and the local store's crash-recovery
+  # rules. It needs no WebDAV server, so it runs here; the two-device exchange runs on Linux
+  # through tests/webdav_sync_e2e.sh, which is where the HTTPS fixture lives.
+  get_filename_component(CHENGYIN_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+  set(CHENGYIN_COMMON_DIR "${CHENGYIN_ROOT}/platforms/common")
+  add_executable(windows_webdav_sync_test
+    "${CHENGYIN_ROOT}/tests/webdav_sync_unit.cpp"
+    "${CHENGYIN_COMMON_DIR}/webdav_sync.cpp"
+    "${CHENGYIN_COMMON_DIR}/webdav_crypto.cpp"
+    "${CHENGYIN_COMMON_DIR}/webdav_winhttp.cpp")
+  target_link_libraries(windows_webdav_sync_test PRIVATE windows_options chengyin_core winhttp)
+  if(MSVC)
+    target_compile_options(windows_webdav_sync_test PRIVATE /UNDEBUG)
+  else()
+    target_compile_options(windows_webdav_sync_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME windows_webdav_sync_test COMMAND windows_webdav_sync_test)
 endif()
 foreach(theme_target IN ITEMS chengyin_tsf chengyin_settings chengyin_registration_failure windows_key_test chengyin_tsf_fixture windows_ui_test windows_desktop_test windows_settings_test windows_live_test windows_update_test)
   if(TARGET ${theme_target})

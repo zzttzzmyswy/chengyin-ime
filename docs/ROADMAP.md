@@ -2,7 +2,7 @@
 
 ## 目标与已确定方向
 
-多设备学习同步先接入桌面，再复用于 Android。preview41 提供共享合并接口。下一步实现按设备写入的 HTTPS WebDAV 后台传输，在 Windows 和 Fcitx 5 接入设置、系统凭据库和断网续传。两端互通验收后推进 Android 输入法。[学习档案交换格式](PROFILE_SYNC.md)
+多设备学习同步先接入桌面，再复用于 Android。preview41 提供共享合并接口与桌面 WebDAV 传输模块（HTTPS Basic/Digest、按设备写入、断网续传、清除补齐）。下一步在 Windows 与 Fcitx 5 接入设置入口与系统凭据库（Credential Manager / Secret Service），两端互通验收后推进 Android 输入法。[学习档案交换格式](PROFILE_SYNC.md) · [传输接口](PROFILE_SYNC_TRANSPORT.md)
 
 用户已确定：全拼优先、随后双拼。最初优先 Linux 桌面；2026-10-03 因用户当前方便使用 Windows，调整为优先交付 Windows 桌面试用版。所有阶段都保持 Windows、Linux X11、Linux Wayland、Android 共享解码核心的边界。
 

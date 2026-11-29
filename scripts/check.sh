@@ -17,5 +17,20 @@ target/learning-selection
 c++ -std=c++17 -Wall -Wextra -Werror -Iinclude tests/sync_merge_abi.cpp \
     -Ltarget/release -lchengyin_ime -Wl,-rpath,"$PWD/target/release" -o target/sync-merge-abi
 target/sync-merge-abi
+# The desktop WebDAV transport (stage 2). Its network-free half runs everywhere; the two-device
+# exchange needs libcurl, python3 and openssl, and reports a skip (77) when one is missing.
+if pkg-config --exists libcurl; then
+    c++ -std=c++17 -Wall -Wextra -Werror -Iinclude -Iplatforms/common \
+        tests/webdav_sync_unit.cpp \
+        platforms/common/webdav_sync.cpp \
+        platforms/common/webdav_crypto.cpp \
+        platforms/common/webdav_curl.cpp \
+        -Ltarget/release -lchengyin_ime -lcurl -Wl,-rpath,"$PWD/target/release" \
+        -pthread -o target/webdav-sync-test
+    target/webdav-sync-test
+    bash tests/webdav_sync_e2e.sh
+else
+    echo "libcurl development files are absent; skipping the desktop WebDAV sync tests" >&2
+fi
 target/release/chengyin --query nihao
 target/release/chengyin --query "xi'an"
