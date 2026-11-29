@@ -388,25 +388,6 @@ pub unsafe extern "C" fn chengyin_profile_complete_clear_sync(
     })
 }
 
-/// How many profile rows this device has never told a peer about, or CHENGYIN_INVALID.
-///
-/// A transport reads this before treating a clear as complete: anything un-uploaded here is this
-/// device's own work and is outside the clear's scope.
-#[no_mangle]
-pub unsafe extern "C" fn chengyin_sync_unpublished_rows(
-    profile: *const ChengyinProfile,
-    sync: *const ChengyinSync,
-) -> i32 {
-    guard(|| {
-        // SAFETY: live immutable handles.
-        let (Some(profile), Some(sync)) = (unsafe { profile.as_ref() }, unsafe { sync.as_ref() })
-        else {
-            return INVALID;
-        };
-        sync.0.unpublished_rows(&profile.0) as i32
-    })
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn chengyin_sync_free(sync: *mut ChengyinSync) {
     if !sync.is_null() {

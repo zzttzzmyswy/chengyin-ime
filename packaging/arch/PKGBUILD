@@ -33,9 +33,9 @@ checkdepends=('dbus')
 options=('!debug')
 # Pin the reviewed preview40 candidate even before its release tag exists.
 # README.arch is part of this outer recipe and is shipped with the PKGBUILD.
-_commit=a39dade438b195d39cb5b87904dca8e4fca8eaf0
+_commit=49a02a63d91440ebeaa25791a88a5cbd00ed5fb5
 source=("$pkgname-$_commit.tar.gz::$url/archive/$_commit.tar.gz" 'README.arch')
-sha256sums=('1f99a04243406c2a1b080ab69e5616e6c0f211767b702391e92a651403c9f21d'
+sha256sums=('24b8d8779df020a532283723bca41ad47ba70d87835a2e6b38b2a798ac5798e3'
             'c5fa816da5b4fa349a78cfe311934577529811e34fc42ab5387ef7c1d562ed66')
 
 prepare() {

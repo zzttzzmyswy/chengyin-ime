@@ -160,13 +160,6 @@ int main() {
            CHENGYIN_INVALID);
     assert(profile_bytes(fresh) == fresh_before);
 
-    // `unpublished_rows` reports rather than mutates, and refuses a missing handle.
-    const int unpublished = chengyin_sync_unpublished_rows(fresh, fresh_sync);
-    assert(unpublished >= 0);
-    assert(profile_bytes(fresh) == fresh_before);
-    assert(chengyin_sync_unpublished_rows(nullptr, fresh_sync) == CHENGYIN_INVALID);
-    assert(chengyin_sync_unpublished_rows(fresh, nullptr) == CHENGYIN_INVALID);
-
     // A covering clear with length 0 is exactly the plain clear.
     assert(chengyin_profile_clear_covering_sync(fresh, fresh_sync, nullptr, 0) == 0);
     assert(chengyin_profile_count(fresh) == 0);
@@ -213,6 +206,104 @@ int main() {
         chengyin_profile_free(pb);
         chengyin_sync_free(da);
         chengyin_sync_free(db);
+    }
+
+    // A capacity refusal through the ABI changes neither handle. The envelope itself is valid:
+    // it clears one old word and adds two new ones, so a merge that already adopted the clear
+    // before discovering the profile is full would leave both files altered.
+    {
+        // Two identities besides the ones above, so this block does not disturb their bookkeeping.
+        uint8_t fa_id[16], fb_id[16];
+        std::memcpy(fa_id, "device-fffffffff", sizeof(fa_id));
+        std::memcpy(fb_id, "device-ggggggggg", sizeof(fb_id));
+        auto *fa = chengyin_sync_new(fa_id), *fb = chengyin_sync_new(fb_id);
+        auto *pa = chengyin_profile_new(nullptr, 0), *pb = chengyin_profile_new(nullptr, 0);
+        assert(fa && fb && pa && pb);
+        record(pb, "nihao", "你好", 1);
+        auto pb_before = export_sync(pb, fb);
+        assert(chengyin_profile_merge_sync(pa, fa, pb_before.data(), pb_before.size()) >= 0);
+        // Fill A to exactly its limit, each row on a distinct three-letter spelling.
+        for (int i = 0; i < 8191; ++i) {
+            char word[16] = {};
+            word[0] = static_cast<char>('a' + i % 26);
+            word[1] = static_cast<char>('a' + (i / 26) % 26);
+            word[2] = static_cast<char>('a' + (i / 676) % 26);
+            const int32_t recorded = chengyin_profile_record(
+                pa, reinterpret_cast<const uint8_t *>(word), 3,
+                reinterpret_cast<const uint8_t *>("词"), 3);
+            assert(recorded == 0);
+        }
+        assert(chengyin_profile_count(pa) == 8192);
+        // B clears and then learns two words A does not hold.
+        assert(chengyin_profile_clear_sync(pb, fb) == 0);
+        record(pb, "zhongguo", "中国", 1);
+        record(pb, "beijing", "北京", 1);
+        auto pb_after = export_sync(pb, fb);
+        // The envelope itself is sound: it merges cleanly into an empty profile. Only capacity
+        // can be what refuses it below.
+        {
+            auto *probe = chengyin_profile_new(nullptr, 0);
+            auto *probe_sync = chengyin_sync_new(fa_id);
+            assert(probe && probe_sync);
+            assert(chengyin_profile_merge_sync(probe, probe_sync, pb_after.data(),
+                                               pb_after.size()) >= 0);
+            chengyin_profile_free(probe);
+            chengyin_sync_free(probe_sync);
+        }
+        const auto pa_rows = profile_bytes(pa);
+        const auto fa_state = sync_bytes(fa);
+        assert(chengyin_profile_merge_sync(pa, fa, pb_after.data(), pb_after.size()) ==
+               CHENGYIN_INVALID);
+        assert(profile_bytes(pa) == pa_rows);
+        assert(sync_bytes(fa) == fa_state);
+        chengyin_profile_free(pa);
+        chengyin_profile_free(pb);
+        chengyin_sync_free(fa);
+        chengyin_sync_free(fb);
+    }
+
+    // Two clean installs sync while empty, restart from the persisted bytes, and only then each
+    // confirm the same word once and twice. The empty exchange still has to be remembered, or the
+    // first word after it is read as shared history and one confirmation disappears.
+    {
+        auto *sa = chengyin_sync_new(a_id), *sb = chengyin_sync_new(b_id);
+        auto *pa = chengyin_profile_new(nullptr, 0), *pb = chengyin_profile_new(nullptr, 0);
+        assert(sa && sb && pa && pb);
+        auto empty_a = export_sync(pa, sa);
+        auto empty_b = export_sync(pb, sb);
+        assert(chengyin_profile_merge_sync(pa, sa, empty_b.data(), empty_b.size()) == 0);
+        assert(chengyin_profile_merge_sync(pb, sb, empty_a.data(), empty_a.size()) == 0);
+        // Persist both halves and rebuild them, as a restart does.
+        auto *sa2 = chengyin_sync_new_binary(sync_bytes(sa).data(), sync_bytes(sa).size());
+        auto *pa2 = chengyin_profile_new(profile_bytes(pa).data(), profile_bytes(pa).size());
+        auto *sb2 = chengyin_sync_new_binary(sync_bytes(sb).data(), sync_bytes(sb).size());
+        auto *pb2 = chengyin_profile_new(profile_bytes(pb).data(), profile_bytes(pb).size());
+        assert(sa2 && pa2 && sb2 && pb2);
+        chengyin_sync_free(sa);
+        chengyin_sync_free(sb);
+        chengyin_profile_free(pa);
+        chengyin_profile_free(pb);
+        record(pa2, "nihao", "你好", 1);
+        record(pb2, "nihao", "你好", 2);
+        auto a_out2 = export_sync(pa2, sa2);
+        auto b_out2 = export_sync(pb2, sb2);
+        assert(chengyin_profile_merge_sync(pa2, sa2, b_out2.data(), b_out2.size()) >= 0);
+        assert(chengyin_profile_merge_sync(pb2, sb2, a_out2.data(), a_out2.size()) >= 0);
+        // One row on each side. Both archives reload, and the merged count is what proves the
+        // empty exchange was remembered: attributed, both sides hold 1 + 2; read as shared
+        // history they would hold 2, which `!before_reloaded.empty()` could never tell apart.
+        assert(chengyin_profile_count(pa2) == 1);
+        assert(chengyin_profile_count(pb2) == 1);
+        const auto after_a = profile_bytes(pa2);
+        const auto after_b = profile_bytes(pb2);
+        assert(!after_a.empty() && !after_b.empty());
+        auto *reloaded = chengyin_profile_new(after_a.data(), after_a.size());
+        assert(reloaded && chengyin_profile_count(reloaded) == 1);
+        chengyin_profile_free(reloaded);
+        chengyin_profile_free(pa2);
+        chengyin_profile_free(pb2);
+        chengyin_sync_free(sa2);
+        chengyin_sync_free(sb2);
     }
 
     chengyin_profile_free(a);

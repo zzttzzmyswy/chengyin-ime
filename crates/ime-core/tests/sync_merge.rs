@@ -704,6 +704,52 @@ fn legacy_profiles_still_load_and_join_a_merge() {
     assert_eq!(reloaded.entry_count(), 2);
 }
 
+/// Every peer a device has met survives a restart, however many there are.
+///
+/// The peers section is walked by length, so its header has to carry the count rather than "has
+/// any peer". A one-bit answer still decoded for a single peer and made a device with two peers'
+/// state undecodable — and a caller that keeps its old metadata on a failed decode would silently
+/// forget the extra peers and start re-importing their rows as shared history.
+#[test]
+fn metadata_round_trips_every_peer_the_device_has_met() {
+    let mut a = Device::seeded(id(A), &[("shi", "是", 2)]);
+    for peer in [id(B), id(C)] {
+        let mut other = Device::seeded(peer, &[("nihao", "你好", 1)]);
+        a.exchange(&mut other);
+    }
+    let bytes = a.state.encode();
+    let restored = SyncState::decode(&bytes).expect("metadata with two peers decodes");
+    assert_eq!(restored, a.state);
+    assert_eq!(restored.encode(), bytes);
+
+    // And the memory really is what attributes the pair's later work: with both peers known, a
+    // word A and B each confirm after the meeting sums instead of collapsing into a base.
+    let (mut a, mut b, mut c) = (
+        Device::seeded(id(A), &[("shi", "是", 2)]),
+        Device::seeded(id(B), &[("shi", "是", 2)]),
+        Device::seeded(id(C), &[("shi", "是", 2)]),
+    );
+    a.exchange(&mut b);
+    a.exchange(&mut c);
+    let mut after_restart = Device {
+        id: a.id,
+        profile: Profile::from_binary(&a.binary()).unwrap(),
+        state: SyncState::decode(&a.state.encode()).unwrap(),
+    };
+    assert_eq!(after_restart.state.peers_count(), 2);
+    learn(&mut after_restart.profile, "nihao", "你好", 1);
+    learn(&mut b.profile, "nihao", "你好", 2);
+    after_restart.exchange(&mut b);
+    assert_eq!(
+        (
+            after_restart.count("nihao", "你好"),
+            b.count("nihao", "你好")
+        ),
+        (3, 3),
+        "both peers were remembered across the restart, so the new word is attributed and sums"
+    );
+}
+
 /// The sync metadata itself round-trips, survives a damaged file, and is what lets a merge
 /// deduplicate after a restart. Losing it is safe: the profile still loads.
 #[test]

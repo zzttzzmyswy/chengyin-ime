@@ -61,6 +61,11 @@ count(key, text) = base + own + Σ peer_delta[device]
   总数的较小者，多出的一侧保留为自己的增量。两侧算同一对数、留同一个胜者，因此收敛。
 - **此后同一对端的信封**——精确记账。关系已建立，每次确认都归属到设备并累加：两端各自首次确认同一
   新词 1 次和 2 次，结果为 3。判据是「本机是否已从这个对端吸收过信封」，记录在 `SyncState::peers`。
+- **空信封也算首次相遇**——两台新装设备往往在都还没有任何学习时先交换一次**空**快照。这次相遇必须被
+  记住：只要从对端收到信封（哪怕它一行都没有、时钟为 0），就把该对端记入 `peers`，此后那对设备才
+  走出初始导入期。早期实现在空信封分支直接返回，于是两台新装设备永远是「首次导入」，紧接着各自
+  确认同一个词 1 次和 2 次时按 `base = min(1, 2)` 折叠，实得 2 而非 3。
+  判据只看**收到过谁的信封**，与信封内容无关：只改变首次接触的先后，不改变任何一侧的计数。
 - **元数据丢失**——关系被遗忘，已有行退回初始导入；再走一轮完整交换即恢复一致，计数最多回到真实
   总数，绝不会高于它。
 
@@ -169,13 +174,26 @@ count = base + Σ_device (lifetime[device] - covered[device])
 | `chengyin_profile_clear_sync` | `clear` | 断网清除，本机立即生效 |
 | `chengyin_profile_clear_covering_sync` | `clear_covering` | 清除当时已能读到远端：一次清除就覆盖远端已发布的记录 |
 | `chengyin_profile_complete_clear_sync` | `extend_clear` | 断网清除后**重连**时补齐同一次清除；重试安全 |
-| `chengyin_sync_unpublished_rows` | `unpublished_rows` | 判断本机是否还有没上传的独立学习 |
 
 `length == 0` 时两个带信封的入口分别退化为 `clear` 与空补齐。字节损坏或格式不符返回
 `CHENGYIN_INVALID` 且**不改动任何状态**；三者都只在设置/后台线程调用（会分配，且不得与输入上下文的
 改动交错）。`tests/sync_merge_abi.cpp` 用纯 ABI 跑通完整桌面时序：A 断网清除、离线学新词、重连补齐、再交换，
 最后两端都只剩那个新词。
 这是协议可证明的下限，不是实现缺陷。
+
+### 上传回执由传输层负责，核心不提供
+
+核心**不回答**「某次上传是否成功」。传输层要这个答案，只能从传输层自己取：信封对同一份档案与元数据是
+确定性字节，所以记下它上传的那份字节的摘要（或远端返回的 ETag／长度）就是回执，再配合写成功／失败。
+
+不能从同步元数据推断上传状态。早期 ABI v1 里曾有一个 `chengyin_sync_unpublished_rows`（核心
+`unpublished_rows`）试图这样做，用的是「本机该行的 lifetime 与某次清除覆盖量之差」，于是把
+「同伴已回传的确认」仍算作未上传（应为 0，实得 1），也把被清除的行算作已上传。它没有生产调用者，
+已从 Rust、头文件、C ABI、本文档与发行说明中**整体撤回**，而它原本想覆盖的场景由上面的重连契约覆盖：
+`extend_clear` 只加宽边界且可重试，本身不需要回执。
+
+`SyncState::peers_count()` 只回答「本机曾收到过多少对端的信封」，用于日志和判断是否已走出首次导入期，
+同样不是上传回执。
 
 ## 同步元数据（`MSWYSYN0`）
 
@@ -192,6 +210,12 @@ peer ids: 16 字节 × peers
   key_len(2) text_len(2) covered_count(2) reserved(2) key text
   每条 covered: device(16) amount(4)
 ```
+
+`peers` 与 `covered_rows` 都是**记录条数**，不是「有没有」的布尔标志：解码器按条数顺序读取后面
+紧接的定长记录。早期实现的头部把 `peers` 写成了 `has_any_peer`（0/1），于是本机见过 **2 台及以上**
+对端后，元数据仍能写出却再也不能被 `SyncState::decode` 读回——重启后整份元数据被丢弃，退化为
+初始导入。现在两处都是条数，且「解码 → 重新编码」对任意条数逐字节稳定（用例
+`metadata_round_trips_every_peer_the_device_has_met`）。
 
 CRC-32 覆盖头部之后的全部内容；头部内的小字段由解码器的范围检查兜底。零值条目一律不写、不存
 （零增量不是证据），因此「解码 → 重新编码」逐字节稳定。
@@ -235,18 +259,28 @@ magic(8)="MSWYSYN1" | version(2)=2 | reserved(2) | device(16) | cleared_at(4) | 
 行数或 contributor 数超限、`total == 0`、`total < base`、非法 key/text、重复或乱序的 `(key, text)`、
 重复 contributor 或重复 covered 设备、`covered` 数额为 0、`cleared_at > clock`、以及不可用的设备身份。会超过 8192 行时返回 `Full` 并整份拒绝。
 
+「保持原样」对**两条写入路径**都成立，这是实现上要专门保证的：一份信封可能先带来清除（已经改写档案
+行与 `generation`/`covered` 边界），而容量只能在清除生效之后才答得上来。所以合并并不是一步写入——
+旧实现在 `Full` 之后留下被清掉的行和已经前移的边界，两份持久化字节都变了。现在 `merge` 在私有副本上
+跑完整流程，只有全部成功才写回，失败则档案与元数据一个字节都不动。用例
+`refused_merge_with_clear_and_two_additions_preserves_both_files`（Rust）与 `tests/sync_merge_abi.cpp`
+的满容量块（C ABI，并在拒绝前先用同一份信封合并进空档案，证明信封本身合法、被拒只因容量）固定这一点。
+
 ## 复现
 
 ```sh
 cargo test --release --locked -p chengyin-core \
   --test sync_merge --test pr66_acceptance --test pr66_clear_lifecycle \
-  --test review_clear_reconnect
+  --test review_clear_reconnect --test pr66_profile_boundaries
 ```
+
+`pr66_profile_boundaries` 3 项覆盖三处边界：新装设备的首次空交换后同词 1+2=3、断网清除后重学的确认
+在重连补齐时存活（断言计数恰为 1）、满容量拒绝后两份字节不变。
 
 `pr66_clear_lifecycle` 9 项、`review_clear_reconnect` 2 项覆盖清除的完整生命周期：离线增量、重学、
 重连补齐、回执丢失后的重试、共享基数旧行、第三端与并发清除。
 
-`sync_merge` 22 项覆盖：3→6 例子、三端多种顺序收敛、重复重放字节不变、单机/空合并无操作、对端行参与排序、
+`sync_merge` 23 项覆盖：3→6 例子、三端多种顺序收敛、重复重放字节不变、单机/空合并无操作、对端行参与排序、
 合并产物必定可加载（并证明按行拼接会被拒收）、只有宿主确认才产生证据、对端无法制造近期证据、
 合并不刷新已衰减证据、回退旧快照不回退计数、不同词与同词、满容量整份拒绝、清除边界、清除重放与迟到快照、
 未上传增量不被别人的清除删除、远端已发布而本机未下载的记录、损坏/截断/未知版本拒绝、信封与元数据的

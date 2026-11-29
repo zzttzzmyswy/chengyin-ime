@@ -66,6 +66,16 @@
 //!   counts recover to at most the true total, never above it: a base is a maximum and
 //!   every later step is a maximum or an attributed sum.
 //!
+//! "After that first exchange" has to include an exchange that carried **nothing**, which
+//! is exactly what two freshly installed devices do before either has learnt a word. That
+//! meeting must be remembered: the pair is now a synced set, so the word both confirm
+//! afterwards is attributed and sums (1 + 2 = 3) instead of being taken for shared history
+//! (min(1, 2) = 1, the base, plus max = 2). Recording it is all [`SyncState`]'s `peers`
+//! list does — one 16-byte device identity per peer — and omitting it turned two clean
+//! installs into a permanent "initial import" and silently lost one side's confirmation.
+//! A peer is remembered whatever its envelope contained, including a device that has never
+//! learnt anything: only the ordering of the first contact changes what a later merge means.
+//!
 //! # Other merge rules
 //!
 //! * Identity is `(key, text)`, the pair the loader keeps unique and sorted.
@@ -142,6 +152,23 @@
 //! Both halves persist through the sync metadata, and a device that fails between them
 //! re-runs `extend_clear` on the next round: the boundary is idempotent, so the pending
 //! clear is completed rather than lost.
+//!
+//! ### What confirms an upload
+//!
+//! Nothing here reports whether a particular envelope reached the remote. A transport that
+//! needs that answer must get it **from the transport**: mark the exact bytes it uploaded —
+//! they are deterministic for a given profile and metadata, so a digest identifies one
+//! snapshot — and treat a successful write (or the remote's own ETag/length echo) as the
+//! receipt. It must not be inferred from the core's bookkeeping, and in particular not from
+//! the clear boundary: that figure says how much of a row's history a clear removed, which is
+//! unrelated to whether the row has been uploaded.
+//!
+//! A receipt-shaped accessor used to sit here and got this wrong — it compared a row's own
+//! lifetime against the amount a clear had covered, so a confirmation the peer had already
+//! handed back still counted as unpublished, and a cleared row counted as published. It had no
+//! production caller, so it was withdrawn rather than repaired; the case it was meant to
+//! answer is covered by the reconnect contract above, which needs no receipt because
+//! `extend_clear` only ever widens a boundary and can be retried.
 //!
 //! The residual boundary, stated rather than hidden: a transport that never reads the remote
 //! cannot name what it never saw, so a record another device published and this one has
@@ -660,6 +687,15 @@ impl SyncState {
     pub fn generation(&self) -> u32 {
         self.generation
     }
+    /// How many peers this device has ingested an envelope from.
+    ///
+    /// Informational, and the only question about peers the core answers: whether the pair is
+    /// still in the initial-import case is decided from this set, and a transport can log it to
+    /// see whether a device has ever completed a sync. It is **not** an upload receipt — nothing
+    /// in this metadata is; see the module note on what confirms an upload.
+    pub fn peers_count(&self) -> usize {
+        self.peers.len()
+    }
     /// Rows whose count this metadata currently splits.
     pub fn tracked_rows(&self) -> usize {
         self.base
@@ -670,23 +706,6 @@ impl SyncState {
             .chain(self.cleared_ids.iter())
             .collect::<BTreeSet<_>>()
             .len()
-    }
-    /// How many profile rows this device holds that no peer has been told about: rows with at
-    /// least one confirmation of this device's own that has never appeared in an envelope.
-    ///
-    /// A transport reads this before treating a clear as complete. Such a row is the learner's own
-    /// work — a word learned while offline, or after the clear — and is outside the clear's scope,
-    /// so it must be uploaded rather than assumed covered.
-    pub fn unpublished_rows(&self, profile: &Profile) -> usize {
-        profile
-            .row_states()
-            .filter(|(key, text, _, _)| {
-                let id = (key.to_string(), text.to_string());
-                let own = self.own_lifetime(profile, &id);
-                let published = self.covered_of(&id, self.device);
-                own > published
-            })
-            .count()
     }
     /// Whether a clear has named this row, so its shared base is gone and its figures are measured
     /// against the boundary alone.
@@ -1060,7 +1079,30 @@ impl SyncState {
     ///
     /// An envelope carrying this profile's own device id is ignored: that is an echo of an
     /// earlier upload, not a peer.
+    ///
+    /// **A refusal is total.** `Err` means neither the profile nor this metadata changed by one
+    /// byte, which the C ABI and the transport both promise. The merge runs against private
+    /// copies and the results are written back only on success, because the work is not a single
+    /// step: adopting a replicated clear already removes rows from the profile, and the capacity
+    /// check can only be answered after those removals. Rejecting the envelope then has to undo
+    /// them too, and an undo written by hand is exactly the kind of second implementation that
+    /// drifts. A rejected envelope is rare — one that would overrun [`MAX_PROFILE_RECORDS`] — so
+    /// the copies cost nothing on the path that matters.
     pub fn merge(
+        &mut self,
+        profile: &mut Profile,
+        peer: &SyncExport,
+    ) -> Result<MergeOutcome, SyncError> {
+        let mut staged_state = self.clone();
+        let mut staged_profile = profile.clone();
+        let outcome = staged_state.merge_in_place(&mut staged_profile, peer)?;
+        *profile = staged_profile;
+        *self = staged_state;
+        Ok(outcome)
+    }
+
+    /// The merge itself, free to mutate as it goes: [`SyncState::merge`] makes it transactional.
+    fn merge_in_place(
         &mut self,
         profile: &mut Profile,
         peer: &SyncExport,
@@ -1074,8 +1116,15 @@ impl SyncState {
             return Err(SyncError::Invalid);
         }
         if peer.rows.is_empty() && peer.clock == 0 && peer.cleared_at == 0 {
-            // A device that has never learned anything: nothing to fold in, nothing to learn
-            // about it either.
+            // A device that has never learnt anything: nothing to fold in. It is *not*
+            // nothing to learn about it, though. Two fresh installs meet exactly here, and
+            // if that meeting were forgotten the pair would stay in the initial-import case
+            // forever: the next word both of them confirm would be read as shared history
+            // and one side's confirmation would vanish. Remembering the peer is what turns
+            // the pair into a synced set, so the word both confirm afterwards is attributed
+            // and sums. That is the whole fix, and it is why this branch falls through to
+            // the bookkeeping below instead of returning early.
+            self.peers.insert(peer.device);
             return Ok(outcome);
         }
         // A clear is replicated. A peer on a lower generation is a delayed snapshot and is
@@ -1219,7 +1268,10 @@ impl SyncState {
         out.extend_from_slice(&0u32.to_le_bytes()); // CRC-32, filled in below
         out.extend_from_slice(&self.device.0);
         out.extend_from_slice(&self.cleared_at.to_le_bytes());
-        out.extend_from_slice(&u32::from(!self.peers.is_empty()).to_le_bytes());
+        // The peer *count*, not "has any peer": the decoder walks this section by length, so a
+        // one-bit answer left a set of two or more peers undecodable — the metadata was still
+        // written, and every restart then silently dropped it.
+        out.extend_from_slice(&(self.peers.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.generation.to_le_bytes());
         // One record per row that has a split, so the maps cannot disagree about which rows exist.
         let ids: BTreeSet<&RowId> = self
@@ -1228,8 +1280,12 @@ impl SyncState {
             .chain(self.own.keys())
             .chain(self.deltas.keys())
             .collect();
+        // The clear section is written below for the union of the two maps, so its count is the
+        // union's size rather than one map's.
+        let cleared: BTreeSet<&RowId> =
+            self.cleared_ids.iter().chain(self.covered.keys()).collect();
         out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.cleared_ids.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(cleared.len() as u32).to_le_bytes());
         for peer in &self.peers {
             out.extend_from_slice(&peer.0);
         }
@@ -1264,8 +1320,6 @@ impl SyncState {
         // named, including rows whose split is now empty and rows whose only mass was the shared
         // base. Without them a replica could not tell a re-learned confirmation from one the user
         // already cleared, and could not tell a cleared base from one it should restore.
-        let cleared: BTreeSet<&RowId> =
-            self.cleared_ids.iter().chain(self.covered.keys()).collect();
         for id in &cleared {
             let kept: BTreeMap<DeviceId, u32> = self
                 .covered
@@ -1316,9 +1370,8 @@ impl SyncState {
         }
         let mut state = Self::new(device);
         state.cleared_at = word(bytes, 32);
-        if word(bytes, 36) > 1 {
-            return None;
-        }
+        // A peer *count*, walked as that many 16-byte identities below. The bound keeps one
+        // damaged header from asking for an unbounded read; it is far above any real device set.
         let peers = word(bytes, 36) as usize;
         if peers > 64 {
             return None;

@@ -149,10 +149,6 @@ int32_t chengyin_profile_clear_covering_sync(ChengyinProfile *, ChengyinSync *,
  * when no clear has happened. Returns 0 or CHENGYIN_INVALID. Settings thread only. */
 int32_t chengyin_profile_complete_clear_sync(ChengyinProfile *, ChengyinSync *,
                                              const uint8_t *data, size_t length);
-/* Profile rows this device has never told a peer about, or CHENGYIN_INVALID. A transport reads
- * this before treating a clear as complete: un-uploaded rows are this device's own work and lie
- * outside the clear's scope. */
-int32_t chengyin_sync_unpublished_rows(const ChengyinProfile *, const ChengyinSync *);
 /* Idle session only; BUSY leaves state unchanged. */
 int32_t chengyin_session_set_profile(ChengyinSession *, const ChengyinProfile *);
 /* Owned immutable snapshot; allocates a handle, free with profile_free. */
