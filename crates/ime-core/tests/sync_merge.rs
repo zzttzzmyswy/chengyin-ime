@@ -174,10 +174,9 @@ fn three_devices_converge_whatever_order_they_exchange() {
             Device::seeded(id(B), &[("zhongguo", "中国", 2)]),
             Device::seeded(id(C), &[("shi", "是", 3)]),
         ];
-        // Two rounds establish the shared attribution everywhere...
-        for _ in 0..2 {
-            round(&mut devices, [0, 1]);
-        }
+        // One full mesh round establishes the shared attribution everywhere, so all three hold the
+        // same base before any of them learns anything new.
+        round(&mut devices, [0, 1]);
         // ...then two of the three learn independently, which is the card's example...
         learn(&mut devices[0].profile, "shi", "是", 1);
         learn(&mut devices[2].profile, "shi", "是", 2);
@@ -546,9 +545,10 @@ fn a_full_profile_refuses_an_oversized_merge_without_losing_local_rows() {
     );
 }
 
-/// "Clear learning" is a causal boundary: a payload from before it never comes back, a
-/// confirmation from after it arrives, and learning the same row again afterwards starts
-/// from its own count.
+/// A synced clear is a replicated boundary: a payload from before it never comes back, a
+/// confirmation made *after* it arrives, and learning the same row again starts from its own
+/// count. Per the confirmed product decision the clear removes the same learning everywhere it
+/// has reached, which is why B is told about it before it learns anything new.
 #[test]
 fn a_clear_boundary_stops_old_evidence_but_admits_new_confirmations() {
     let mut a = Device::seeded(id(A), &[("shi", "是", 3)]);
@@ -566,14 +566,18 @@ fn a_clear_boundary_stops_old_evidence_but_admits_new_confirmations() {
         "cleared learning stayed cleared"
     );
 
+    // The clear reaches B, which is the confirmed rule: one clear removes the same learning
+    // everywhere it has reached. B is left holding nothing for that row either.
+    b.merge(&a.export()).unwrap();
+    assert_eq!(b.count("shi", "是"), 0, "the clear reached B");
+
     // B confirms the row again *after* the clear: that is new evidence and crosses.
     learn(&mut b.profile, "shi", "是", 1);
-    let after_clear = b.export();
-    a.merge(&after_clear).unwrap();
+    a.merge(&b.export()).unwrap();
     assert_eq!(
         a.count("shi", "是"),
         1,
-        "only the confirmation after the clear (B had 3 before it)"
+        "only the confirmation after the clear (B held 3 before it)"
     );
 
     // A itself learns it again; that total is A's, and it travels as such.
@@ -781,5 +785,146 @@ fn a_known_wrong_merge_loses_counts_and_this_suite_detects_it() {
             .map(|(_, base, total)| total - base)
             .fold(row.base(), |sum, delta| sum.saturating_add(delta));
         assert_eq!(summed, 6, "contributors must sum to the row's count");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replicated clear: the cases the review asked for, all through the public API with synthetic
+// selections, real byte exchange and a restart that reads both halves back from bytes.
+// ---------------------------------------------------------------------------------------------
+
+/// Re-delivering the same clear changes nothing, and a delayed pre-clear snapshot cannot bring
+/// anything back — the two properties that make the clear safe to retry over a real transport.
+#[test]
+fn replaying_a_clear_and_a_late_snapshot_neither_restore_nor_erase() {
+    let mut a = Device::seeded(id(A), &[("shi", "是", 3)]);
+    let mut b = Device::seeded(id(B), &[("shi", "是", 3)]);
+    a.exchange(&mut b);
+    let before_clear = b.export();
+
+    a.state.clear(&mut a.profile);
+    let clear = a.export();
+    b.merge(&clear).unwrap();
+    assert_eq!(b.count("shi", "是"), 0, "the clear reached B");
+
+    // The same clear again, and the pre-clear snapshot after it.
+    for _ in 0..3 {
+        b.merge(&clear).unwrap();
+        b.merge(&before_clear).unwrap();
+        assert_eq!(b.count("shi", "是"), 0, "a replay restored something");
+    }
+    // A restart on both sides, then the same two envelopes once more.
+    let (mut a, mut b) = (a.restart(), b.restart());
+    assert_eq!((a.count("shi", "是"), b.count("shi", "是")), (0, 0));
+    b.merge(&clear).unwrap();
+    b.merge(&before_clear).unwrap();
+    assert_eq!(
+        b.count("shi", "是"),
+        0,
+        "cleared learning came back after a restart"
+    );
+
+    // A confirmation made after the clear still arrives, once.
+    learn(&mut a.profile, "shi", "是", 1);
+    b.merge(&a.export()).unwrap();
+    assert_eq!(b.count("shi", "是"), 1);
+    b.merge(&a.export()).unwrap();
+    assert_eq!(
+        b.count("shi", "是"),
+        1,
+        "the replay doubled the new confirmation"
+    );
+}
+
+/// A clear must not erase learning the other device has not uploaded. That independent
+/// confirmation belongs to the other device's own work, not to the content being cleared.
+#[test]
+fn a_clear_keeps_an_unpublished_confirmation_on_the_other_device() {
+    let mut a = Device::seeded(id(A), &[("shi", "是", 3)]);
+    let mut b = Device::seeded(id(B), &[("shi", "是", 3)]);
+    a.exchange(&mut b);
+    // B learns something of its own and does not upload it.
+    learn(&mut b.profile, "nihao", "你好", 1);
+
+    a.state.clear(&mut a.profile);
+    // B adopts the clear: the shared row goes, the private one stays.
+    b.merge(&a.export()).unwrap();
+    assert_eq!(b.count("shi", "是"), 0, "the shared row was cleared");
+    assert_eq!(
+        b.count("nihao", "你好"),
+        1,
+        "an unpublished confirmation of B's own must survive A's clear"
+    );
+    // And it reaches A on the next exchange, as B's contribution.
+    a.merge(&b.export()).unwrap();
+    assert_eq!(a.count("nihao", "你好"), 1);
+}
+
+/// The reviewer's second case: a row B uploaded but A never downloaded is still removed by A's
+/// clear, because the clear reaches the same learning wherever it has landed.
+#[test]
+fn a_clear_covers_a_record_the_clearing_device_never_downloaded() {
+    let mut a = Device::new(id(A));
+    let b = Device::seeded(id(B), &[("nihao", "你好", 1)]);
+    // B publishes; A has not fetched it. The transport fetches what the remote publishes before
+    // treating a clear as complete, which is what lets the clear name a record A never downloaded.
+    let on_the_server = b.export();
+    a.state.clear_covering(&mut a.profile, &on_the_server.rows);
+    let after = a.restart();
+    let (mut a, mut b) = (after, b.restart());
+    // A finally fetches, then publishes its clear.
+    a.merge(&on_the_server).unwrap();
+    assert_eq!(
+        a.count("nihao", "你好"),
+        0,
+        "the clear covers what it never saw"
+    );
+    b.merge(&a.export()).unwrap();
+    assert_eq!(
+        (a.count("nihao", "你好"), b.count("nihao", "你好")),
+        (0, 0),
+        "neither replica keeps a record the clear covered"
+    );
+}
+
+/// The reviewer's third case, extended: a word two devices first confirm *after* sync was
+/// enabled sums, and keeps summing through reversed order, a third device and a repeat upload.
+#[test]
+fn a_word_first_confirmed_after_sync_sums_in_every_order() {
+    for reversed in [false, true] {
+        let mut a = Device::seeded(id(A), &[("shi", "是", 1)]);
+        let mut b = Device::seeded(id(B), &[("shi", "是", 1)]);
+        // Sync is running: each side has folded in the other's envelope once.
+        a.exchange(&mut b);
+        // Both first confirm the same new word, 1 and 2 times.
+        learn(&mut a.profile, "nihao", "你好", 1);
+        learn(&mut b.profile, "nihao", "你好", 2);
+        let (a_out, b_out) = (a.export(), b.export());
+        if reversed {
+            b.merge(&a_out).unwrap();
+            a.merge(&b_out).unwrap();
+        } else {
+            a.merge(&b_out).unwrap();
+            b.merge(&a_out).unwrap();
+        }
+        assert_eq!(a.count("nihao", "你好"), 3, "reversed={reversed}");
+        assert_eq!(b.count("nihao", "你好"), 3, "reversed={reversed}");
+
+        // A repeat upload of the same envelope changes nothing.
+        a.merge(&b_out).unwrap();
+        b.merge(&a_out).unwrap();
+        assert_eq!((a.count("nihao", "你好"), b.count("nihao", "你好")), (3, 3));
+
+        // A third device that receives both lands on the same number.
+        let mut c = Device::new(id(C));
+        c.merge(&a.export()).unwrap();
+        c.merge(&b.export()).unwrap();
+        assert_eq!(
+            c.count("nihao", "你好"),
+            3,
+            "a third device must not double it"
+        );
+        c.merge(&a.export()).unwrap();
+        assert_eq!(c.count("nihao", "你好"), 3, "nor on a repeat");
     }
 }

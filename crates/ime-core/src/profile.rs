@@ -403,6 +403,22 @@ impl Profile {
             .map(|(i, _)| i)
             .unwrap_or(0)
     }
+    /// Remove one row. A replicated clear uses this so a row the user cleared everywhere leaves
+    /// nothing behind; unlike eviction this is not a capacity decision.
+    pub(crate) fn remove_row(&mut self, key: &str, text: &str) -> bool {
+        let at = self
+            .rows
+            .partition_point(|r| (r.key.as_ref(), r.text.as_ref()) < (key, text));
+        if self
+            .rows
+            .get(at)
+            .is_some_and(|r| (r.key.as_ref(), r.text.as_ref()) == (key, text))
+        {
+            self.rows.remove(at);
+            return true;
+        }
+        false
+    }
     /// Empty the profile in place, as the hosts' "clear learning" already does.
     /// The event clock deliberately keeps climbing: a stale peer envelope must never
     /// look newer than the clear that removed it.
