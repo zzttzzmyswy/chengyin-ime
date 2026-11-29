@@ -14,7 +14,7 @@
 # Before publishing stable, require vercmp(stable, highest published preview) > 0
 # (e.g. a higher base version, or a retained epoch on the same base).
 pkgname=fcitx5-chengyin
-pkgver=0.1.0.preview39
+pkgver=0.1.0.preview40
 pkgrel=1
 pkgdesc="Chengyin IME (preview) - Fcitx 5 full-pinyin input method with a bundled lexicon"
 arch=('x86_64')
