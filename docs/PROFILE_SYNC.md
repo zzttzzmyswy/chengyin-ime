@@ -3,7 +3,11 @@
 本页说明 `chengyin-core` 如何让两个离线副本交换学习数据，并在重复、乱序、重启之后得到同一份
 `Profile`。它是**格式与语义**的权威说明；传输（WebDAV）不在本文范围。
 
-代码：`crates/ime-core/src/sync.rs`。测试：`crates/ime-core/tests/sync_merge.rs`。
+代码：`crates/ime-core/src/sync.rs`。测试：`crates/ime-core/tests/sync_merge.rs`、
+`crates/ime-core/tests/pr66_acceptance.rs`、`crates/ime-core/tests/pr66_clear_lifecycle.rs`。
+
+信封版本为 **2**（`MSWYSYN1` + `SYNC_VERSION=2`）。版本 1 的墓碑只带一个 `through` 数字，会被误读成
+设备列表，所以两种布局不能共用版本号；版本 1 的信封被明确拒绝（`UnsupportedVersion`）。
 
 ## 为什么不能拼接档案文件
 
@@ -76,30 +80,56 @@ count(key, text) = base + own + Σ peer_delta[device]
 
 ## 删除、清除及其因果边界
 
-**没有逐条墓碑以外的删除。** 行消失的两条本地途径——容量淘汰与质量门槛——都是各端用同一套规则重算的
+**清除不是"整行删除"。** 行消失的两条本地途径——容量淘汰与质量门槛——都是各端用同一套规则重算的
 派生状态，合并会请回对端仍有证据的行；这是被测试固定的行为。
 
 **「清除学习」按 MYSWY 已确认的范围实现：开启同步后，一次清除同时清本机和同一同步档案中已同步的学习
-记录，包括其他设备已上传而发起端尚未下载的历史。** 它不依赖跨设备比较时钟，而是一个**可复制的代次**
-（generation）加**逐行墓碑**：
+记录，包括其他设备已上传而发起端尚未下载的历史。** 它不依赖跨设备比较时钟，边界落在**贡献**上而不是
+整行上。
 
-- 清除把 `generation` 加一并清空档案与归属；同时为它知道的每一行写一条墓碑，记录该行当时被吸收的
-  次数（`through`）。
-- 墓碑随信封传播。副本收到后，自己的同一行若次数 **不超过** `through` 就删除；**超过**说明是清除之后
-  的确认（重新学习，或另一台设备独立确认），保留。
-- `generation` 只升不降；`generation` 更低的信封被视为迟到快照**整份丢弃**，所以重放旧快照不会复活
-  任何内容，重复投递同一清除也是无操作。
-- 收到更高代次时，本机中该代次之前的已同步行一并删除——这正是「清除覆盖本机从未下载过的记录」的实现，
-  不需要先把它们取回来。
+### 为什么边界必须按来源设备记账
 
-**传输层必须履行的契约**：发起清除的设备用它已经知道的行动生成墓碑。若远端还发布了它从未下载的
-记录，传输层须先取回远端已发布的内容，调用 `SyncState::clear_covering(profile, published_rows)`，
-让墓碑也能命名这些行；否则那一条只能等对端自己学到这次清除。`SyncState::unpublished_rows` 报告本机
-还有多少行没被对端看到，供调用方判断「本地已全部上传」。
+首版收到清除就整行删除，于是连清除从未覆盖的确认也被删掉。三个实例各自有测试固定在
+`pr66_clear_lifecycle`：
 
-**不会被清除误删的**：本机已确认但从未上传的独立新学习。它不是被清除的内容，而是学习者自己的增量；
-测试 `a_clear_keeps_an_unpublished_confirmation_on_the_other_device` 固定这一点，它会在下一次交换时
-作为本机贡献传给对端。
+1. 一个两端已共享的词，B 离线又确认了一次。A 的清除覆盖的是**共享的那一次**，不是 B 的新增，
+   整行删除却把两次都带走了。
+2. B 收到清除后重新学了同一个词。传输层允许重试，原清除再投递一次就把重学的那一次删掉了。
+3. 断网期间清除，之后又学了新词，直到重连才读到远端已发布的记录。
+
+因此元数据保存每个来源设备的 **lifetime 总量**（含已被清除抹掉的部分），清除只抬高一个
+**covered 数额**：
+
+```text
+count = base + Σ_device (lifetime[device] - covered[device])
+```
+
+- 清除之后的确认只是抬高 `lifetime`，所以自然留下——无论它是本机重新学习，还是对端离线新增。
+- 清除只抬高 `covered`，所以同一清除重复投递是无操作，迟到的清除前快照也复活不了任何内容：
+  它的数字都在线以下。
+- 两个数字都属于同一台设备，因此从不比较两台设备的时钟。
+- 清除点名一行时，该行的共享 `base` 一并作废——`base` 描述的是用户刚刚抹掉的量，不会恢复。
+
+`generation` 只升不降；`generation` 更低的信封被视为迟到快照**整份丢弃**，所以重放清除前的上传
+不会复活任何内容。
+
+### 传输层必须履行的两半
+
+发起清除的设备只能点名它知道的记录。**已上传但本机从未下载**的记录分两步补上：
+
+| 调用 | 时机 | 作用 |
+| --- | --- | --- |
+| `SyncState::clear_covering(profile, published_rows)` | 清除当时已能读到远端 | 一次清除就点名远端已发布的记录；`clear(profile)` 是同一调用传空列表 |
+| `SyncState::extend_clear(profile, published_rows)` | 断网清除后**重连**时才读到 | 用远端已发布内容**加宽同一次清除**的边界，且不触碰本机自己的贡献 |
+
+`extend_clear` 刻意不动本机贡献，正是为了让断网期间学的新词活下来（上文第 3 条）。两者都随同步元数据
+持久化，且边界只升不降，所以失败后重试会**补齐**待完成的清除，而不是丢掉它。
+
+**不会被清除误删的**：本机已确认但从未上传的独立新学习，以及清除之后重新学习的同一个词。它们都是
+`lifetime` 高于 `covered` 的部分，会在下一次交换时作为该设备的贡献传给对端。
+
+**仍存的边界**：从不读取远端的传输层无法点名它没见过的记录，那条记录只能由对端在收到清除时删除。
+这是协议可证明的下限，不是实现缺陷。
 
 ## 同步元数据（`MSWYSYN0`）
 
@@ -107,13 +137,14 @@ count(key, text) = base + own + Σ peer_delta[device]
 丢失本文件只损失下次合并的去重能力——档案照常加载，计数仍是本机自己的数字。
 
 ```
-magic(8)="MSWYSYN0" | version(2) | reserved(2) | crc32(4) | device(16) | cleared_at(4) | peers(4) | generation(4) | rows(4) | tombstones(4)
+magic(8)="MSWYSYN0" | version(2) | reserved(2) | crc32(4) | device(16) | cleared_at(4) | peers(4) | generation(4) | rows(4) | covered_rows(4)
 peer ids: 16 字节 × peers
 每次 tracked 行：
   key_len(2) text_len(2) base(4) own(4) delta_count(2) reserved(2) key text
-  每条 delta: device(16) value(4) clock(4) reserved(4)
-墓碑：
-  key_len(2) text_len(2) through(4) key text
+  每条 delta: device(16) value(4)
+每个被清除点名的行：
+  key_len(2) text_len(2) covered_count(2) reserved(2) key text
+  每条 covered: device(16) amount(4)
 ```
 
 CRC-32 覆盖头部之后的全部内容；头部内的小字段由解码器的范围检查兜底。零值条目一律不写、不存
@@ -133,11 +164,12 @@ CRC-32 覆盖头部之后的全部内容；头部内的小字段由解码器的�
 ## 信封（`MSWYSYN1`）与按设备分文件
 
 ```
-magic(8)="MSWYSYN1" | version(2) | reserved(2) | device(16) | cleared_at(4) | clock(4) | rows(4) | generation(4) | tombstones(4) | published(4) | crc32(4)
-墓碑：
-  key_len(2) text_len(2) through(4) key text
+magic(8)="MSWYSYN1" | version(2)=2 | reserved(2) | device(16) | cleared_at(4) | clock(4) | rows(4) | generation(4) | covered_rows(4) | published(4) | crc32(4)
+被清除点名的行：
+  key_len(2) text_len(2) covered_count(2) reserved(2) key text
+  每条 covered: device(16) amount(4)
 每行： key_len(2) text_len(2) hits(2) trials(2) contributor_count(2) row_generation(2) key text
-每个 contributor： device(16) base(4) total(4) clock(4) generation(4)
+每个 contributor： device(16) base(4) total(4)
 ```
 
 行按 `(key, text)` 排序，contributor 按 `device` 排序，任一重复或乱序都按损坏拒绝。
@@ -155,15 +187,16 @@ magic(8)="MSWYSYN1" | version(2) | reserved(2) | device(16) | cleared_at(4) | cl
 
 以下情况一律拒绝，本地档案与同步元数据保持原样：magic 不符、未知新版本、CRC 不符、超出长度上限、
 行数或 contributor 数超限、`total == 0`、`total < base`、非法 key/text、重复或乱序的 `(key, text)`、
-重复 contributor、`cleared_at > clock`、以及不可用的设备身份。会超过 8192 行时返回 `Full` 并整份拒绝。
+重复 contributor 或重复 covered 设备、`covered` 数额为 0、`cleared_at > clock`、以及不可用的设备身份。会超过 8192 行时返回 `Full` 并整份拒绝。
 
 ## 复现
 
 ```sh
-cargo test -p chengyin-core --test sync_merge --locked
+cargo test --release --locked -p chengyin-core --test sync_merge --test pr66_acceptance --test pr66_clear_lifecycle --locked
 ```
 
-18 项覆盖：3→6 例子、三端多种顺序收敛、重复重放字节不变、单机/空合并无操作、对端行参与排序、
+`sync_merge` 22 项覆盖：3→6 例子、三端多种顺序收敛、重复重放字节不变、单机/空合并无操作、对端行参与排序、
 合并产物必定可加载（并证明按行拼接会被拒收）、只有宿主确认才产生证据、对端无法制造近期证据、
-合并不刷新已衰减证据、回退旧快照不回退计数、不同词与同词、满容量整份拒绝、清除边界、损坏/截断/
-未知版本拒绝、信封与元数据的往返、旧版 `MSWYUSR1` 档案并入、以及一个已知错误实现的检出证明。
+合并不刷新已衰减证据、回退旧快照不回退计数、不同词与同词、满容量整份拒绝、清除边界、清除重放与迟到快照、
+未上传增量不被别人的清除删除、远端已发布而本机未下载的记录、损坏/截断/未知版本拒绝、信封与元数据的
+往返、旧版 `MSWYUSR1` 档案并入、以及一个已知错误实现的检出证明。

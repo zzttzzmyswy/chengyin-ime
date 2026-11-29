@@ -411,16 +411,15 @@ impl SyncExport {
             }
             let mut covered: Vec<(DeviceId, u32)> = Vec::with_capacity(devices);
             for _ in 0..devices {
-                let record = bytes.get(at..at + STATE_CONTRIBUTOR).ok_or(SyncError::TooLarge)?;
+                let record = bytes
+                    .get(at..at + STATE_CONTRIBUTOR)
+                    .ok_or(SyncError::TooLarge)?;
                 at += STATE_CONTRIBUTOR;
                 let id = read_device(record, 0);
                 let amount = word(record, 16);
                 // A coverage entry is evidence only if it names a real device and removes
                 // something; a duplicate id would make the boundary ambiguous.
-                if amount == 0
-                    || !id.is_usable()
-                    || covered.iter().any(|(held, _)| *held == id)
-                {
+                if amount == 0 || !id.is_usable() || covered.iter().any(|(held, _)| *held == id) {
                     return Err(SyncError::Invalid);
                 }
                 covered.push((id, amount));
@@ -575,15 +574,12 @@ struct Fold {
 impl Fold {
     /// The count this row would hold here: the base plus every contribution above the boundary.
     fn total(&self, state: &SyncState, id: &RowId) -> u32 {
-        let own = self
-            .own
-            .saturating_sub(state.covered_of(id, state.device));
-        self.deltas.iter().fold(
-            self.base.saturating_add(own),
-            |sum, (device, lifetime)| {
+        let own = self.own.saturating_sub(state.covered_of(id, state.device));
+        self.deltas
+            .iter()
+            .fold(self.base.saturating_add(own), |sum, (device, lifetime)| {
                 sum.saturating_add(lifetime.saturating_sub(state.covered_of(id, *device)))
-            },
-        )
+            })
     }
 }
 
@@ -694,11 +690,6 @@ impl SyncState {
     fn own_of(&self, id: &RowId) -> u32 {
         self.own.get(id).copied().unwrap_or(0)
     }
-    fn peer_deltas(&self, id: &RowId) -> u32 {
-        self.deltas.get(id).map_or(0, |devices| {
-            devices.values().fold(0u32, |sum, n| sum.saturating_add(*n))
-        })
-    }
     fn covered_of(&self, id: &RowId, device: DeviceId) -> u32 {
         self.covered
             .get(id)
@@ -759,21 +750,11 @@ impl SyncState {
         self.deltas.get(id).map_or_else(
             || base.saturating_add(own),
             |devices| {
-                devices.iter().fold(
-                    base.saturating_add(own),
-                    |sum, (device, lifetime)| {
+                devices
+                    .iter()
+                    .fold(base.saturating_add(own), |sum, (device, lifetime)| {
                         sum.saturating_add(lifetime.saturating_sub(self.covered_of(id, *device)))
-                    },
-                )
-            },
-        )
-    }
-    /// The count this metadata says the row should hold, boundary applied.
-    fn total(&self, profile: &Profile, id: &RowId) -> u32 {
-        self.lifetimes(profile, id).iter().fold(
-            if self.is_cleared(id) { 0 } else { self.base_of(id) },
-            |sum, (device, lifetime)| {
-                sum.saturating_add(lifetime.saturating_sub(self.covered_of(id, *device)))
+                    })
             },
         )
     }
@@ -987,7 +968,14 @@ impl SyncState {
             let base = count.min(row.total());
             (count.saturating_sub(base), base)
         } else {
-            (local_own, if clearing { 0 } else { old_base.max(row.base()) })
+            (
+                local_own,
+                if clearing {
+                    0
+                } else {
+                    old_base.max(row.base())
+                },
+            )
         };
         // Each device's share of the row, measured against this receiver's base — which is zero
         // once a clear has retired it, so the figure becomes that device's full lifetime and the
@@ -1087,8 +1075,7 @@ impl SyncState {
             .iter()
             .filter(|(row, fold)| {
                 let id = (row.key.clone(), row.text.clone());
-                profile.row_state(&row.key, &row.text).is_none()
-                    && fold.total(self, &id) > 0
+                profile.row_state(&row.key, &row.text).is_none() && fold.total(self, &id) > 0
             })
             .count();
         if profile.entry_count() + additions > MAX_PROFILE_RECORDS {
@@ -1104,6 +1091,9 @@ impl SyncState {
         for (row, fold) in folds {
             let id = (row.key.clone(), row.text.clone());
             let local = profile.row_state(&row.key, &row.text);
+            // The row's count comes from the fold itself, with the boundary in force already
+            // applied, so it cannot drift from what the profile wrote above it.
+            let total = fold.total(self, &id);
             self.base.remove(&id);
             if fold.base != 0 {
                 self.base.insert(id.clone(), fold.base);
@@ -1119,16 +1109,10 @@ impl SyncState {
                 self.deltas.insert(id.clone(), fold.deltas);
             }
             let clearing = self.is_cleared(&id);
-            let total = self.total(profile, &id);
             match local {
                 // A cleared row whose every contributor stands at or below the boundary is not
                 // resurrected: the whole point of the clear is that this content is gone here.
                 _ if clearing && total == 0 => {
-                    if let Some((_, hits, trials, row_epoch)) = local {
-                        // Keep whatever recent evidence this device already had, so a later
-                        // re-learning of the same word starts from the right place.
-                        let _ = (hits, trials, row_epoch);
-                    }
                     if profile.remove_row(&row.key, &row.text) {
                         self.forget_split(&id);
                         outcome.removed += 1;
@@ -1238,11 +1222,8 @@ impl SyncState {
         // named, including rows whose split is now empty and rows whose only mass was the shared
         // base. Without them a replica could not tell a re-learned confirmation from one the user
         // already cleared, and could not tell a cleared base from one it should restore.
-        let cleared: BTreeSet<&RowId> = self
-            .cleared_ids
-            .iter()
-            .chain(self.covered.keys())
-            .collect();
+        let cleared: BTreeSet<&RowId> =
+            self.cleared_ids.iter().chain(self.covered.keys()).collect();
         for id in &cleared {
             let kept: BTreeMap<DeviceId, u32> = self
                 .covered
