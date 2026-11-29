@@ -894,9 +894,31 @@ impl SyncState {
     /// The card's third case turns on this: the clear happens while disconnected, the profile is
     /// persisted, the user confirms something new, and only then does the network come back. That
     /// new confirmation postdates the clear and must survive, so this call raises the boundary
-    /// only for the devices the remote publishes — never for this device's own contribution — and
-    /// keeps the same generation, because it is the *same* clear being completed rather than a
-    /// second one.
+    /// only for what the remote published *before* it saw the clear — never for this device's own
+    /// contribution, and never for a peer's post-clear work. It keeps the same generation, because
+    /// it is the *same* clear being completed rather than a second one.
+    ///
+    /// # Which published content the clear covers
+    ///
+    /// A peer's row carries the generation its newest confirmation was made under, which is
+    /// exactly the causal marker needed to tell "history this clear already removed" from "work
+    /// done after it":
+    ///
+    /// * `row.generation < self.generation` — the row predates this clear, so the peer had not
+    ///   seen it yet and everything the row reports is content the user cleared. Covered.
+    /// * `row.generation >= self.generation` — the peer has already applied this clear, so
+    ///   whatever stands above the boundary is work it did *afterwards*. Left alone.
+    ///
+    /// That second rule is what makes the reconnect safe to retry. An upload whose acknowledgement
+    /// was lost is re-driven by reading the remote again, and by then that remote is on this
+    /// generation: re-deriving the boundary from its fresh figures would swallow the confirmation
+    /// the peer made after the clear, which is the defect this rule fixes. The boundary recorded
+    /// when the clear was issued is therefore what a retry recovers, not a boundary recomputed
+    /// from whatever the remote happens to hold now.
+    ///
+    /// Rows are applied even when every device's amount comes out at zero: a row whose entire
+    /// mass is the shared base has nothing to name per device, yet that base is exactly what the
+    /// user removed, so naming the row is what retires it.
     ///
     /// Idempotent: it only ever raises a boundary, so a transport that retries after a failure
     /// completes the pending clear instead of losing it. A no-op before any clear has happened.
@@ -909,11 +931,17 @@ impl SyncState {
             .map(|row| (row.key.clone(), row.text.clone()))
             .collect();
         for id in ids {
-            let mut add: BTreeMap<DeviceId, u32> = BTreeMap::new();
-            for row in published
+            let rows: Vec<&SyncRow> = published
                 .iter()
                 .filter(|r| (r.key.as_str(), r.text.as_str()) == (id.0.as_str(), id.1.as_str()))
-            {
+                .collect();
+            if rows.iter().all(|row| row.generation >= self.generation) {
+                // The remote has already seen this clear, so it is reporting what it confirmed
+                // afterwards. Covering that would erase the very work the clear must preserve.
+                continue;
+            }
+            let mut add: BTreeMap<DeviceId, u32> = BTreeMap::new();
+            for row in rows {
                 for (device, base, total) in &row.contributors {
                     if *device == self.device {
                         continue;
@@ -923,9 +951,6 @@ impl SyncState {
                 }
             }
             add.retain(|_, amount| *amount > 0);
-            if add.is_empty() {
-                continue;
-            }
             let _ = self.apply_coverage(profile, &id, &add);
         }
     }

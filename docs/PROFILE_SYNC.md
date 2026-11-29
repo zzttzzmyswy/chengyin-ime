@@ -125,6 +125,35 @@ count = base + Σ_device (lifetime[device] - covered[device])
 `extend_clear` 刻意不动本机贡献，正是为了让断网期间学的新词活下来（上文第 3 条）。两者都随同步元数据
 持久化，且边界只升不降，所以失败后重试会**补齐**待完成的清除，而不是丢掉它。
 
+### 补齐只覆盖「清除之前」的远端内容
+
+`extend_clear` 不能用远端**当前**的数字重算边界，否则「上传成功但回执丢失」的重试会把对端在清除**之后**
+的确认一并吞掉。判据是行内的代次，它正好是一份远端数据「是否已见过这次清除」的因果标记：
+
+| 远端该行的 `generation` | 含义 | 处理 |
+| --- | --- | --- |
+| `< 本机 generation` | 对端尚未见到这次清除，整行都是被清掉的历史 | **覆盖** |
+| `>= 本机 generation` | 对端已应用这次清除，线上方是它**之后**的确认 | **跳过** |
+
+所以重试恢复的是**发起清除时记录的边界**，而不是远端此刻的状态。测试
+`completing_a_clear_only_covers_what_predates_it` 固定这一点；去掉该判据它立即失败。
+
+**没有任何设备增量也要覆盖**：两端首次导入同一个旧词时，该行整体就是一个无主的共享 `base`，
+`total − base` 对每台设备都是 0。跳过它等于让共享基数活下来，所以只要远端该行的代次更早，
+**点名行为本身**就足以让 `base` 作废。测试 `completing_a_clear_removes_an_imported_shared_base`
+固定这一点（这正是「跳过空增量」那个分支的缺陷）。
+
+### 失败与重启后的恢复契约
+
+| 阶段 | 已持久化 | 崩溃/失败后如何恢复 |
+| --- | --- | --- |
+| 清除发生 | 档案（清空后的行）、`generation`、`cleared_at`、`covered` 边界 | 三者同一份元数据一起写；读出即恢复「待补齐」状态 |
+| 补齐（`extend_clear`） | 加宽后的 `covered`、**不变的** `generation` | 重试同一调用即可；边界只升不降，重复执行无副作用 |
+| 上传回执丢失 | 无需额外状态 | 重读远端 → 因远端行代次已等于本机代次而**跳过**其清除后确认 → 再读一次完成交换 |
+
+传输层的顺序要求：**先读远端**，再 `extend_clear`，再上传，再合并对方信封。不要为了「补齐」把远端读取
+提前到断网期间的确认之前——那会把清除后的新学习也算进边界。
+
 **不会被清除误删的**：本机已确认但从未上传的独立新学习，以及清除之后重新学习的同一个词。它们都是
 `lifetime` 高于 `covered` 的部分，会在下一次交换时作为该设备的贡献传给对端。
 
@@ -192,8 +221,13 @@ magic(8)="MSWYSYN1" | version(2)=2 | reserved(2) | device(16) | cleared_at(4) | 
 ## 复现
 
 ```sh
-cargo test --release --locked -p chengyin-core --test sync_merge --test pr66_acceptance --test pr66_clear_lifecycle --locked
+cargo test --release --locked -p chengyin-core \
+  --test sync_merge --test pr66_acceptance --test pr66_clear_lifecycle \
+  --test review_clear_reconnect
 ```
+
+`pr66_clear_lifecycle` 9 项、`review_clear_reconnect` 2 项覆盖清除的完整生命周期：离线增量、重学、
+重连补齐、回执丢失后的重试、共享基数旧行、第三端与并发清除。
 
 `sync_merge` 22 项覆盖：3→6 例子、三端多种顺序收敛、重复重放字节不变、单机/空合并无操作、对端行参与排序、
 合并产物必定可加载（并证明按行拼接会被拒收）、只有宿主确认才产生证据、对端无法制造近期证据、

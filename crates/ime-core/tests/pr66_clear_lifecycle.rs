@@ -53,6 +53,81 @@ fn offline_increment_of_an_already_shared_word_survives_clear() {
     assert_eq!((a.count("shi", "是"), b.count("shi", "是")), (1, 1));
 }
 
+/// Completing an offline clear covers only what the remote published *before* it saw that clear.
+///
+/// The row's generation is the causal marker: a row still on an older generation is content the
+/// clear removed, while a row already on this generation is the peer's post-clear work. Deriving
+/// the boundary from the second kind would erase exactly what the clear has to preserve.
+#[test]
+fn completing_a_clear_only_covers_what_predates_it() {
+    let (mut a, mut b) = common_word();
+    a.state.clear(&mut a.profile);
+    let clear = a.snapshot();
+    // B takes the clear, then confirms the word again: its later envelope reports the row on this
+    // clear's generation.
+    b.receive(&clear);
+    b.learn("shi", "是");
+    let after_clear = SyncExport::decode(&b.snapshot()).unwrap();
+    assert_eq!(
+        after_clear.generation,
+        a.state.generation(),
+        "the peer reports the row under the clear it has seen"
+    );
+
+    // Completing the clear from that envelope must not cover the post-clear confirmation.
+    a.state.extend_clear(&mut a.profile, &after_clear.rows);
+    b.receive(&a.snapshot());
+    a.receive(&b.snapshot());
+    assert_eq!(
+        (a.count("shi", "是"), b.count("shi", "是")),
+        (1, 1),
+        "the confirmation made after the clear survives the reconnect"
+    );
+}
+
+/// A row whose entire mass is the shared base names no device amount — and must still be cleared.
+///
+/// Two devices that first import the same old word record it as a shared base of 1 with no
+/// per-device contribution at all, so `total - base` is zero for every device. Naming the row is
+/// what retires that base; skipping it leaves the cleared word alive on all three replicas.
+#[test]
+fn completing_a_clear_removes_an_imported_shared_base() {
+    let (mut b, mut c) = (Replica::new(b'B'), Replica::new(b'C'));
+    // Two existing copies of one confirmation meet for the first time: the overlap is unknowable,
+    // so it becomes a shared base that neither device owns.
+    b.learn("nihao", "你好");
+    c.learn("nihao", "你好");
+    let (b0, c0) = (b.snapshot(), c.snapshot());
+    b.receive(&c0);
+    c.receive(&b0);
+    let on_server = b.snapshot();
+    let published = SyncExport::decode(&on_server).unwrap();
+    assert_eq!(published.rows[0].total() - published.rows[0].base(), 0);
+    assert_eq!(
+        published.rows[0].total(),
+        1,
+        "a base of one, owned by nobody"
+    );
+
+    let mut a = Replica::new(b'A');
+    a.state.clear(&mut a.profile);
+    a.restart();
+    a.state.extend_clear(&mut a.profile, &published.rows);
+    let clear = a.snapshot();
+    b.receive(&clear);
+    c.receive(&clear);
+    a.receive(&b.snapshot());
+    assert_eq!(
+        (
+            a.count("nihao", "你好"),
+            b.count("nihao", "你好"),
+            c.count("nihao", "你好")
+        ),
+        (0, 0, 0),
+        "the shared base is content the user cleared"
+    );
+}
+
 #[test]
 fn retrying_the_same_clear_after_relearning_keeps_the_new_confirmation() {
     let (mut a, mut b) = common_word();
