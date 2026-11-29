@@ -31,11 +31,12 @@ optdepends=('systemd: daily user timer for opt-in dictionary subscriptions')
 makedepends=('cargo' 'cmake')
 checkdepends=('dbus')
 options=('!debug')
-# Pin the reviewed preview40 candidate even before its release tag exists.
+# Pin the reviewed preview41 candidate even before its release tag exists, at the
+# commit that carries this cycle's final implementation.
 # README.arch is part of this outer recipe and is shipped with the PKGBUILD.
-_commit=49a02a63d91440ebeaa25791a88a5cbd00ed5fb5
+_commit=11c2a68c1454db7b43974fdb0dc3a72c1c5f55eb
 source=("$pkgname-$_commit.tar.gz::$url/archive/$_commit.tar.gz" 'README.arch')
-sha256sums=('24b8d8779df020a532283723bca41ad47ba70d87835a2e6b38b2a798ac5798e3'
+sha256sums=('39d40646d8d8434472edc009a3347598d96d769141b1cbca513b489a8a8ea110'
             'c5fa816da5b4fa349a78cfe311934577529811e34fc42ab5387ef7c1d562ed66')
 
 prepare() {
