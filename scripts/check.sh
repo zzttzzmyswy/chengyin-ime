@@ -14,5 +14,8 @@ target/ffi-smoke
 c++ -std=c++17 -Wall -Wextra -Werror -Iinclude tests/learning_selection.cpp \
     -Ltarget/release -lchengyin_ime -Wl,-rpath,"$PWD/target/release" -o target/learning-selection
 target/learning-selection
+c++ -std=c++17 -Wall -Wextra -Werror -Iinclude tests/sync_merge_abi.cpp \
+    -Ltarget/release -lchengyin_ime -Wl,-rpath,"$PWD/target/release" -o target/sync-merge-abi
+target/sync-merge-abi
 target/release/chengyin --query nihao
 target/release/chengyin --query "xi'an"

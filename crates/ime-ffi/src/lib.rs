@@ -4,8 +4,8 @@
 #![allow(clippy::missing_safety_doc)] // The complete caller contract is in include/chengyin_ime.h.
 
 use chengyin_core::{
-    demo_dictionary, Dictionary, Key, Modifiers, Profile, Session, MAX_DICTIONARY_BYTES,
-    MAX_PROFILE_BYTES,
+    demo_dictionary, DeviceId, Dictionary, Key, Modifiers, Profile, Session, SyncState,
+    MAX_DICTIONARY_BYTES, MAX_PROFILE_BYTES, MAX_SYNC_BYTES,
 };
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
@@ -148,6 +148,183 @@ pub unsafe extern "C" fn chengyin_profile_binary(
         bytes.len() as i32
     })
 }
+/// An owned sync handle: a device identity, its clear mark and the attribution that explains a
+/// profile's counts. ABI v1 additive; only appended, never changes an existing export.
+pub struct ChengyinSync(SyncState);
+
+/// Copies 16 identity bytes into an owned handle. Refuses the degenerate identities a
+/// zero-filled or copied file yields, because those cannot tell two devices apart.
+#[no_mangle]
+pub unsafe extern "C" fn chengyin_sync_new(device: *const u8) -> *mut ChengyinSync {
+    catch_unwind(|| {
+        if device.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: caller supplies 16 readable identity bytes.
+        let mut id = [0u8; 16];
+        unsafe { ptr::copy_nonoverlapping(device, id.as_mut_ptr(), 16) };
+        let device = DeviceId::from_bytes(id);
+        if !device.is_usable() {
+            return ptr::null_mut();
+        }
+        Box::into_raw(Box::new(ChengyinSync(SyncState::new(device))))
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Reads 16 identity bytes out of a live handle. Returns 0, or INVALID for NULL.
+#[no_mangle]
+pub unsafe extern "C" fn chengyin_sync_device(sync: *const ChengyinSync, output: *mut u8) -> i32 {
+    guard(|| {
+        // SAFETY: live handle and 16 writable identity bytes, or null output.
+        let Some(sync) = (unsafe { sync.as_ref() }) else {
+            return INVALID;
+        };
+        if !output.is_null() {
+            // SAFETY: caller supplies 16 writable, nonoverlapping bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(sync.0.device().as_bytes().as_ptr(), output, 16);
+            }
+        }
+        0
+    })
+}
+
+/// Exports a profile's learned state as a merge envelope. Required bytes, no NUL; NULL or a
+/// short output writes nothing. Allocates; run it outside the input thread.
+#[no_mangle]
+pub unsafe extern "C" fn chengyin_profile_export_sync(
+    profile: *const ChengyinProfile,
+    sync: *const ChengyinSync,
+    output: *mut u8,
+    capacity: usize,
+) -> i32 {
+    guard(|| {
+        // SAFETY: live immutable profile and sync handle.
+        let (Some(profile), Some(sync)) = (unsafe { profile.as_ref() }, unsafe { sync.as_ref() })
+        else {
+            return INVALID;
+        };
+        let bytes = profile.0.export_sync(&sync.0).encode();
+        if bytes.len() > MAX_SYNC_BYTES {
+            return INVALID;
+        }
+        if !output.is_null() && capacity >= bytes.len() {
+            // SAFETY: caller supplies nonoverlapping writable capacity bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
+            }
+        }
+        bytes.len() as i32
+    })
+}
+
+/// Folds a peer envelope into a profile and its sync state in place. Returns the number of
+/// added rows plus INVALID's complement on a refusal, so a caller can tell "nothing new" from
+/// "rejected": >= 0 means merged, INVALID means the bytes were refused and nothing changed.
+#[no_mangle]
+pub unsafe extern "C" fn chengyin_profile_merge_sync(
+    profile: *mut ChengyinProfile,
+    sync: *mut ChengyinSync,
+    data: *const u8,
+    length: usize,
+) -> i32 {
+    guard(|| {
+        if profile.is_null() || sync.is_null() || (length > 0 && data.is_null()) {
+            return INVALID;
+        }
+        // SAFETY: caller grants exclusive access to both handles and readable bounded bytes.
+        let (profile, sync, bytes) = unsafe {
+            (
+                &mut *profile,
+                &mut *sync,
+                std::slice::from_raw_parts(data, length),
+            )
+        };
+        let Ok(peer) = chengyin_core::SyncExport::decode(bytes) else {
+            return INVALID;
+        };
+        // The profile is behind an Arc so a session can hold a snapshot; a merge needs to
+        // mutate it, which the exclusive handle above makes safe.
+        let merged = sync.0.merge(Arc::make_mut(&mut profile.0), &peer);
+        match merged {
+            Ok(outcome) => (outcome.added + outcome.updated) as i32,
+            Err(_) => INVALID,
+        }
+    })
+}
+
+/// Serializes the sync metadata so a worker can persist it beside the profile. Required
+/// bytes, no NUL; NULL or a short output writes nothing.
+#[no_mangle]
+pub unsafe extern "C" fn chengyin_sync_binary(
+    sync: *const ChengyinSync,
+    output: *mut u8,
+    capacity: usize,
+) -> i32 {
+    guard(|| {
+        // SAFETY: live immutable handle.
+        let Some(sync) = (unsafe { sync.as_ref() }) else {
+            return INVALID;
+        };
+        let bytes = sync.0.encode();
+        if !output.is_null() && capacity >= bytes.len() {
+            // SAFETY: caller supplies nonoverlapping writable capacity bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
+            }
+        }
+        bytes.len() as i32
+    })
+}
+
+/// Rebuilds a sync handle from metadata previously written by `chengyin_sync_binary`. NULL
+/// for anything this build cannot prove it understands; the caller then keeps the handle it
+/// had and merely loses the deduplication of the next merge.
+#[no_mangle]
+pub unsafe extern "C" fn chengyin_sync_new_binary(
+    data: *const u8,
+    length: usize,
+) -> *mut ChengyinSync {
+    if length > MAX_SYNC_BYTES || (length > 0 && data.is_null()) {
+        return ptr::null_mut();
+    }
+    catch_unwind(|| {
+        // SAFETY: caller provides initialized readable bytes for length.
+        let bytes = unsafe { std::slice::from_raw_parts(data, length) };
+        SyncState::decode(bytes).map_or(ptr::null_mut(), |state| {
+            Box::into_raw(Box::new(ChengyinSync(state)))
+        })
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Empties a profile and replaces its attribution with a clear floor. Run it on the settings
+/// thread: it allocates and must not interleave with an input context's own mutation.
+#[no_mangle]
+pub unsafe extern "C" fn chengyin_profile_clear_sync(
+    profile: *mut ChengyinProfile,
+    sync: *mut ChengyinSync,
+) -> i32 {
+    guard(|| {
+        if profile.is_null() || sync.is_null() {
+            return INVALID;
+        }
+        // SAFETY: caller grants exclusive access to both handles.
+        let (profile, sync) = unsafe { (&mut *profile, &mut *sync) };
+        sync.0.clear(Arc::make_mut(&mut profile.0));
+        0
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn chengyin_sync_free(sync: *mut ChengyinSync) {
+    if !sync.is_null() {
+        // SAFETY: caller transfers a live uniquely owned handle, once.
+        drop(unsafe { Box::from_raw(sync) });
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn chengyin_session_set_profile(
     session: *mut ChengyinSession,

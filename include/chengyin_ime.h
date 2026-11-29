@@ -21,6 +21,8 @@ extern "C" {
 typedef struct ChengyinDictionary ChengyinDictionary;
 typedef struct ChengyinSession ChengyinSession;
 typedef struct ChengyinProfile ChengyinProfile;
+/* ABI v1 additive: one device's sync identity, clear mark and attribution. */
+typedef struct ChengyinSync ChengyinSync;
 
 enum {
     CHENGYIN_ABI_VERSION = 1,
@@ -101,6 +103,34 @@ int32_t chengyin_profile_record_selection(ChengyinProfile *, const uint8_t *key,
 int32_t chengyin_profile_count(const ChengyinProfile *);
 /* Required bytes, no NUL; NULL/small output writes nothing. */
 int32_t chengyin_profile_binary(const ChengyinProfile *, uint8_t *output, size_t capacity);
+/* ---- Cross-device learning merge, ABI v1 additive (see docs/PROFILE_SYNC.md) ----
+ * Merging is pure and deterministic: the same envelopes always produce the same profile, a
+ * replayed envelope changes nothing, and a refused envelope changes nothing at all. Nothing
+ * here performs I/O; transport is the host's. All of these allocate, so none may run on the
+ * input key thread. A profile keeps its own MSWYUSR1/MSWYUSR2 format unchanged. */
+
+/* Owned handle from 16 identity bytes. NULL for NULL or a degenerate identity (all-zero, or
+ * sixteen equal bytes), because those cannot tell two copies apart. */
+ChengyinSync *chengyin_sync_new(const uint8_t *device);
+/* Copies the handle's 16 identity bytes into `output`. 0, or CHENGYIN_INVALID for NULL. */
+int32_t chengyin_sync_device(const ChengyinSync *, uint8_t *output);
+/* Rebuilds a handle from chengyin_sync_binary bytes. NULL if damaged or unknown; the caller
+ * then keeps its existing handle and loses only the next merge's deduplication. */
+ChengyinSync *chengyin_sync_new_binary(const uint8_t *data, size_t length);
+/* Required bytes, no NUL; NULL/short output writes nothing. */
+int32_t chengyin_sync_binary(const ChengyinSync *, uint8_t *output, size_t capacity);
+void chengyin_sync_free(ChengyinSync *sync);
+/* Required bytes, no NUL; NULL/short output writes nothing. Envelope for peers. */
+int32_t chengyin_profile_export_sync(const ChengyinProfile *, const ChengyinSync *,
+                                     uint8_t *output, size_t capacity);
+/* Folds one peer envelope in, updating both handles. Returns >=0 (added + updated rows), or
+ * CHENGYIN_INVALID when the envelope is corrupt, truncated, of an unknown version, internally
+ * contradictory, or would exceed the profile's capacity. A refusal mutates NOTHING. */
+int32_t chengyin_profile_merge_sync(ChengyinProfile *, ChengyinSync *,
+                                    const uint8_t *data, size_t length);
+/* Empties the profile and records a clear boundary that a peer's pre-existing content cannot
+ * cross. Settings thread only. Returns 0 or CHENGYIN_INVALID. */
+int32_t chengyin_profile_clear_sync(ChengyinProfile *, ChengyinSync *);
 /* Idle session only; BUSY leaves state unchanged. */
 int32_t chengyin_session_set_profile(ChengyinSession *, const ChengyinProfile *);
 /* Owned immutable snapshot; allocates a handle, free with profile_free. */
