@@ -217,8 +217,8 @@ class FileStore final : public LocalStore {
     const std::string &syncPath() const { return syncPath_; }
     const std::string &pendingPath() const { return pendingPath_; }
     // Counters for a settings page; never any content.
-    unsigned long commits() const;
-    unsigned long conflicts() const;
+    size_t commits() const;
+    size_t conflicts() const;
 
   private:
     std::string profilePath_;
@@ -229,8 +229,8 @@ class FileStore final : public LocalStore {
     // "the host saved in the meantime".
     std::vector<uint8_t> loadedProfile_;
     bool loaded_ = false;
-    unsigned long commits_ = 0;
-    unsigned long conflicts_ = 0;
+    size_t commits_ = 0;
+    size_t conflicts_ = 0;
 };
 
 struct SyncConfig {
@@ -389,13 +389,15 @@ class SyncService {
     // through an offline/online sequence with this; a desktop host uses `request()`.
     Status round();
 
-    // Content-free counters, safe to log.
+    // Content-free counters, safe to log. `size_t` rather than `unsigned long`: the peer and row
+    // figures they accumulate are `size_t`, and on MSVC x64 `unsigned long` is 32-bit, so the
+    // narrower type would be a truncating conversion there.
     struct Counters {
-        unsigned long rounds = 0;
-        unsigned long failed = 0;
-        unsigned long uploaded = 0;
-        unsigned long merged = 0;
-        unsigned long rejected = 0;
+        size_t rounds = 0;
+        size_t failed = 0;
+        size_t uploaded = 0;
+        size_t merged = 0;
+        size_t rejected = 0;
     };
     Counters counters() const;
 

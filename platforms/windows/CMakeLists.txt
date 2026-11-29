@@ -162,6 +162,9 @@ if(BUILD_TESTING)
     "${CHENGYIN_COMMON_DIR}/webdav_sync.cpp"
     "${CHENGYIN_COMMON_DIR}/webdav_crypto.cpp"
     "${CHENGYIN_COMMON_DIR}/webdav_winhttp.cpp")
+  # The two modules include each other by plain file name from their own directory, which is
+  # how platforms/common has always been consumed; `windows_options` only adds `include/`.
+  target_include_directories(windows_webdav_sync_test PRIVATE "${CHENGYIN_COMMON_DIR}")
   target_link_libraries(windows_webdav_sync_test PRIVATE windows_options chengyin_core winhttp)
   if(MSVC)
     target_compile_options(windows_webdav_sync_test PRIVATE /UNDEBUG)

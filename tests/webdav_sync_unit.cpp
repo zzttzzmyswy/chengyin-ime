@@ -228,7 +228,7 @@ int main() {
             std::vector<std::array<uint8_t, kDeviceBytes>> devices;
             long status = 0;
             CHECK(client.list(devices, status) == ErrorKind::None);
-            CHECK(transport.seen.size() == 2);
+            CHECK(transport.seen.size() == 2u);
             CHECK(transport.seen[0].authorization.empty());
             CHECK(transport.seen[1].authorization == "Basic " + base64(std::string("user:secret")));
             // The retried request is the same PROPFIND, not a GET.
@@ -254,7 +254,7 @@ int main() {
             std::vector<uint8_t> body;
             long status = 0;
             CHECK(client.read(identity(7), body, status) == ErrorKind::None);
-            CHECK(transport.seen.size() == 2);
+            CHECK(transport.seen.size() == 2u);
             CHECK(transport.seen[1].authorization.rfind("Digest ", 0) == 0);
             // The response hash is computed over the published HA1/HA2 with this client's own
             // cnonce, so it must be a valid 32-hex value rather than the published constant.
@@ -263,7 +263,7 @@ int main() {
             CHECK(response != std::string::npos);
             if (response != std::string::npos) {
                 const std::string value = auth.substr(response + 10, 32);
-                CHECK(value.size() == 32);
+                CHECK(value.size() == 32u);
                 CHECK(value.find_first_not_of("0123456789abcdef") == std::string::npos);
             }
             CHECK(auth.find("cnonce=\"") != std::string::npos);
@@ -281,7 +281,7 @@ int main() {
             std::vector<std::array<uint8_t, kDeviceBytes>> devices;
             long status = 0;
             CHECK(client.list(devices, status) == ErrorKind::Auth);
-            CHECK(transport.seen.size() == 1);
+            CHECK(transport.seen.size() == 1u);
         }
 
         // A wrong credential is answered once and then reported, never retried blind.
@@ -296,7 +296,7 @@ int main() {
             std::vector<std::array<uint8_t, kDeviceBytes>> devices;
             long status = 0;
             CHECK(client.list(devices, status) == ErrorKind::Auth);
-            CHECK(transport.seen.size() == 2); // the unauthenticated try and one answer
+            CHECK(transport.seen.size() == 2u); // the unauthenticated try and one answer
             CHECK(!client.retried());
         }
 
@@ -309,7 +309,7 @@ int main() {
             std::vector<std::array<uint8_t, kDeviceBytes>> devices;
             long status = 0;
             CHECK(client.list(devices, status) == ErrorKind::Auth);
-            CHECK(transport.seen.size() == 1);
+            CHECK(transport.seen.size() == 1u);
         }
 
         // A listing is read from any namespace prefix the server chose, and only `.sync` names
@@ -331,8 +331,8 @@ int main() {
             std::vector<std::array<uint8_t, kDeviceBytes>> devices;
             long status = 0;
             CHECK(client.list(devices, status) == ErrorKind::None);
-            CHECK(devices.size() == 1);
-            if (devices.size() == 1) { CHECK(devices[0] == identity(8)); }
+            CHECK(devices.size() == 1u);
+            if (devices.size() == 1u) { CHECK(devices[0] == identity(8)); }
         }
 
         // A 404 on the collection is a configuration problem, not a transient one.
@@ -360,7 +360,7 @@ int main() {
             long status = 0;
             CHECK(client.read(identity(9), bytes, status) == ErrorKind::InvalidSnapshot);
             // No retry: one request, because the same bytes cannot become small.
-            CHECK(transport.seen.size() == 1);
+            CHECK(transport.seen.size() == 1u);
             CHECK(!client.retried());
         }
 
@@ -377,7 +377,7 @@ int main() {
             std::vector<std::array<uint8_t, kDeviceBytes>> devices;
             long status = 0;
             CHECK(client.list(devices, status) == ErrorKind::Transient);
-            CHECK(transport.seen.size() == 2);
+            CHECK(transport.seen.size() == 2u);
             CHECK(client.retried());
             // The counter is the round's, not the last request's: two challenge round trips per
             // request plus the retry all count.
@@ -416,7 +416,7 @@ int main() {
         state.pending.uploadedDigest = sha256(profile);
         state.pending.hasUploadedDigest = true;
         CHECK(store.commit(state, error));
-        CHECK(store.commits() == 1);
+        CHECK(store.commits() == 1u);
 
         LocalState reloaded;
         CHECK(store.load(reloaded, error));
@@ -439,7 +439,7 @@ int main() {
             LocalState next = loaded;
             next.profile = profile;
             CHECK(!fresh.commit(next, error));
-            CHECK(fresh.conflicts() == 1);
+            CHECK(fresh.conflicts() == 1u);
             // The host's save is still the file on disk.
             CHECK(readAll(profilePath) == (std::vector<uint8_t>{'l', 'o', 'c', 'a', 'l'}));
         }

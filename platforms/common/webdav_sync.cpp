@@ -412,12 +412,12 @@ FileStore::FileStore(std::string profilePath)
       syncPath_(profilePath_ + ".sync"),
       pendingPath_(profilePath_ + ".sync.pending") {}
 
-unsigned long FileStore::commits() const {
+size_t FileStore::commits() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return commits_;
 }
 
-unsigned long FileStore::conflicts() const {
+size_t FileStore::conflicts() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return conflicts_;
 }
@@ -752,7 +752,8 @@ ErrorKind WebDavClient::ensureCollections(long &status) {
     const std::vector<std::string> urls = {directoryUrl(), devicesUrl()};
     for (const auto &url : urls) {
         HttpResponse response;
-        const ErrorKind kind = perform("MKCOL", url, {}, std::string(), 4096, response);
+        const ErrorKind kind = perform("MKCOL", url, std::vector<std::pair<std::string, std::string>>{},
+                        std::string(), 4096, response);
         status = response.status;
         // 405 means the collection already exists, which is the ordinary steady state.
         if (kind == ErrorKind::None || response.status == 405) { continue; }
@@ -808,13 +809,18 @@ ErrorKind WebDavClient::list(std::vector<std::array<uint8_t, kDeviceBytes>> &out
         if (close == std::string::npos) { break; }
         at = close + closing.size();
         std::string href = xml.substr(contentAt, close - contentAt);
-        // Strip any XML entity the server escaped into the path.
-        for (const auto &entity : {std::pair<const char *, const char *>{"&amp;", "&"},
-                                   {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}}) {
+        // Strip any XML entity the server escaped into the path. A plain array rather than a
+        // braced initialiser list: MSVC decides the element type of a mixed list differently
+        // from GCC/Clang, and this table must not depend on that.
+        static const struct {
+            const char *escaped;
+            const char *plain;
+        } kEntities[] = {{"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}};
+        for (const auto &entity : kEntities) {
             size_t position = 0;
-            while ((position = href.find(entity.first, position)) != std::string::npos) {
-                href.replace(position, std::strlen(entity.first), entity.second);
-                position += std::strlen(entity.second);
+            while ((position = href.find(entity.escaped, position)) != std::string::npos) {
+                href.replace(position, std::strlen(entity.escaped), entity.plain);
+                position += std::strlen(entity.plain);
             }
         }
         while (!href.empty() && href.back() == '/') { href.pop_back(); }
@@ -853,8 +859,9 @@ ErrorKind WebDavClient::read(const std::array<uint8_t, kDeviceBytes> &device,
     // Read exactly one byte more than the cap: the transport stops there, and this method can
     // then tell "exactly at the limit" from "over it" without ever holding more than the cap.
     HttpResponse response;
-    const ErrorKind kind = perform("GET", deviceUrl(device), {}, std::string(),
-                                   config_.maxSnapshotBytes + 1, response);
+    const ErrorKind kind =
+        perform("GET", deviceUrl(device), std::vector<std::pair<std::string, std::string>>{},
+                std::string(), config_.maxSnapshotBytes + 1, response);
     status = response.status;
     if (kind != ErrorKind::None) { return kind; }
     if (response.body.size() > config_.maxSnapshotBytes) {
@@ -867,8 +874,9 @@ ErrorKind WebDavClient::read(const std::array<uint8_t, kDeviceBytes> &device,
 ErrorKind WebDavClient::write(const std::vector<uint8_t> &bytes, long &status) {
     HttpResponse response;
     const ErrorKind kind =
-        perform("PUT", deviceUrl(config_.device), {}, std::string(bytes.begin(), bytes.end()),
-                config_.maxSnapshotBytes + 1, response);
+        perform("PUT", deviceUrl(config_.device),
+                std::vector<std::pair<std::string, std::string>>{},
+                std::string(bytes.begin(), bytes.end()), config_.maxSnapshotBytes + 1, response);
     status = response.status;
     return kind;
 }
