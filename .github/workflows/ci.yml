@@ -86,6 +86,11 @@ jobs:
           target/sync-host-test
       - name: Two devices through an isolated HTTPS WebDAV server
         run: bash tests/webdav_sync_e2e.sh
+      - name: Windows and Fcitx roles converge through one server
+        # The card allows the two desktops to be joined by handing a synthetic snapshot between CI
+        # jobs. This is the single-job form: the same driver runs both roles against one isolated
+        # server, then each side reads 1 + 2 = 3 back from its OWN persisted profile.
+        run: bash tests/sync_cross_system.sh
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -122,6 +127,19 @@ jobs:
         # The script starts its own keyring, then requires the credential section to run instead of
         # skipping; see the comment at its head.
         run: bash scripts/test_fcitx_sync_credentials.sh build/fcitx5/chengyin-sync-test
+      - name: Fcitx sync settings and status evidence
+        # The Fcitx adapter has no window: its options are in the config tool and its sync entry
+        # points are the command. This step captures both, and fails when an option or a state
+        # wording disappears.
+        run: |
+          sudo apt-get install -y imagemagick fonts-noto-cjk
+          python3 scripts/capture_fcitx_sync_ui.py --build build/fcitx5 --output-dir build/sync-ui
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fcitx-sync-ui
+          path: build/sync-ui/
+          if-no-files-found: warn
 
   windows-tsf:
     runs-on: windows-2022

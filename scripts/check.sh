@@ -42,6 +42,9 @@ if pkg-config --exists libcurl; then
         -pthread -o target/sync-host-test
     target/sync-host-test
     bash tests/webdav_sync_e2e.sh
+    # The cross-system half (stage 2, MYS-3170): the Windows and Fcitx roles exchange through one
+    # isolated server and each reads the converged count back from its own profile.
+    bash tests/sync_cross_system.sh
 else
     echo "libcurl development files are absent; skipping the desktop WebDAV sync tests" >&2
 fi

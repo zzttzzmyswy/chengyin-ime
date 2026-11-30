@@ -96,8 +96,10 @@ std::string CredentialState::headline() const {
 
 // ---------------------------------------------------------------- Host
 
-Host::Host(std::string profilePath, std::shared_ptr<CredentialStore> credentials)
+Host::Host(std::string profilePath, std::shared_ptr<CredentialStore> credentials,
+           std::string caBundle)
     : profilePath_(std::move(profilePath)), credentials_(std::move(credentials)),
+      caBundle_(std::move(caBundle)),
       settingsPath_(settingsPathFor(profilePath_)), devicePath_(devicePathFor(profilePath_)),
       syncPath_(profilePath_ + ".sync") {
     // The identity file is loaded here rather than in load() so every path that needs the
@@ -244,6 +246,7 @@ void Host::reconfigure() {
     config.serverUrl = current.serverUrl;
     config.directory = current.directory;
     config.device = device_;
+    config.caBundlePath = caBundle_;
     auto store = std::make_shared<webdav::FileStore>(profilePath_);
     auto service = std::make_shared<webdav::SyncService>(config, store);
     // The worker asks for the secret at the start of every round, never the settings thread and

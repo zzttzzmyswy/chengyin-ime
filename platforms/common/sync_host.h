@@ -89,7 +89,15 @@ class Host {
   public:
     // `profilePath` is the learning profile this host syncs (`learning.profile` on Windows,
     // `profile.bin` on Fcitx); the settings, identity and parked scopes live beside it.
-    Host(std::string profilePath, std::shared_ptr<CredentialStore>);
+    //
+    // `caBundle` is empty in every shipped build, which means the platform trust store. It exists
+    // because the transport seam already allows a private CA (`webdav::SyncConfig::caBundlePath`)
+    // and an isolated fixture on the loopback interface needs exactly that: the task card forbids
+    // pointing a test at a real server, so the certificate a test trusts has to be injectable.
+    // It is never read from a file the user can edit, so it cannot be turned into a way to weaken
+    // certificate checking in production -- `webdav_winhttp.cpp` ignores it and always uses the
+    // machine store.
+    Host(std::string profilePath, std::shared_ptr<CredentialStore>, std::string caBundle = {});
     ~Host();
     Host(const Host &) = delete;
     Host &operator=(const Host &) = delete;
@@ -177,6 +185,7 @@ class Host {
 
     std::string profilePath_;
     std::shared_ptr<CredentialStore> credentials_;
+    std::string caBundle_;
     Settings settings_;
     std::array<uint8_t, kDeviceBytes> device_{};
     std::string settingsPath_;
