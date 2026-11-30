@@ -16,7 +16,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <random>
+#include <sstream>
 #include <system_error>
 
 #ifdef _WIN32
@@ -466,6 +468,101 @@ std::string HttpResponse::header(const std::string &name) const {
         if (equalsIgnoreCase(entry.first, name)) { return entry.second; }
     }
     return std::string();
+}
+
+// ---------------------------------------------------------------- round record
+
+namespace {
+
+// A tiny `key=value` file, so a person can read it and a bug report can attach it. Every value is
+// written from a fixed word or a counter; nothing the user typed is ever in here.
+constexpr char kRoundRecordMagic[] = "ChengyinSyncRound=1\n";
+constexpr size_t kMaxRoundRecordBytes = 2048;
+
+void appendCounter(std::string &out, const char *key, size_t value) {
+    out += key;
+    out += '=';
+    out += std::to_string(value);
+    out += '\n';
+}
+
+} // namespace
+
+bool writeRoundRecord(const std::string &path, const std::array<uint8_t, kDeviceBytes> &device,
+                      const Status &status, std::string &error) {
+    error.clear();
+    std::string text = kRoundRecordMagic;
+    text += std::string("Device=") + hex(device) + "\n";
+    text += std::string("Error=") + errorName(status.error) + "\n";
+    text += std::string("Converged=") + (status.converged ? "1" : "0") + "\n";
+    text += std::string("Uploaded=") + (status.uploaded ? "1" : "0") + "\n";
+    text += std::string("CompletedClear=") + (status.completedClear ? "1" : "0") + "\n";
+    // No answer at all -- refused, timed out, TLS failed -- is the "断网待传" case, and it is the
+    // only one a later reader cannot infer from the queue: a queue is pending whether the server
+    // refused the password or was never reached. A round that finished is reachable by definition,
+    // so only a failed round with no HTTP status counts.
+    const bool unreachable = status.error != ErrorKind::None && status.httpStatus == 0;
+    text += std::string("Unreachable=") + (unreachable ? "1" : "0") + "\n";
+    appendCounter(text, "PeersListed", status.peersListed);
+    appendCounter(text, "PeersMerged", status.peersMerged);
+    appendCounter(text, "RowsMerged", status.rowsMerged);
+    const std::vector<uint8_t> bytes(text.begin(), text.end());
+    return replaceFile(path, bytes.data(), bytes.size(), error);
+}
+
+bool readRoundRecord(const std::string &path, RoundRecord &out, std::string &error) {
+    error.clear();
+    out = RoundRecord{};
+    std::vector<uint8_t> bytes;
+    if (!readFile(path, bytes, error, kMaxRoundRecordBytes)) { return false; }
+    if (bytes.empty()) { return true; }
+    const std::string text(bytes.begin(), bytes.end());
+    if (text.rfind(kRoundRecordMagic, 0) != 0) {
+        // A file this build does not recognise is "no record", not damage worth reporting: the
+        // record only ever makes a status report richer.
+        return true;
+    }
+    std::map<std::string, std::string> values;
+    std::istringstream stream(text);
+    std::string line;
+    while (std::getline(stream, line)) {
+        const auto at = line.find('=');
+        if (at == std::string::npos) { continue; }
+        values.emplace(line.substr(0, at), line.substr(at + 1));
+    }
+    const auto flag = [&values](const char *key) {
+        const auto at = values.find(key);
+        return at != values.end() && at->second == "1";
+    };
+    const auto counter = [&values](const char *key) -> size_t {
+        const auto at = values.find(key);
+        if (at == values.end()) { return 0; }
+        try {
+            return static_cast<size_t>(std::stoull(at->second));
+        } catch (...) {
+            return 0;
+        }
+    };
+    const auto named = values.find("Error");
+    if (named == values.end() || values.find("Device") == values.end()) { return true; }
+    // The identity is written as hex; a record that does not carry one is not this device's.
+    const std::string identity = values["Device"];
+    if (identity.size() != 2 * kDeviceBytes) { return true; }
+    for (size_t i = 0; i < kDeviceBytes; ++i) {
+        unsigned value = 0;
+        if (std::sscanf(identity.c_str() + 2 * i, "%2x", &value) != 1) { return true; }
+        out.device[i] = static_cast<uint8_t>(value);
+    }
+    out.present = true;
+    out.error = named->second;
+    out.converged = flag("Converged");
+    out.uploaded = flag("Uploaded");
+    out.completedClear = flag("CompletedClear");
+    out.unreachable = flag("Unreachable");
+    out.peersListed = counter("PeersListed");
+    out.peersMerged = counter("PeersMerged");
+    out.rowsMerged = counter("RowsMerged");
+    return true;
 }
 
 // ---------------------------------------------------------------- FileStore
@@ -970,13 +1067,41 @@ ErrorKind WebDavClient::write(const std::vector<uint8_t> &bytes, long &status) {
 
 namespace {
 
+// `sync_settings.cpp` owns the public predicate, but this module must not depend on it: the
+// transport is compiled on its own by the integration fixtures. The rule is the same one
+// `chengyin_sync_new` enforces -- all zero and sixteen equal bytes cannot name a device.
+bool usableIdentity(const std::array<uint8_t, kDeviceBytes> &device) {
+    bool same = true;
+    bool zero = true;
+    for (const auto byte : device) {
+        if (byte != device[0]) { same = false; }
+        if (byte != 0) { zero = false; }
+    }
+    return !zero && !same;
+}
+
 // Reads the local triple, checks the identity, and opens the two core handles.
+//
+// The identity check is unconditional, whichever entry point got here. A caller whose identity
+// disagrees with the one the transaction records is looking at another installation's profile --
+// the shape a shared or restored profile directory produces -- and adopting it would attribute
+// this device's confirmations to a stranger. Refusing, with a fixed word, is the only safe answer;
+// the caller then reports it and changes nothing.
 bool openLocal(const std::shared_ptr<LocalStore> &store,
                const std::array<uint8_t, kDeviceBytes> &device, LocalState &state, Core &core,
                ErrorKind &error, std::string &summary) {
     if (!store) {
         error = ErrorKind::Config;
         summary = "no local store";
+        return false;
+    }
+    if (!usableIdentity(device)) {
+        // Every entry point that commits has to name the installation it commits for, and this is
+        // also what `Config` reports on the settings page. The host mints and persists one at the
+        // first commit for a scope, so reaching this with nothing is a caller asking to write
+        // unattributed learning.
+        error = ErrorKind::Config;
+        summary = "no installation identity to commit under";
         return false;
     }
     std::string detail;
@@ -1072,19 +1197,30 @@ bool SyncService::request() {
 }
 
 void SyncService::publish(const Status &status) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    status_ = status;
-    hasStatus_ = true;
-    statusConsumed_ = false;
-    if (status.error == ErrorKind::Busy || status.error == ErrorKind::Disabled) { return; }
-    ++counters_.rounds;
-    if (status.error != ErrorKind::None) {
-        ++counters_.failed;
-        return;
+    std::function<void(const Status &)> observer;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_ = status;
+        hasStatus_ = true;
+        statusConsumed_ = false;
+        if (status.error == ErrorKind::Busy || status.error == ErrorKind::Disabled) {
+            // A cancelled or switched-off round is not an outcome anyone can act on: reporting it
+            // would make the persisted record say "the last round failed" for a shutdown.
+            return;
+        }
+        ++counters_.rounds;
+        if (status.error != ErrorKind::None) {
+            ++counters_.failed;
+        } else {
+            if (status.uploaded) { ++counters_.uploaded; }
+            counters_.merged += status.peersMerged;
+            counters_.rejected += status.peersRejected;
+        }
+        observer = roundObserverHook_;
     }
-    if (status.uploaded) { ++counters_.uploaded; }
-    counters_.merged += status.peersMerged;
-    counters_.rejected += status.peersRejected;
+    // Called with no lock held: the host writes it down, and a host lock taken from inside this
+    // module's mutex would order the two the wrong way round.
+    if (observer) { observer(status); }
 }
 
 bool SyncService::poll(Status &out) {
@@ -1112,6 +1248,11 @@ void SyncService::setCredentials(Credentials credentials) {
 void SyncService::setMergeObserverHook(std::function<void()> hook) {
     std::lock_guard<std::mutex> lock(mutex_);
     mergeObserverHook_ = std::move(hook);
+}
+
+void SyncService::setRoundObserverHook(std::function<void(const Status &)> hook) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    roundObserverHook_ = std::move(hook);
 }
 
 void SyncService::setCredentialProvider(std::function<Credentials()> provider) {
@@ -1418,6 +1559,10 @@ ClearOutcome SyncService::clear(bool synchronized) {
     LocalState state;
     Core core;
     std::string detail;
+    // The clear names the identity the host commits under, and `openLocal` checks it against the one
+    // the transaction already records. Whether sync is on decides what happens to the remote, never
+    // whether the local half is allowed to run -- an installation that never configured sync is
+    // exactly where the local half matters most.
     if (!openLocal(store_, config_.device, state, core, outcome.error, detail)) { return outcome; }
     if (synchronized) {
         if (chengyin_profile_clear_sync(core.profile(), core.sync()) < 0) {
@@ -1427,6 +1572,12 @@ ClearOutcome SyncService::clear(bool synchronized) {
     } else {
         // Retire this copy. Published history remains available at its original URL.
         // The new source records independent confirmations, including the same word.
+        //
+        // The retired source has to be an identity the core has not already seen, because the core
+        // refuses one that is already in play: a copy cannot be retired in favour of itself. A
+        // fresh draw satisfies that for every shape of the transaction -- no metadata yet (the
+        // handle is then built from the committed identity), metadata naming the original source,
+        // or metadata naming a previous clear's source.
         std::random_device entropy;
         for (auto &byte : state.source) { byte = static_cast<uint8_t>(entropy()); }
         if (chengyin_profile_reset_local_source(core.profile(), core.sync(), state.source.data()) < 0) {
@@ -1447,8 +1598,26 @@ ClearOutcome SyncService::clear(bool synchronized) {
     if (!store_->commit(state, detail)) { outcome.error = ErrorKind::Storage; return outcome; }
     ++localRevision_;
     outcome.applied = true;
+    outcome.pending = state.pending;
     if (synchronized) { request(); }
     return outcome;
+}
+
+RoundSummary SyncService::summarize(const std::array<uint8_t, kDeviceBytes> &device) {
+    RoundSummary summary;
+    LocalState state;
+    Core core;
+    ErrorKind error = ErrorKind::None;
+    std::string detail;
+    // The same entry point the clear uses, so a status command reports on the transaction this
+    // device actually wrote and refuses to summarise another installation's.
+    if (!openLocal(store_, device, state, core, error, detail)) { return summary; }
+    summary.recorded = state.hasDevice;
+    summary.clearPending = state.pending.clearPending;
+    summary.acknowledged = state.pending.hasUploadedDigest && !state.pending.clearPending;
+    if (state.pending.needsUpload) { ++summary.pendingRounds; }
+    if (state.pending.clearPending) { ++summary.pendingRounds; }
+    return summary;
 }
 
 } // namespace webdav

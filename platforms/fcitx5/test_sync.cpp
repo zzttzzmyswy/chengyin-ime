@@ -508,7 +508,124 @@ int main() {
         }
     });
 
-    // ---- the owning process is the only one that syncs ------------------------------
+    // ---- repeated default clears, and the first enable after them ------------------
+    //
+    // MYS-3178's first case, driven through the running engine exactly as the second review
+    // described it: learn, clear by default, learn another word, clear by default again. The second
+    // clear used to answer `config` and leave the new word on disk, then a first configure of the
+    // loopback service answered `config` as well. Counts are read from the disk, not from memory.
+    steps.push_back([&] {
+        auto *host = engine.syncHost();
+        if (host == nullptr) { return; }
+        // Back to an installation that has never configured sync: that is the state the review
+        // exercised, and it is what a fresh user has.
+        chengyin::EngineConfig reset(lexicon);
+        fcitx::RawConfig raw;
+        reset.save(raw);
+        engine.setConfig(raw);
+        check(!engine.syncHost()->settings().configured(), "8.1 sync is unconfigured again");
+
+        // Old word, then the default clear.
+        driver.clearCommitted();
+        driver.type("ma");
+        check(driver.choose("马"), "8.2 the old word is selected");
+        check(engine.flushLearning(10000), "8.3 the old word reached the disk");
+        auto *second = engine.syncHost();
+        if (second == nullptr) { return; }
+        std::string error;
+        auto outcome = second->clearLearning(error);
+        check(outcome.applied, "8.4 the first default clear applies", error);
+
+        // Another word, then the default clear again -- the one that used to fail. The fixture
+        // lexicon has one row, so the "other word" is the same row learned afresh: what changes
+        // between the two clears is the profile content, which is all the reviewer's case needs.
+        driver.clearCommitted();
+        driver.type("ma");
+        check(driver.choose("马"), "8.5 the new selection is made after the first clear");
+        check(engine.flushLearning(10000), "8.6 it reached the disk");
+        error.clear();
+        outcome = second->clearLearning(error);
+        check(outcome.applied, "8.7 the repeated default clear applies", error);
+        check(outcome.error == chengyin::webdav::ErrorKind::None,
+              "8.8 and reports no configuration problem");
+        const auto bytes = readFile(profilePath);
+        auto *stored = chengyin_profile_new(
+            bytes.empty() ? nullptr : reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+        check(stored != nullptr, "8.9 the cleared profile parses");
+        if (stored != nullptr) {
+            check(chengyin_profile_count(stored) == 0, "8.10 the disk holds no row after the second clear",
+                  std::to_string(chengyin_profile_count(stored)));
+            chengyin_profile_free(stored);
+        }
+
+        // Learning after the second clear still lands.
+        driver.clearCommitted();
+        driver.type("ma");
+        check(driver.choose("马"), "8.11 a third selection is still possible");
+        check(engine.flushLearning(10000), "8.12 it reaches the disk");
+        check(engine.profileError().empty(), "8.13 no external-change error after two clears",
+              engine.profileError());
+    });
+    steps.push_back([&] {
+        // The first time the account is configured must adopt the identity the clears committed
+        // under, not mint a second one: a second identity is what made the next clear refuse.
+        auto *host = engine.syncHost();
+        if (host == nullptr) { return; }
+        check(!host->settings().configured(), "9.1 still unconfigured before the first enable");
+        const auto before = readFile(dataHome + "/chengyin/sync.device");
+        check(!before.empty(), "9.2 the clears left one installation identity on disk");
+        const_cast<chengyin::SyncConfig *>(&*config.sync)->enabled.setValue(true);
+        const_cast<chengyin::SyncConfig *>(&*config.sync)->server.setValue("https://127.0.0.1:9/dav");
+        const_cast<chengyin::SyncConfig *>(&*config.sync)->directory.setValue("chengyin/v1");
+        const_cast<chengyin::SyncConfig *>(&*config.sync)->account.setValue("chengyin-sync-loopback");
+        fcitx::RawConfig raw;
+        config.save(raw);
+        engine.setConfig(raw);
+        auto *enabled = engine.syncHost();
+        if (enabled == nullptr) { return; }
+        check(enabled->settings().configured(), "9.3 the first enable configures the host");
+        check(readFile(dataHome + "/chengyin/sync.device") == before,
+              "9.4 and the identity the clears used is the one it adopts");
+        // A clear now covers the synced history as well: with the loopback service unreachable it
+        // is still a local commit, and its remote obligation is queued rather than reported as a
+        // configuration problem.
+        std::string error;
+        const auto outcome = enabled->clearLearning(error);
+        check(outcome.applied, "9.5 a clear after the first enable applies", error);
+        check(outcome.pending.clearPending, "9.6 and queues the synced-history part");
+    });
+
+    // ---- the round state is the profile's, not this process's ------------------------
+    //
+    // MYS-3178's second case: `chengyin-sync state` runs in a terminal while the engine runs the
+    // rounds. The terminal cannot read the worker's memory, so the host writes each finished round
+    // down beside the profile and both report from it. What is asserted here is the mechanism the
+    // command relies on, through the same shared host the command builds.
+    steps.push_back([&] {
+        auto *host = engine.syncHost();
+        if (host == nullptr) { return; }
+        // A second host on this profile is a client: it never runs a worker, which is exactly the
+        // position `chengyin-sync state` is in.
+        auto store = std::make_shared<chengyin::sync::SecretServiceCredentialStore>();
+        chengyin::sync::Host command(profilePath, store);
+        std::string error;
+        check(command.load(error), "10.1 the status command loads its own host", error);
+        check(!command.owner(), "10.2 and it is not the worker owner");
+        // Its answer names the profile's state, not "another process has it": the queue the clear
+        // above left is visible from here, because it is on disk.
+        const auto state = command.syncState();
+        check(state.configured, "10.3 the command sees the configured relationship");
+        check(state.pendingUpload, "10.4 and the upload the clear left owed");
+        check(state.pendingClear, "10.5 and the synced-history part it owes");
+        check(!state.runningHere, "10.6 without claiming a round is running here");
+        // The record the owner writes is what makes a finished round reportable from here.
+        chengyin::webdav::RoundRecord record;
+        std::string recordError;
+        chengyin::webdav::readRoundRecord(profilePath + ".sync.round", record, recordError);
+        // Format-level behaviour is covered by the host suite; here the point is that a client can
+        // read the file at all, with no worker and no lock of its own.
+        check(recordError.empty(), "10.7 a client can read the round record", recordError);
+    });
     steps.push_back([&] {
         auto *host = engine.syncHost();
         if (host == nullptr) { return; }

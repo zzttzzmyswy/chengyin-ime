@@ -86,6 +86,36 @@ Basic 和 Digest 都可以使用应用专用密码。Digest 支持 MD5、qop=aut
 - **同步开启**时，`clearLocalLearning()` 在本地事务写入空档案、同一次清除的边界及 `clearPending`，随即通知 worker。即使凭据不可用或服务停机，本机也可立即重新学习。后台逐份读取已上传的快照，调用 `chengyin_profile_complete_clear_sync` 补齐边界。对端尚未上传的独立增量和清除后的重学由核心保留。
 - **同步关闭**时，只清除本地副本。之后的确认使用新的来源身份，原来源已发布的快照保留。重新启用后，已发布历史可以重新下载，同词的新确认独立累加。新来源从独立时钟开始，继承上一次同步清除的代次和覆盖范围。若那次清除仍待上传，重启后后台继续补齐；若已经完成，对端随后的确认仍保留。安装身份稳定，当前来源身份随事务恢复。已发布的旧来源仍占一个远端设备名额，达到容量上限会报告错误。
 - `ClearOutcome::applied` 表示本地已提交。远端完成情况由 `poll()` 的 `completedClear` 返回。
+- **未配置同步的安装同样可以清除，且可以重复清除。** 清除提交时使用的就是本安装的持久身份：首次清除会经
+  `loadDeviceFile` 创建 `sync.device`，此后无论重启、重复清除，还是随后首次配置账户，都用同一份身份。
+  此前每次清除临时铸造一个新身份，第二次清除便被当成"另一个已存在的设备身份"而整份拒绝（报告 `config`
+  且本机学习原样保留），首次配置也会与清除写下的身份不一致。`Host::applySettings` 首次配置时复用该身份，
+  因此"清除 → 配置 → 再清除"始终落在同一份档案上。
+- 真正属于另一台安装的档案仍然拒绝：`openLocal` 对每一处提交入口都无条件比对事务记录的身份与本次身份，
+  只有身份一致才采纳，不一致一律报告 `config` 并保持本地文件不变。
+- 同步开启时的清除必须同时排入远端义务。`Host::clearLearning` 按当前 `Enabled` 设置构造清除服务；
+  若该开关未同步给服务，`clearLocalLearning()` 会退化成仅本机清除，本机词频归零而该同步档案已同步的记录
+  仍在——这与产品决定不符，现已由用例固定在 `clearPending` 上。
+
+### 跨进程的轮次状态
+
+一次同步轮次只发生在持有 worker 的那个进程里：Windows 通常是 TSF 宿主，Fcitx 通常是插件进程。设置页与
+`chengyin-sync state` 往往在另一个进程里，读不到 worker 的内存。
+
+因此 worker 每完成一轮，就把它写进档案旁的 `<profile>.sync.round`（`ChengyinSyncRound=1`、本安装身份、
+固定词形式的错误类与计数）。该文件只有计数与固定词，没有服务地址、账户、拼写或文本，可以直接展示或附到
+问题报告里。`Host::syncState()` 随即把两处证据合成同一个答案：
+
+| 证据 | 来源 |
+| --- | --- |
+| 最近一轮的错误类、是否收敛、是否上传、对端合并数、变更行数 | `sync.round`，或本进程自己更新的那次轮次 |
+| 是否还欠上传、是否还欠清除 | `<profile>.sync.pending`（`SyncService::summarize`） |
+| 是否本进程正在跑 | 本进程的 worker |
+| 是否断网待传 | 最近一轮失败且完全没有 HTTP 响应（`Unreachable`） |
+
+于是任何进程都能区分：**未运行**（无记录且已启用）、**成功**（最近一轮 `ok` 且无待办）、**断网待传**
+（待办 + 最近一轮无响应）、**有待补传**（待办 + 最近一轮已到达服务）、**尚未配置**。记录中的身份与当前
+身份不符（换了档案或换了安装身份）时不采纳，避免把上一份关系的轮次当成这一次的。
 
 ## 文件与中断恢复
 
@@ -104,6 +134,8 @@ Basic 和 Digest 都可以使用应用专用密码。Digest 支持 MD5、qop=aut
 ```sh
 bash tests/webdav_sync_e2e.sh
 CARGO_PROFILE_TEST_OPT_LEVEL=3 bash scripts/check.sh
+# 重复本机清除、首次启用与跨进程轮次状态（回环 HTTPS + 三个独立进程）
+bash tests/sync_loopback.sh
 # 宿主层（无网络、无凭据库）
 c++ -std=c++17 -Wall -Wextra -Werror -Iinclude -Iplatforms/common \
   tests/sync_host_unit.cpp platforms/common/{sync_host,sync_settings,webdav_sync,webdav_crypto,webdav_curl}.cpp \
@@ -116,5 +148,9 @@ build/windows-msvc/Release/windows_sync_test.exe
 ```
 
 第一条命令使用回环 HTTPS 服务、临时证书和两个合成档案，覆盖 Basic/Digest、1+2 收敛、重复重放、离线清除、恢复、拒绝认证、超时、5xx、超大快照、上传回执丢失和上传中的学习。第二条还执行无网络的逐提交点恢复与写入失败测试。
+
+`tests/sync_loopback.sh` 用同一个隔离服务把 MYS-3178 的两个复验场景跑成三个独立进程：未配置同步时"学习 →
+默认清除 → 再学习 → 再默认清除"逐步读盘（1 → 0 → 1 → 0 → 1），随后首次配置同一服务并完成一次真实轮次，
+最后由第三个进程在读不到 worker 内存的情况下报告该轮结果。
 
 Windows CI 在临时 runner 上使用 `tests/webdav_winhttp_tls.py` 验证未知 CA、受信任 CA 及主机名错误。它只导入当次生成的测试根证书，并按指纹移除。此阶段的验证范围为共享模块和隔离服务。

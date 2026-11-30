@@ -174,19 +174,36 @@ int main(int argc, char **argv) {
         // The credential is reported as a state, never as content.
         host.refreshCredential();
         std::printf("凭据：%s\n", host.credentialState().headline().c_str());
-        // The last round lives in the process that ran it; a client can only report what it has.
-        if (host.owner()) {
-            chengyin::webdav::Status status;
-            if (host.lastStatus(status)) {
-                std::printf("上一轮：%s，%s，上传%s，对端 %zu/%zu 合并，变更 %zu 行\n",
-                            chengyin::webdav::errorName(status.error), status.converged ? "已收敛" : "未收敛",
-                            status.uploaded ? "完成" : "未完成", status.peersMerged,
-                            status.peersListed, status.rowsMerged);
-            } else {
-                std::fputs("上一轮：本进程尚未运行同步轮次\n", stdout);
-            }
+        // The last round is not this process's to know: whoever runs the worker writes each
+        // finished round down beside the profile, so this prints the same answer whether the
+        // terminal or the running Fcitx is the owner.
+        const auto state = host.syncState();
+        if (!state.configured) {
+            std::fputs("上一轮：尚未配置账户\n", stdout);
+            return 0;
+        }
+        if (state.runningHere) { std::fputs("正在同步…\n", stdout); }
+        if (!state.ran) {
+            std::fputs(state.enabled ? "上一轮：尚未运行（已启用，等待首轮）\n"
+                                     : "上一轮：尚未运行（同步已关闭）\n",
+                       stdout);
+            return 0;
+        }
+        std::printf("上一轮：%s，%s，上传%s，对端 %zu/%zu 合并，变更 %zu 行\n",
+                    state.round.error.c_str(), state.round.converged ? "已收敛" : "未收敛",
+                    state.round.uploaded ? "完成" : "未完成", state.round.peersMerged,
+                    state.round.peersListed, state.round.rowsMerged);
+        if (state.round.completedClear) { std::fputs("        同步清除已补齐\n", stdout); }
+        if (state.pendingClear) {
+            std::fputs("本轮结果：清除待续传（重连后补齐该同步档案已同步的记录）\n", stdout);
+        } else if (state.pendingUpload && state.offline) {
+            std::fputs("本轮结果：断网待传（本机学习照常，重连后自动补传）\n", stdout);
+        } else if (state.pendingUpload) {
+            std::fputs("本轮结果：有待上传的改动（下一轮补传）\n", stdout);
+        } else if (state.synced) {
+            std::fputs("本轮结果：已同步\n", stdout);
         } else {
-            std::fputs("上一轮：由另一个 Fcitx 进程持有后台任务，本进程无轮次状态\n", stdout);
+            std::fputs("本轮结果：未完成，详见上一轮\n", stdout);
         }
         return 0;
     }

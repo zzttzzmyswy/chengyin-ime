@@ -681,6 +681,306 @@ void testDamagedSettingsReported() {
     CHECK(readText(box.path("sync.conf")).find("http://plain/x") != std::string::npos);
 }
 
+// ---------------------------------------------------------------- repeated clears (MYS-3178)
+
+// The second review's first case, reproduced exactly: an installation that never configured sync
+// learns a word, clears, learns another word and clears again. The second clear used to report
+// `config` and leave the new word on disk, because the host minted a throwaway identity per call
+// and the store then saw its own previous commit as another device's file.
+//
+// The sequence is run through `Host` with a credential store that has nothing, which is the state
+// the review described. Every count below is read back off the disk, not out of memory.
+void testRepeatedDefaultClear() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    Host host(box.profile(), credentials);
+    std::string error;
+    CHECK(host.load(error));
+    CHECK(!host.settings().configured());
+
+    // Round 1: the old word.
+    CHECK(seedProfile(box.profile(), "nihao", "你好"));
+    CHECK(!profileIsEmpty(box.profile()));
+    std::string clearError;
+    auto outcome = host.clearLearning(clearError);
+    check(outcome.applied, clearError.c_str());
+    CHECK(profileIsEmpty(box.profile()));
+
+    // Round 2: a different word, then the default clear again. This is the one that used to fail.
+    CHECK(seedProfile(box.profile(), "wu", "吴"));
+    CHECK(!profileIsEmpty(box.profile()));
+    clearError.clear();
+    outcome = host.clearLearning(clearError);
+    check(outcome.applied, clearError.c_str());
+    CHECK(outcome.error == webdav::ErrorKind::None);
+    CHECK(profileIsEmpty(box.profile()));
+
+    // Learning after the second clear still lands: the clear must not leave the file in a shape the
+    // writer refuses.
+    CHECK(seedProfile(box.profile(), "ma", "马"));
+    CHECK(!profileIsEmpty(box.profile()));
+
+    // The identity the two clears used is a persisted one, not a throwaway: exactly one identity
+    // file, and it is the one a later configuration adopts.
+    std::array<uint8_t, kDeviceBytes> device{};
+    bool present = false;
+    CHECK(readDeviceFile(box.path("sync.device"), device, present, error));
+    CHECK(present);
+    CHECK(usableDevice(device));
+
+    // Now configure a relationship for the first time. It must adopt that identity rather than
+    // mint a second one, or the profile the clear wrote is refused as another device's.
+    Settings settings;
+    settings.account = "tester";
+    settings.serverUrl = "https://127.0.0.1:9/dav";
+    settings.directory = "chengyin/v1";
+    settings.enabled = true;
+    CHECK(host.applySettings(settings, error));
+    std::array<uint8_t, kDeviceBytes> after{};
+    bool stillPresent = false;
+    CHECK(readDeviceFile(box.path("sync.device"), after, stillPresent, error));
+    CHECK(stillPresent);
+    CHECK(after == device);
+
+    // And a clear issued AFTER sync was switched on still applies, with its remote obligation
+    // queued. This is the "first enable then clear" half of the case.
+    clearError.clear();
+    outcome = host.clearLearning(clearError);
+    check(outcome.applied, clearError.c_str());
+    CHECK(profileIsEmpty(box.profile()));
+    CHECK(outcome.pending.clearPending);
+    CHECK(outcome.pending.needsUpload);
+}
+
+// The control the review described: skipping the first clear must still report the expected
+// transient state rather than a configuration failure. A configured host whose server cannot be
+// reached is "pending", never "config".
+void testFirstEnableDoesNotReportConfig() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    Host host(box.profile(), credentials);
+    std::string error;
+    CHECK(host.load(error));
+    CHECK(seedProfile(box.profile(), "wu", "吴"));
+
+    Settings settings;
+    settings.account = "tester";
+    settings.serverUrl = "https://127.0.0.1:9/dav";
+    settings.enabled = true;
+    CHECK(host.applySettings(settings, error));
+    CHECK(host.settings().configured());
+
+    // The clear after the first enable is a local commit; the network part is only queued. It must
+    // not report a configuration problem -- the configuration is exactly what was just saved.
+    std::string clearError;
+    const auto outcome = host.clearLearning(clearError);
+    check(outcome.applied, clearError.c_str());
+    CHECK(outcome.error == webdav::ErrorKind::None);
+    CHECK(profileIsEmpty(box.profile()));
+    CHECK(outcome.pending.clearPending);
+    // The state the page reports for the queued obligation is "pending", not "configuration".
+    CHECK(conditionForError(webdav::errorName(webdav::ErrorKind::Transient), false) ==
+          Condition::Pending);
+}
+
+// A restart between two clears: the second process has never seen an identity in memory and has to
+// find the persisted one. This is the shape a user produces by clearing today and again tomorrow.
+void testClearSurvivesRestart() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    {
+        Host first(box.profile(), credentials);
+        std::string error;
+        CHECK(first.load(error));
+        CHECK(seedProfile(box.profile(), "nihao", "你好"));
+        std::string clearError;
+        CHECK(first.clearLearning(clearError).applied);
+        CHECK(profileIsEmpty(box.profile()));
+    }
+    CHECK(seedProfile(box.profile(), "wu", "吴"));
+    {
+        Host second(box.profile(), credentials);
+        std::string error;
+        CHECK(second.load(error));
+        std::string clearError;
+        const auto outcome = second.clearLearning(clearError);
+        check(outcome.applied, clearError.c_str());
+        CHECK(profileIsEmpty(box.profile()));
+    }
+    // And a third clear, still in a process that loaded no identity (sync unconfigured), works too.
+    CHECK(seedProfile(box.profile(), "ma", "马"));
+    {
+        Host third(box.profile(), credentials);
+        std::string error;
+        CHECK(third.load(error));
+        std::string clearError;
+        CHECK(third.clearLearning(clearError).applied);
+        CHECK(profileIsEmpty(box.profile()));
+    }
+}
+
+// A profile directory that really does belong to another installation is still refused: the
+// protection this fix had to keep. Two identities, one transaction, must not be reconciled.
+void testForeignIdentityStillRefused() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    std::string error;
+    Host host(box.profile(), credentials);
+    CHECK(host.load(error));
+    // Commit once so the transaction records an identity.
+    CHECK(seedProfile(box.profile(), "nihao", "你好"));
+    std::string clearError;
+    CHECK(host.clearLearning(clearError).applied);
+    // Replace the identity file with another installation's, as restoring a backup of a different
+    // machine would.
+    std::array<uint8_t, kDeviceBytes> foreign{};
+    CHECK(freshDevice(foreign));
+    std::array<uint8_t, kDeviceBytes> original{};
+    bool present = false;
+    CHECK(readDeviceFile(box.path("sync.device"), original, present, error));
+    CHECK(present);
+    while (foreign == original) { CHECK(freshDevice(foreign)); }
+    CHECK(saveDeviceFile(box.path("sync.device"), foreign, error));
+
+    // A clear now refuses instead of adopting the other identity's transaction, and the profile is
+    // left exactly as it was.
+    CHECK(seedProfile(box.profile(), "wu", "吴"));
+    Host other(box.profile(), credentials);
+    CHECK(other.load(error));
+    clearError.clear();
+    const auto outcome = other.clearLearning(clearError);
+    CHECK(!outcome.applied);
+    CHECK(outcome.error == webdav::ErrorKind::Config);
+    CHECK(!clearError.empty());
+    CHECK(!profileIsEmpty(box.profile()));
+}
+
+// ---------------------------------------------------------------- cross-process round state
+
+// The second review's second case. The engine process runs the rounds; a terminal runs
+// `chengyin-sync state` in a different process. The terminal cannot see the worker's memory, so the
+// owner writes each finished round down and both report from that record plus the persisted queue.
+//
+// These checks drive the pieces that make that answer, with no network: the record's own round trip
+// and the classification `SyncState` builds out of it.
+void testRoundStateSurvivesProcesses() {
+    Sandbox box;
+    const std::string recordPath = box.profile() + ".sync.round";
+    std::array<uint8_t, kDeviceBytes> device{};
+    CHECK(freshDevice(device));
+
+    // No record yet: a fresh installation reports "nothing has run", not "another process has it".
+    webdav::RoundRecord none;
+    std::string error;
+    CHECK(webdav::readRoundRecord(recordPath, none, error));
+    CHECK(!none.present);
+    CHECK(!none.remoteReached());
+
+    // A successful round, written by the owner.
+    webdav::Status ok;
+    ok.converged = true;
+    ok.uploaded = true;
+    ok.httpStatus = 207;
+    ok.peersListed = 1;
+    ok.peersMerged = 1;
+    ok.rowsMerged = 3;
+    CHECK(webdav::writeRoundRecord(recordPath, device, ok, error));
+    webdav::RoundRecord read;
+    CHECK(webdav::readRoundRecord(recordPath, read, error));
+    CHECK(read.present);
+    CHECK(read.device == device);
+    CHECK(read.error == "ok");
+    CHECK(read.converged);
+    CHECK(read.uploaded);
+    CHECK(read.rowsMerged == 3u);
+    CHECK(read.peersMerged == 1u);
+    CHECK(read.remoteReached());
+    // The file holds counters and a fixed word; nothing the user typed can be in it.
+    const std::string text = readText(recordPath);
+    CHECK(text.find("Device=") != std::string::npos);
+    CHECK(text.find("119") == std::string::npos);
+
+    // An offline round: no answer at all. That is the one classification a later reader cannot
+    // recover from the queue alone, so it has to be recorded.
+    webdav::Status offline;
+    offline.error = webdav::ErrorKind::Transient;
+    offline.httpStatus = 0;
+    CHECK(webdav::writeRoundRecord(recordPath, device, offline, error));
+    CHECK(webdav::readRoundRecord(recordPath, read, error));
+    CHECK(read.error == "transient");
+    CHECK(read.unreachable);
+    CHECK(!read.remoteReached());
+
+    // A record written under another identity says nothing about this one: that is how a previous
+    // scope's or a replaced identity's round is kept from being reported as this device's.
+    std::array<uint8_t, kDeviceBytes> other{};
+    CHECK(freshDevice(other));
+    while (other == device) { CHECK(freshDevice(other)); }
+    CHECK(webdav::writeRoundRecord(recordPath, other, ok, error));
+    CHECK(webdav::readRoundRecord(recordPath, read, error));
+    CHECK(read.present);
+    CHECK(!(read.device == device));
+
+    // A damaged or foreign file is "no record", never an error the page has to report.
+    std::ofstream(recordPath, std::ios::trunc) << "garbage\n";
+    CHECK(webdav::readRoundRecord(recordPath, read, error));
+    CHECK(!read.present);
+    std::filesystem::remove(recordPath);
+    CHECK(webdav::readRoundRecord(recordPath, read, error));
+    CHECK(!read.present);
+}
+
+// The queue half of the same answer: `SyncState` has to distinguish "nothing owed" from "an upload
+// is owed" and from "a clear is owed", reading the transaction rather than any process's memory.
+void testSyncStateClassification() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    Host host(box.profile(), credentials);
+    std::string error;
+    CHECK(host.load(error));
+
+    // Nothing configured: nothing is owed and nothing has run.
+    auto state = host.syncState();
+    CHECK(!state.configured);
+    CHECK(!state.ran);
+    CHECK(!state.pendingUpload);
+    CHECK(!state.pendingClear);
+
+    Settings settings;
+    settings.account = "tester";
+    settings.serverUrl = "https://127.0.0.1:9/dav";
+    settings.enabled = false;  // off: the clear is device-only
+    CHECK(host.applySettings(settings, error));
+    CHECK(seedProfile(box.profile(), "nihao", "你好"));
+    std::string clearError;
+    const auto cleared = host.clearLearning(clearError);
+    check(cleared.applied, clearError.c_str());
+
+    // With sync off, the device-only clear still queues its own upload but owes no remote clear.
+    state = host.syncState();
+    CHECK(state.configured);
+    CHECK(state.pendingUpload);
+    CHECK(!state.pendingClear);
+    CHECK(!state.synced);
+
+    // Switching sync on and clearing again adds the remote obligation.
+    Settings on = settings;
+    on.enabled = true;
+    CHECK(host.applySettings(on, error));
+    clearError.clear();
+    CHECK(host.clearLearning(clearError).applied);
+    state = host.syncState();
+    CHECK(state.pendingUpload);
+    CHECK(state.pendingClear);
+    CHECK(!state.synced);
+
+    // Learning after the clear keeps an upload owed; nothing here claims the server has it.
+    CHECK(seedProfile(box.profile(), "wu", "吴"));
+    state = host.syncState();
+    CHECK(state.pendingUpload);
+    CHECK(!state.synced);
+}
+
 } // namespace
 
 int main() {
@@ -699,6 +999,13 @@ int main() {
     testClearWithNoServer();
     testNoFilesUntilConfigured();
     testDamagedSettingsReported();
+    // MYS-3178: the second review's two reproducible defects.
+    testRepeatedDefaultClear();
+    testFirstEnableDoesNotReportConfig();
+    testClearSurvivesRestart();
+    testForeignIdentityStillRefused();
+    testRoundStateSurvivesProcesses();
+    testSyncStateClassification();
     if (failures != 0) {
         std::printf("%d/%d checks failed\n", failures, checks);
         return 1;

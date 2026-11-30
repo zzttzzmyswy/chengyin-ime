@@ -267,7 +267,66 @@ struct ClearOutcome {
     bool remoteCovered = false;
     // Local operations read zero peers.
     size_t peersRead = 0;
+    // The queue the clear left behind, read back from the same transaction it committed. It is
+    // what a status report has to say when no round of this process ever ran: "the last thing
+    // that happened to this device's learning is an unsent clear", which is not the same answer
+    // as "nothing has happened yet".
+    LocalState::Pending pending;
 };
+
+// What this device's learning has last done, read back from the persisted transaction rather
+// than from any process's memory. It is deliberately coarser than `Status`: it has to answer the
+// same way from a command line that never runs a worker as from the process that does.
+//
+// The counter distinction is the one the second review asked for. `pendingRounds` is how many
+// uploads the remote has not confirmed yet -- zero is "this device's learning is on the server",
+// non-zero with an unsynchronized queue is "changed here, not sent yet". A queue with no upload
+// obligation is not a failure to report: it is a clear that this copy already completed locally
+// and that only has to reach the peers.
+struct RoundSummary {
+    // The active scope's identity is on disk, i.e. this device has ever committed a transaction.
+    bool recorded = false;
+    // Uploads the remote has not confirmed.
+    size_t pendingRounds = 0;
+    // A clear still has to be widened over the synced history.
+    bool clearPending = false;
+    // The remote already holds this device's last upload (its digest is recorded beside it).
+    bool acknowledged = false;
+    // Nothing at all is owed: no upload and no clear.
+    bool settled() const { return !pendingRounds && !clearPending; }
+};
+
+// The last round the process that owns the worker finished, as it wrote it down for every other
+// process to read. Only counters and a fixed word, so the file can be shown or attached to a bug
+// report: no URL, no account, no spelling, no text.
+struct RoundRecord {
+    // False when no round has been recorded under this device's identity.
+    bool present = false;
+    // The installation identity the round ran under, so a record left behind by a previous scope
+    // or a replaced identity is not reported as this one's.
+    std::array<uint8_t, kDeviceBytes> device{};
+    // `Status::error` as its stable lower-case word ("ok", "transient", "auth", ...).
+    std::string error;
+    bool converged = false;
+    bool uploaded = false;
+    bool completedClear = false;
+    size_t peersListed = 0;
+    size_t peersMerged = 0;
+    size_t rowsMerged = 0;
+    // No HTTP answer arrived at all: refused, timed out, or TLS failed. This is what tells "the
+    // server cannot be reached" apart from "the server answered and refused us", and it cannot be
+    // recovered from the queue alone.
+    bool unreachable = false;
+    // The round reached the server: at least one request was answered.
+    bool remoteReached() const { return present && !unreachable; }
+};
+
+// Reads and writes that record beside the profile. Both are best-effort and content-free; a
+// failed write costs the next process a lookup, never a round.
+bool readRoundRecord(const std::string &path, RoundRecord &out, std::string &error);
+bool writeRoundRecord(const std::string &path,
+                      const std::array<uint8_t, kDeviceBytes> &device, const Status &status,
+                      std::string &error);
 
 // The WebDAV client. Standard verbs only: PROPFIND Depth:1 to list, GET to read, PUT to write,
 // MKCOL to create the two collections a first sync needs. A transport failure is retried under
@@ -374,12 +433,28 @@ class SyncService {
     // uses it to make its own readers reload; it must not block, because the worker is the only
     // thread that performs rounds.
     void setMergeObserverHook(std::function<void()> hook);
+    // Called on the worker after every finished round, with the same counters `poll` would hand
+    // out. The host persists them so a second process — `chengyin-sync state`, or the Windows
+    // settings program while a TSF host owns the worker — can report what this profile's last
+    // round actually did instead of "another process has it". Must not block.
+    void setRoundObserverHook(std::function<void(const Status &)> hook);
 
     // Commit the local clear first. When enabled, queue remote coverage on the worker.
     ClearOutcome clearLocalLearning();
     // The same restricted to this device: used when sync is off, and by a host that has no
     // sync configured at all. Never touches a remote.
     ClearOutcome clearThisDeviceOnly();
+
+    // What the persisted transaction says about this device's learning, with no network and no
+    // worker. This is what a status command answers with when it is not the process running the
+    // rounds: the queue and the clear obligation are on disk, so every process can read the same
+    // answer instead of one of them saying "another process has it".
+    //
+    // `round` is the last finished round as the owning process recorded it, when it recorded one
+    // under this device's identity. It is what turns "the queue is empty" into "the queue is empty
+    // because a round just succeeded" or "because no round has run yet". `remoteReached` is the
+    // one thing no queue can prove: it is true only when a recorded round reached the server.
+    RoundSummary summarize(const std::array<uint8_t, kDeviceBytes> &device);
 
     void setEnabled(bool);
     bool enabled() const;
@@ -425,6 +500,7 @@ class SyncService {
     Status status_;
     std::function<Credentials()> credentialProvider_;
     std::function<void()> mergeObserverHook_;
+    std::function<void(const Status &)> roundObserverHook_;
     Credentials credentials_;
     bool credentialsAvailable_ = false;
     Counters counters_{};

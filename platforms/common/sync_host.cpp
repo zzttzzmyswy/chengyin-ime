@@ -112,7 +112,10 @@ Host::Host(std::string profilePath, std::shared_ptr<CredentialStore> credentials
     std::string error;
     std::array<uint8_t, kDeviceBytes> device{};
     bool present = false;
-    if (readDeviceFile(devicePath_, device, present, error) && present) { device_ = device; }
+    if (readDeviceFile(devicePath_, device, present, error) && present) {
+        device_ = device;
+        identityLoaded_ = true;
+    }
 }
 
 Host::~Host() {
@@ -217,6 +220,7 @@ bool Host::load(std::string &error) {
         std::lock_guard<std::mutex> lock(mutex_);
         settings_ = std::move(loaded);
         device_ = device;
+        identityLoaded_ = true;
     }
     // The active scope is established before the service is built, because the files the worker
     // will read are the ones the current scope owns: a settings file that was edited by hand while
@@ -267,6 +271,18 @@ void Host::reconfigure() {
             observer = mergeObserver_;
         }
         if (observer) { observer(); }
+    });
+    // Every finished round is written down beside the profile, so a second process -- the status
+    // command, the settings page while a TSF host owns the worker -- reports what actually happened
+    // instead of "another process has it". The record carries counters and a fixed word only.
+    service->setRoundObserverHook([this](const webdav::Status &status) {
+        std::array<uint8_t, kDeviceBytes> device;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            device = device_;
+        }
+        std::string error;
+        webdav::writeRoundRecord(roundRecordPath(), device, status, error);
     });
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -340,6 +356,86 @@ CredentialState Host::credentialState() const {
     return credentialState_;
 }
 
+webdav::RoundSummary Host::roundSummary() {
+    Settings current;
+    std::array<uint8_t, kDeviceBytes> device;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        current = settings_;
+        device = device_;
+    }
+    if (!usableDevice(device)) {
+        // A status read never creates an identity: an installation that has never committed
+        // anything has nothing to summarise. `readDeviceFile` only looks.
+        bool present = false;
+        std::string detail;
+        if (!readDeviceFile(devicePath_, device, present, detail) || !present) { return {}; }
+    }
+    webdav::SyncConfig config;
+    config.serverUrl = current.serverUrl.empty() ? "https://localhost/" : current.serverUrl;
+    config.directory = current.directory;
+    config.device = device;
+    auto store = std::make_shared<webdav::FileStore>(profilePath_);
+    webdav::SyncService local(config, store);
+    return local.summarize(device);
+}
+
+SyncState Host::syncState() {
+    SyncState state;
+    Settings current;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        current = settings_;
+    }
+    state.configured = current.configured();
+    state.enabled = current.enabled;
+    state.runningHere = busy();
+    // Nothing configured means nothing is owed: a queue left by a previous relationship is parked
+    // with that relationship and must not be reported as this configuration's work.
+    if (!current.configured()) { return state; }
+    const auto summary = roundSummary();
+    state.pendingUpload = summary.pendingRounds != 0;
+    state.pendingClear = summary.clearPending;
+    webdav::RoundRecord record;
+    std::string error;
+    const bool read = webdav::readRoundRecord(roundRecordPath(), record, error) && record.present;
+    std::array<uint8_t, kDeviceBytes> device;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        device = device_;
+    }
+    // A record written under another identity belongs to a previous installation or scope and says
+    // nothing about this one.
+    const bool ours = read && (!usableDevice(device) || record.device == device);
+    // This process's own newest round wins when it has one: it is fresher than the file and it is
+    // the same shape, so a caller that happens to be the owner never reads a stale line.
+    webdav::Status live;
+    if (lastStatus(live) && live.error != webdav::ErrorKind::Busy &&
+        live.error != webdav::ErrorKind::Disabled) {
+        state.ran = true;
+        state.round.present = true;
+        state.round.device = device;
+        state.round.error = webdav::errorName(live.error);
+        state.round.converged = live.converged;
+        state.round.uploaded = live.uploaded;
+        state.round.completedClear = live.completedClear;
+        state.round.unreachable = live.error != webdav::ErrorKind::None && live.httpStatus == 0;
+        state.round.peersListed = live.peersListed;
+        state.round.peersMerged = live.peersMerged;
+        state.round.rowsMerged = live.rowsMerged;
+    } else if (ours) {
+        state.ran = true;
+        state.round = record;
+    }
+    if (state.ran) {
+        state.offline = state.round.unreachable &&
+                        state.round.error != webdav::errorName(webdav::ErrorKind::None);
+    }
+    state.synced = state.ran && !state.pendingUpload && !state.pendingClear &&
+                   state.round.error == webdav::errorName(webdav::ErrorKind::None);
+    return state;
+}
+
 bool Host::refreshCredential() {
     auto outcome = CredentialStore::Result::Missing;
     webdav::Credentials credentials = readCredential(&outcome);
@@ -407,10 +503,29 @@ bool Host::applySettings(const Settings &next, std::string &error) {
         // The first time sync is actually configured is when this installation needs an identity.
         // Minting it here -- not at startup -- is what keeps an upgraded profile directory free of
         // sync artifacts until the user asks for sync.
+        //
+        // A clear issued before any account was configured may already have created it, and that
+        // is the identity the transaction on disk is recorded under. Reusing it is what keeps the
+        // cleared profile adopted rather than rejected as another device's.
         std::string identityError;
-        if (!loadDeviceFile(devicePath_, device_, identityError)) {
-            error = "同步设备身份无法创建：" + identityError;
-            return false;
+        std::array<uint8_t, kDeviceBytes> identity = device_;
+        bool known = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            known = identityLoaded_ && usableDevice(device_);
+        }
+        if (!known) {
+            // Not read during `load()` (the settings were unconfigured then); read or create it
+            // through the same path a clear uses, so the two cannot disagree.
+            if (!commitIdentity(identity, identityError)) {
+                error = "同步设备身份无法创建：" + identityError;
+                return false;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            device_ = identity;
+            identityLoaded_ = true;
         }
         takeOwnership();
     }
@@ -661,6 +776,34 @@ bool Host::busy() const {
     return started_ && service && service->busy();
 }
 
+bool Host::commitIdentity(std::array<uint8_t, kDeviceBytes> &out, std::string &error) {
+    error.clear();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (identityLoaded_ && usableDevice(device_)) {
+            out = device_;
+            return true;
+        }
+    }
+    // Not loaded yet: this host was built for an installation whose sync settings are absent or
+    // damaged, and a clear still has to work. `loadDeviceFile` reads the persisted identity when
+    // there is one and creates it when there is not, so the identity a clear commits under is the
+    // same one a later configure reads -- a fresh one here would make that configure reject the
+    // cleared file as another device's.
+    std::array<uint8_t, kDeviceBytes> device{};
+    if (!loadDeviceFile(devicePath_, device, error)) {
+        error = "同步设备身份无法使用：" + error;
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        device_ = device;
+        identityLoaded_ = true;
+    }
+    out = device;
+    return true;
+}
+
 webdav::ClearOutcome Host::clearLearning(std::string &error) {
     error.clear();
     adoptScope();
@@ -669,8 +812,11 @@ webdav::ClearOutcome Host::clearLearning(std::string &error) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         current = settings_;
-        device = device_;
     }
+    // The identity this clear commits under, created on first use. Without it the transport has
+    // nothing to attribute the commit to, and -- the defect this replaces -- a throwaway per call
+    // made the second clear look like another installation's file and be refused.
+    if (!commitIdentity(device, error)) { return {}; }
     // The clear is a local commit through the same store an ordinary save uses, so it works
     // with no network and no worker. `synchronized` decides the scope: with sync on, the same
     // operation is queued to reach the synced history of this account; with it off, only this
@@ -680,17 +826,20 @@ webdav::ClearOutcome Host::clearLearning(std::string &error) {
     // configuration valid for a host that has never had a server.
     config.serverUrl = current.serverUrl.empty() ? "https://localhost/" : current.serverUrl;
     config.directory = current.directory;
+    // An installation that has never been configured has no identity, and must still be able to
+    // clear -- that is the ordinary case a clear exists for. `device` is left degenerate rather
+    // than filled with a throwaway: the transport reconciles against the identity the transaction
+    // already records, so two clears in a row work, and the first is what writes the identity the
+    // next one reads. Minting a fresh throwaway here is exactly what made the second clear fail.
     config.device = device;
-    // A host that has never been configured has no identity yet, and a clear must still work: the
-    // caller is an installation whose only learning is local, which is exactly the state a clear
-    // exists for. `WebDavClient::validate` refuses a degenerate identity, and `openLocal` hands the
-    // store whatever identity it is given, so a throwaway one is minted for this local commit only.
-    // Nothing is persisted: `FileStore` records it with the transaction, and a later configure mints
-    // the real one, which retires this copy exactly as a device-only clear intends.
-    if (!usableDevice(config.device)) { freshDevice(config.device); }
     auto store = std::make_shared<webdav::FileStore>(profilePath_);
     webdav::SyncService local(config, store);
-    local.setEnabled(false);
+    // The switch decides the SCOPE of the clear, and `clearLocalLearning()` reads it as "queue the
+    // remote obligation too". Leaving it off here made both branches of the choice below identical,
+    // so a clear with sync on quietly became device-only: the local rows went and the synced
+    // history kept them, which is not what the product decision or the settings page promise. The
+    // worker is never started for this service, so nothing here touches the network.
+    local.setEnabled(current.enabled);
     webdav::ClearOutcome outcome;
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
         // With sync enabled the synced history is covered too; disabled, only this copy is
