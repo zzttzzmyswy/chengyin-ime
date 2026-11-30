@@ -864,6 +864,23 @@ void testUpgradeFromCandidateWithoutIdentityFile() {
     // The old candidate left no identity beside the profile. That is the whole point of the case.
     CHECK(!fs::exists(box.path("sync.device")));
 
+    // Only a missing identity can be recovered from this queue. An existing but damaged
+    // identity must survive for diagnosis, along with the learning the clear would remove.
+    {
+        const auto identityPath = box.path("sync.device");
+        std::ofstream(identityPath, std::ios::binary) << "short";
+        const auto before = readText(profile);
+        const auto queue = readText(profile + ".sync.pending");
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        CHECK(!host.clearLearning(error).applied);
+        CHECK(!error.empty());
+        CHECK(readText(identityPath) == "short");
+        CHECK(readText(profile) == before);
+        CHECK(readText(profile + ".sync.pending") == queue);
+        fs::remove(identityPath);
+    }
+
     // A fresh process, as after an upgrade: no in-memory identity, nothing to read.
     {
         Host host(profile, credentials);

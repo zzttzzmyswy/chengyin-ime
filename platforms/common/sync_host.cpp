@@ -817,7 +817,11 @@ bool Host::commitIdentity(std::array<uint8_t, kDeviceBytes> &out, std::string &e
     std::array<uint8_t, kDeviceBytes> device{};
     bool present = false;
     std::string detail;
-    if (readDeviceFile(devicePath_, device, present, detail) && present) {
+    if (!readDeviceFile(devicePath_, device, present, detail)) {
+        error = "同步设备身份无法使用：" + detail;
+        return false;
+    }
+    if (present) {
         std::lock_guard<std::mutex> lock(mutex_);
         device_ = device;
         identityLoaded_ = true;
