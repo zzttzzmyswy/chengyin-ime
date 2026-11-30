@@ -96,11 +96,11 @@ constexpr size_t kTransactionLimit = kPayloadAt + 2 * kMaxSnapshotBytes;
 // review measured the clear being recovered over the learning (disk 1 -> 0, server export 0 rows);
 // the next measured a failed final write dropping the pending clear entirely.
 //
-// The rule now is that `load` never writes the profile, so no reader has to decide. The commit order
-// is record, metadata, profile: the record carries the to-do flags and lands first, the metadata is
-// the file only this store writes, and the profile is left to whoever last wrote it. See
-// `FileStore::commit` and `FileStore::load`.
-constexpr size_t kReservedAt = kPendingHeader + kDeviceBytes + 1;
+// The commit order therefore stays record, metadata, profile: the record carries the to-do flags and
+// lands first, the metadata is the file only this store writes, and the profile is left to whoever
+// last wrote it. The one profile recovery that remains is not an inference but a proof -- see the
+// event-clock test in `FileStore::load`, which reads a violated format invariant rather than
+// comparing content.
 
 constexpr uint8_t kFlagNeedsUpload = 1;
 constexpr uint8_t kFlagClearPending = 2;
@@ -143,6 +143,44 @@ void sealQueue(std::vector<uint8_t> &pending) {
     for (int i = 0; i < 4; ++i) {
         pending[12 + static_cast<size_t>(i)] = static_cast<uint8_t>(crc >> (8 * i));
     }
+}
+
+// This device's event clock as the profile file itself records it, or 0 when there is no profile or
+// it cannot be read. Only the header is touched: the clock is one uint32 at a fixed offset in both
+// the v1 and v2 layouts, and the answer is used to test a format invariant, never to publish.
+//
+// Kept here rather than behind the core handles because `load` runs before any handle is opened,
+// and the question ("has this profile's clock fallen behind the clear mark its record describes?")
+// is about the *file*, not about a parsed profile a caller could still reject.
+uint32_t profileClock(const std::vector<uint8_t> &profile) {
+    constexpr size_t kClockAt = 12;
+    constexpr size_t kMinimum = 20;
+    if (profile.size() < kMinimum) { return 0; }
+    if (std::memcmp(profile.data(), "MSWYUSR1", 8) != 0 &&
+        std::memcmp(profile.data(), "MSWYUSR2", 8) != 0) {
+        return 0;
+    }
+    return read32(profile, kClockAt);
+}
+
+// The metadata's clear mark (`SyncState::cleared_at`), or 0 when it carries none. The mark is a
+// fixed header field, so this needs no parse: an absent or malformed file simply has no mark, and
+// the invariant below then never fires.
+uint32_t clearMark(const std::vector<uint8_t> &metadata) {
+    constexpr size_t kClearMarkAt = 32;
+    constexpr size_t kStateHeader = 52;
+    if (metadata.size() < kStateHeader) { return 0; }
+    if (std::memcmp(metadata.data(), "MSWYSYN0", 8) != 0) { return 0; }
+    return read32(metadata, kClearMarkAt);
+}
+
+// A profile cannot be published under this metadata: an envelope must satisfy
+// `cleared_at <= clock`, and this pair violates it. Only a profile that predates the clear its own
+// record describes looks like this -- the clear raised both the mark and the clock, and the
+// profile the interrupted publish left behind carries the older clock.
+bool profileClockBelow(const std::vector<uint8_t> &profile, const std::vector<uint8_t> &metadata) {
+    const uint32_t mark = clearMark(metadata);
+    return mark != 0 && profileClock(profile) < mark;
 }
 
 // One file, replaced atomically: temp in the same directory, flushed, renamed, and (on POSIX)
@@ -703,20 +741,23 @@ bool FileStore::load(LocalState &state, std::string &error, Opening opening) {
         }
         if (hasPayload) { state.sync = committedSync; }
 
-        // The profile is deliberately NOT recovered from the record.
+        // The profile is NOT recovered from the record's payload. A record is written before the
+        // profile, so a profile that does not match the record is either an unfinished publish or
+        // learning made afterwards, and the two cannot be told apart by content -- a clear commits an
+        // empty profile and re-learning the cleared word reproduces the previous bytes exactly.
         //
-        // A record is written before the profile, so the profile may legitimately be newer: either
-        // the publish did not finish (the caller was told so and will retry), or the user has learned
-        // something since (a host save the store never saw). Both readings of "the profile does not
-        // match the record" lead to the same safe action, which is to do nothing and let the next
-        // round publish whatever is actually on disk.
+        // There is, however, one profile state the record proves cannot be published: an envelope
+        // must satisfy `cleared_at <= clock`, and the metadata's clear mark is fixed by the record.
+        // A profile whose own event clock has fallen below that mark therefore cannot be the history
+        // this transaction describes -- it is an older profile the interrupted publish never
+        // replaced (a clear records the empty profile and raises the clock; the profile the crash
+        // left behind predates both). Exporting it would build the envelope the third review
+        // measured: A spent the clear obligation, uploaded an archive whose clear mark stood above
+        // its own clock, the peer refused it, and both sides kept the old counts.
         //
-        // Recovering it would need to tell "unfinished publish" from "learning made afterwards", and
-        // the bytes cannot say: a clear commits an empty profile and re-learning the cleared word
-        // reproduces the previous bytes exactly. The previous two reviews measured both ways of
-        // getting that wrong -- learning wiped, then a clear silently dropped -- and not writing is
-        // the only rule that loses neither.
-
+        // This is a format invariant, not a content guess: it never fires on re-learned learning,
+        // because learning only raises the clock. When it does fire the record's profile is the only
+        // history that satisfies it, so materializing it is the recovery, not an inference.
         const uint8_t flags = pending[kPendingHeader + kDeviceBytes];
         state.pending.needsUpload = (flags & kFlagNeedsUpload) != 0;
         state.pending.clearPending = (flags & kFlagClearPending) != 0;
@@ -729,9 +770,28 @@ bool FileStore::load(LocalState &state, std::string &error, Opening opening) {
         // The safe reading is "there is something new to upload": one redundant write, never a
         // lost confirmation.
         const Digest digest = sha256(state.profile);
-        if (profileSize != state.profile.size() ||
-            std::memcmp(digest.data(), pending.data() + kProfilePrefixAt, 16) != 0) {
-            state.pending.needsUpload = true;
+        const bool profileDescribed = profileSize == state.profile.size() &&
+                                      std::memcmp(digest.data(), pending.data() + kProfilePrefixAt,
+                                                  16) == 0;
+        if (!profileDescribed) { state.pending.needsUpload = true; }
+        // Only a committing open may replace the profile, and only when the invariant above proves
+        // the file on disk is stale. A read-only open reports what it found and leaves every byte.
+        //
+        // Not gated on `clearPending`: a round that already spent the clear leaves the same stale
+        // pre-clear profile behind, and keeping it would resurrect the very rows the clear removed
+        // the moment this device next uploads.
+        if (mayWrite && hasPayload && !profileDescribed &&
+            profileClockBelow(state.profile, committedSync)) {
+            const auto begin = pending.begin() + static_cast<std::ptrdiff_t>(payloadAt);
+            std::vector<uint8_t> committedProfile(begin, split);
+            if (!replaceFile(profilePath_, committedProfile.data(), committedProfile.size(),
+                             error)) {
+                return false;
+            }
+            state.profile = std::move(committedProfile);
+            // The profile is the one this record describes now, so the obligation is exactly what
+            // the record queued.
+            state.pending.needsUpload = (flags & kFlagNeedsUpload) != 0;
         }
     } else {
         // No transaction at all: there is nothing to recover and nothing that could disagree with
@@ -779,7 +839,7 @@ bool FileStore::commit(const LocalState &state, std::string &error) {
     pending.push_back(flags);
     // Two reserved bytes and the reserved uint16 follow the flags, then the payload digest. They
     // stay zero: the publish order is a property of the code, not of the record, and a reader must
-    // not branch on them. See the block at `kReservedAt`.
+    // not branch on them. See the block above about the reserved bytes.
     pending.push_back(0);
     pending.push_back(0);
     pending.push_back(0);
@@ -805,10 +865,15 @@ bool FileStore::commit(const LocalState &state, std::string &error) {
     // `clearPending=0`, so the remote clear was never sent and the cleared history came back.
     //
     // With the record first, every later failure leaves the record published and the obligation
-    // intact. Nothing is lost because `load` never writes the profile from the record (see the block
-    // at `kFormatAt`): a profile that does not match the record is simply "there is something new to
+    // intact. Nothing is lost because `load` does not invent profile content (see the event-clock
+    // test there): a profile that does not match the record is simply "there is something new to
     // upload", so the round that follows publishes whatever the user actually has, and an
     // unfinished clear is retried by the caller that was told it failed.
+    //
+    // A failure here is reported, and the record that already landed is what makes it recoverable:
+    // the caller sees the clear did not apply, and the next committing open finishes the publish
+    // from the record (the metadata it carries, and -- only when the invariant proves the profile on
+    // disk predates the clear -- the profile too).
     if (!replaceFile(pendingPath_, pending.data(), pending.size(), error)) {
         return false;
     }

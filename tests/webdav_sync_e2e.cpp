@@ -278,6 +278,10 @@ struct Context {
     std::string serverUrl;
     fs::path root;
     fs::path control;
+    // The fixture server's document root, so an assertion can read what a peer would actually
+    // receive rather than what a device says about itself. `CHENGYIN_TEST_SERVER_ROOT`; a run
+    // without it simply skips the remote half of those assertions.
+    fs::path serverRoot;
     Credentials credentials;
 };
 
@@ -319,6 +323,50 @@ long controlCounter(const fs::path &control, const std::string &name) {
     return in ? value : 0;
 }
 
+// Every envelope the remote currently holds for one case, decoded far enough to answer the two
+// questions a clear assertion has to ask: does the row still exist there, and on which replicated
+// clear generation. Read from the fixture server's own directory, which is the only place that
+// knows what a peer will receive -- a status a device reports about itself cannot prove it.
+struct RemoteView {
+    bool listed = false;
+    RowView row;
+    // The `generation` each device's file carries, in file-name order.
+    std::vector<uint32_t> generations;
+};
+
+RemoteView remoteView(const fs::path &serverRoot, const std::string &caseName, const char *key,
+                      const char *text) {
+    RemoteView view;
+    std::error_code code;
+    const fs::path devices = serverRoot / caseName / "chengyin" / "v1" / "devices";
+    if (!fs::is_directory(devices, code)) { return view; }
+    std::vector<fs::path> files;
+    for (const auto &entry : fs::directory_iterator(devices, code)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".sync") {
+            files.push_back(entry.path());
+        }
+    }
+    if (code) { return view; }
+    std::sort(files.begin(), files.end());
+    for (const auto &file : files) {
+        std::vector<uint8_t> bytes;
+        std::ifstream in(file, std::ios::binary);
+        if (!in) { return view; }
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        if (bytes.size() < 56) { return view; }
+        const auto word = [&](size_t at) {
+            return static_cast<uint32_t>(bytes[at]) |
+                   (static_cast<uint32_t>(bytes[at + 1]) << 8) |
+                   (static_cast<uint32_t>(bytes[at + 2]) << 16) |
+                   (static_cast<uint32_t>(bytes[at + 3]) << 24);
+        };
+        view.generations.push_back(word(40));
+        view.row = rowOf(bytes, key, text);
+    }
+    view.listed = !files.empty();
+    return view;
+}
+
 // Reads a device's profile straight off disk, so an assertion about "both archives are
 // unchanged" compares the bytes the user's own writer produced.
 std::vector<uint8_t> profileBytesOf(Device &device) {
@@ -350,6 +398,8 @@ int main(int argc, char **argv) {
     context.serverUrl = argv[1];
     context.root = argv[2];
     context.control = fs::path(std::getenv("CHENGYIN_TEST_CONTROL") ? std::getenv("CHENGYIN_TEST_CONTROL") : "");
+    context.serverRoot =
+        fs::path(std::getenv("CHENGYIN_TEST_SERVER_ROOT") ? std::getenv("CHENGYIN_TEST_SERVER_ROOT") : "");
     context.credentials = Credentials{"tester", "correct horse battery staple"};
     fs::create_directories(context.root);
 
@@ -799,8 +849,140 @@ int main(int argc, char **argv) {
         CHECK(b.row("shi", "是").total == 1);
     }
 
-    // ---------------------------------------------------------------- 11. logs stay clean
-    begin("no log line or status carries a credential, a spelling or a text");
+    // ---------------------------------------------------------------- 11. peer-side clear
+    //
+    // MYS-3190. Two devices have each confirmed the same word, sync has converged, and A then
+    // clears while the network is up but the publish cannot finish: one of the three renames the
+    // clear performs fails. The clear is recorded, A restarts holding the profile from before it,
+    // and A's next round has to answer one question -- may it spend the recorded clear?
+    //
+    // The baseline answered yes. A's round completed the clear against the peers, uploaded an
+    // archive whose own clock stood below the clear mark its metadata carried, and B refused the
+    // whole envelope as contradictory. A reported `converged`, B kept its count, the remote kept
+    // A's old row, and the two sides stayed at 2 while claiming the clear was done.
+    //
+    // Three boundaries are exercised, one per file the clear replaces: the record, the metadata and
+    // the profile. In every one the record lands and a later write fails, which is the window the
+    // review found. The assertions read both devices' archives off disk and the server's own copies
+    // of what each device published, because a status a device reports about itself cannot prove
+    // that a peer accepted anything.
+    for (const char *boundary : {"record", "sync", "profile"}) {
+        const std::string name = std::string("peer-") + boundary;
+        begin((std::string("a clear interrupted at the ") + boundary +
+               " boundary settles on both devices and on the remote")
+                  .c_str());
+        setControl(context.control, "auth=basic\n");
+        const fs::path root = makeDir(context.root, name);
+        const std::string url = caseUrl(context.serverUrl, name);
+        Device a("A", root / "a", identity('1'), url, context.credentials);
+        Device b("B", root / "b", identity('2'), url, context.credentials);
+        // Each device confirms the word once. Converging before the clear is what makes this a
+        // two-device history rather than a first-contact import.
+        auto exchange = [&] {
+            CHECK(a.round().converged);
+            CHECK(b.round().converged);
+            CHECK(a.round().converged);
+        };
+        exchange();
+        a.learn("wu", "\u5434", 1);
+        b.learn("wu", "\u5434", 1);
+        exchange();
+        CHECK(a.row("wu", "\u5434").total == 2);
+        CHECK(b.row("wu", "\u5434").total == 2);
+        const RemoteView prepared = remoteView(context.serverRoot, name, "wu", "\u5434");
+        CHECK(prepared.listed);
+        // The remote carries this device's own contribution, not the pair's sum: a row reports the
+        // base once plus each device's lifetime, and after the first exchange the shared figure is
+        // the base. Two devices on generation 0 is what "settled before the clear" means.
+        CHECK(prepared.row.present && prepared.row.total == 2);
+        CHECK(prepared.generations.size() == 2);
+        CHECK(prepared.generations[0] == 0 && prepared.generations[1] == 0);
+
+        // The interruption: the named file's temporary replacement cannot land, so that one write
+        // fails while every write before it succeeds.
+        const std::string obstruction =
+            (std::string(boundary) == "record"
+                 ? a.store().pendingPath()
+                 : std::string(boundary) == "sync" ? a.store().syncPath() : a.profilePath()) +
+            ".tmp";
+        CHECK(fs::create_directory(obstruction));
+        const ClearOutcome clear = a.clear();
+        CHECK(fs::remove(obstruction));
+        // Whatever the clear reports has to be true: a failure is a failure, and a success is only
+        // a success if the obligation is actually recorded. What it must never do is report success
+        // for a clear whose queue entry never landed.
+        if (clear.applied) {
+            CHECK(clear.error == ErrorKind::None);
+            CHECK(clear.pending.clearPending);
+        } else {
+            CHECK(clear.error == ErrorKind::Storage);
+        }
+        // What landed, and what that means for the obligation. The clear always reports the failure
+        // it saw, so nothing claims a clear the disk does not have.
+        if (std::string(boundary) == "record") {
+            // The record is the first write, so nothing about the clear reached the disk: the
+            // archive is untouched and no obligation is owed. The retry the product promises works.
+            CHECK(a.rows() == 1);
+            CHECK(a.row("wu", "\u5434").total == 2);
+            const ClearOutcome retried = a.clear();
+            CHECK(retried.applied);
+            CHECK(retried.error == ErrorKind::None);
+            CHECK(retried.pending.clearPending);
+            CHECK(a.rows() == 0);
+        } else {
+            // The record landed before the failed write, so the obligation is on disk even though
+            // the caller was told the clear failed. The profile itself is still the pre-clear one
+            // -- that is the stale window the review found -- and the next committing open is what
+            // finishes the publish. An independent store reading the same directory is the check
+            // that matters, because that is what a restart will do.
+            LocalState onDisk;
+            std::string readError;
+            CHECK(a.store().load(onDisk, readError, Opening::Read));
+            CHECK(onDisk.pending.clearPending);
+        }
+
+        // A restart: a new process reading the same directory, then its first round. This is the
+        // step that used to spend the clear on an archive the peer refuses. Three rounds, so each
+        // side has read the other twice -- the shape every converged exchange in this file uses.
+        Device restarted("A", root / "a", identity('1'), url, context.credentials);
+        const Status reconnect = restarted.round();
+        CHECK(reconnect.error == ErrorKind::None);
+        CHECK(reconnect.converged);
+        const Status peerRound = b.round();
+        CHECK(peerRound.error == ErrorKind::None);
+        CHECK(peerRound.converged);
+        const Status closing = restarted.round();
+        CHECK(closing.error == ErrorKind::None);
+        CHECK(closing.converged);
+        // Nothing was refused on either side, in any round: a refusal is what the baseline produced,
+        // and it was what left the two devices disagreeing about a clear both had "completed".
+        CHECK(reconnect.peersRejected == 0);
+        CHECK(peerRound.peersRejected == 0);
+        CHECK(closing.peersRejected == 0);
+
+        // Both archives agree, which is the property the defect broke: A said 0 while B said 2.
+        CHECK(restarted.rows() == 0);
+        CHECK(b.rows() == 0);
+        CHECK(!b.row("wu", "\u5434").present);
+        // And the server holds what both devices agree on, on one raised generation.
+        const RemoteView settled = remoteView(context.serverRoot, name, "wu", "\u5434");
+        CHECK(settled.listed);
+        CHECK(!settled.row.present);
+        CHECK(settled.generations.size() == 2);
+        CHECK(settled.generations[0] == settled.generations[1]);
+        CHECK(settled.generations[0] == 1);
+
+        // A confirmation made after the clear still travels, so the clear did not leave the pair
+        // unable to sync at all.
+        restarted.learn("wu", "\u5434", 1);
+        CHECK(restarted.round().converged);
+        CHECK(b.round().converged);
+        CHECK(restarted.round().converged);
+        CHECK(restarted.row("wu", "\u5434").total == 3);
+        CHECK(b.row("wu", "\u5434").total == 3);
+    }
+
+    // ---------------------------------------------------------------- 12. logs stay clean
     {
         // The server's own log is the only text the fixture writes, and the status strings are
         // the only text the module produces. Neither may contain the test password or a word

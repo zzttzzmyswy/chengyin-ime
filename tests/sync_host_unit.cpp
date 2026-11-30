@@ -183,6 +183,36 @@ bool seedProfile(const std::string &path, const char *key, const char *text) {
     return ok;
 }
 
+// One confirmation on top of whatever the archive already holds, the way a host's writer does it:
+// load the file, train the handle, write it back. Unlike `seedProfile`, which starts from an empty
+// profile, this continues the on-disk event clock -- which is exactly the property the MYS-3190
+// recovery rule relies on to tell learning from a stale archive.
+bool learnOnTop(const std::string &path, const char *key, const char *text) {
+    const std::string bytes = readText(path);
+    auto *profile = chengyin_profile_new(bytes.empty() ? nullptr : reinterpret_cast<const uint8_t *>(bytes.data()),
+                                        bytes.size());
+    if (profile == nullptr) { return false; }
+    const bool recorded =
+        chengyin_profile_record_selection(profile, reinterpret_cast<const uint8_t *>(key),
+                                          std::strlen(key),
+                                          reinterpret_cast<const uint8_t *>(text),
+                                          std::strlen(text), 0) >= 0;
+    const int size = chengyin_profile_binary(profile, nullptr, 0);
+    bool ok = false;
+    if (recorded && size > 0) {
+        std::vector<uint8_t> out(static_cast<size_t>(size));
+        ok = chengyin_profile_binary(profile, out.data(), out.size()) == size;
+        if (ok) {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream.write(reinterpret_cast<const char *>(out.data()),
+                         static_cast<std::streamsize>(out.size()));
+            ok = static_cast<bool>(stream);
+        }
+    }
+    chengyin_profile_free(profile);
+    return ok;
+}
+
 bool profileIsEmpty(const std::string &path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) { return true; }
@@ -1768,6 +1798,110 @@ void testV1QueueIsReadByVersion() {
     CHECK(loaded.sync == next.sync);
 }
 
+// MYS-3190: a recorded clear whose profile publish never landed.
+//
+// The review's two-device case, reduced to the storage layer it turns on. A sync-on clear succeeds
+// as far as the record -- the record carries the clear flags and the empty profile -- and then the
+// profile rename fails, so the disk still holds the pre-clear archive while the transaction
+// describes the cleared one.
+//
+// What the baseline did with that directory: the next committing open read the record's flags,
+// spent the clear over the peers, and published whichever profile happened to be on disk. Its own
+// envelope then carried a clear mark above its own clock, which every peer refuses as
+// contradictory, so both sides kept their counts while the device reported a completed clear.
+//
+// The fix rests on an invariant rather than on content: an envelope must satisfy
+// `cleared_at <= clock`, and the metadata's clear mark comes from the record. A profile whose clock
+// has fallen below that mark cannot be the history the transaction describes, so a committing open
+// finishes the publish from the record. Learning only raises the clock, so re-learned learning is
+// never mistaken for a stale profile -- which is the trap every content-based rule fell into.
+void testStaleProfileUnderRecordedClearIsRecovered() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    const std::string profile = box.profile();
+    const std::string queuePath = profile + ".sync.pending";
+    std::string error;
+
+    Settings settings;
+    settings.account = "tester";
+    settings.serverUrl = "https://127.0.0.1:9/dav";
+    settings.directory = "first";
+    settings.enabled = true; // sync on: the clear records a remote obligation too
+    std::string preClear;
+    std::vector<uint8_t> clearedQueue;
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        CHECK(host.applySettings(settings, error));
+        CHECK(seedProfile(profile, "wu", "吴"));
+        preClear = readText(profile);
+        std::string clearError;
+        CHECK(host.clearLearning(clearError).applied);
+        CHECK(profileIsEmpty(profile));
+        clearedQueue = readQueue(queuePath);
+    }
+    CHECK(!preClear.empty());
+    CHECK(!clearedQueue.empty());
+    // The record describes the clear; the profile is the one from before it. This is exactly what a
+    // failure on the profile rename leaves behind, since the record is written first.
+    {
+        std::ofstream restored(profile, std::ios::binary | std::ios::trunc);
+        restored.write(preClear.data(), static_cast<std::streamsize>(preClear.size()));
+    }
+    CHECK(readText(profile) == preClear);
+
+    // A read-only open must not touch it: a status command is not where a publish is finished.
+    {
+        webdav::FileStore reader(profile);
+        webdav::LocalState state;
+        CHECK(reader.load(state, error, webdav::Opening::Read));
+        CHECK(readText(profile) == preClear);
+        // It still reports the recorded obligation, which is what it read.
+        CHECK(state.pending.clearPending);
+    }
+
+    // A committing open finishes the publish from the record: the clear is what that transaction
+    // committed, and the archive it describes is the one that belongs with the flags.
+    {
+        webdav::FileStore writer(profile);
+        webdav::LocalState state;
+        CHECK(writer.load(state, error));
+        CHECK(profileIsEmpty(profile));
+        CHECK(state.pending.clearPending);
+        // The metadata the clear wrote is what makes the profile identifiable as stale, so the
+        // recovery has to have kept it.
+        CHECK(!state.sync.empty());
+    }
+    // Repeating the read is stable: the answer is a property of the files, not of a first pass.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        webdav::FileStore repeated(profile);
+        webdav::LocalState state;
+        CHECK(repeated.load(state, error));
+        CHECK(profileIsEmpty(profile));
+        CHECK(state.pending.clearPending);
+    }
+
+    // The complement the previous three reviews insisted on: learning made *after* the clear is
+    // never recovered over. This is the case every content-based rule got wrong, and the reason the
+    // rule above is an invariant rather than a comparison: the host continues from the archive on
+    // disk, so a confirmation raises the clock past the record's clear mark and the test cannot
+    // fire, however closely the bytes come to resemble the pre-clear ones.
+    CHECK(learnOnTop(profile, "wu", "吴"));
+    const std::string relearned = readText(profile);
+    CHECK(!relearned.empty());
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        webdav::FileStore reader(profile);
+        webdav::LocalState read;
+        CHECK(reader.load(read, error, webdav::Opening::Read));
+        CHECK(readText(profile) == relearned);
+        webdav::FileStore writer(profile);
+        webdav::LocalState committed;
+        CHECK(writer.load(committed, error));
+        CHECK(readText(profile) == relearned);
+        CHECK(committed.profile.size() == relearned.size());
+    }
+}
+
 void testSyncStateClassification() {
     Sandbox box;
     auto credentials = std::make_shared<FakeCredentials>();
@@ -1855,6 +1989,9 @@ int main() {
     // must be parsed by its own version.
     testV1QueueIsReadByVersion();
     testFailedPayloadWriteKeepsPendingClear();
+    // MYS-3190: a recorded clear whose profile publish never landed must be finished by the next
+    // committing open rather than spent on an archive the peer refuses.
+    testStaleProfileUnderRecordedClearIsRecovered();
     testSyncStateClassification();
     if (failures != 0) {
         std::printf("%d/%d checks failed\n", failures, checks);
