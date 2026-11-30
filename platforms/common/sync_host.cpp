@@ -446,7 +446,7 @@ SyncState Host::syncState() {
     }
     if (state.ran) {
         state.offline = state.round.unreachable &&
-                        state.round.error != webdav::errorName(webdav::ErrorKind::None);
+                        state.round.error == webdav::errorName(webdav::ErrorKind::Transient);
     }
     state.synced = state.ran && !state.pendingUpload && !state.pendingClear &&
                    state.round.error == webdav::errorName(webdav::ErrorKind::None);

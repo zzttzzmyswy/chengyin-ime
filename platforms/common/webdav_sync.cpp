@@ -520,10 +520,8 @@ bool writeRoundRecord(const std::string &path, const std::array<uint8_t, kDevice
     text += std::string("Converged=") + (status.converged ? "1" : "0") + "\n";
     text += std::string("Uploaded=") + (status.uploaded ? "1" : "0") + "\n";
     text += std::string("CompletedClear=") + (status.completedClear ? "1" : "0") + "\n";
-    // No answer at all -- refused, timed out, TLS failed -- is the "断网待传" case, and it is the
-    // only one a later reader cannot infer from the queue: a queue is pending whether the server
-    // refused the password or was never reached. A round that finished is reachable by definition,
-    // so only a failed round with no HTTP status counts.
+    // A local failure (e.g. missing credentials) can also occur before any HTTP response.
+    // Readers combine this bit with Error to classify the round.
     const bool unreachable = status.error != ErrorKind::None && status.httpStatus == 0;
     text += std::string("Unreachable=") + (unreachable ? "1" : "0") + "\n";
     appendCounter(text, "PeersListed", status.peersListed);

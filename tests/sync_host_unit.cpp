@@ -1285,6 +1285,24 @@ void testScopeOwnRoundReplacesTheRecord() {
     CHECK(state.offline);
     CHECK(!state.synced);
 
+    // A credential lookup can fail before sending any HTTP request.
+    webdav::Status missingCredential;
+    missingCredential.error = webdav::ErrorKind::Auth;
+    CHECK(webdav::writeRoundRecord(box.profile() + ".sync.round", device, scopeId(b),
+                                   missingCredential, error));
+    state = host.syncState();
+    CHECK(state.ran && state.round.error == "auth");
+    CHECK(!state.offline);
+
+    webdav::Status unavailable;
+    unavailable.error = webdav::ErrorKind::Transient;
+    unavailable.httpStatus = 503;
+    CHECK(webdav::writeRoundRecord(box.profile() + ".sync.round", device, scopeId(b),
+                                   unavailable, error));
+    state = host.syncState();
+    CHECK(state.ran && state.round.error == "transient");
+    CHECK(!state.offline);
+
     // Back on A: A's own record comes back with its scope, so A reports what A actually did -- not
     // B's failure, and not "nothing ever ran".
     CHECK(host.applySettings(a, error));
