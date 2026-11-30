@@ -128,6 +128,10 @@ int32_t chengyin_profile_export_sync(const ChengyinProfile *, const ChengyinSync
  * contradictory, or would exceed the profile's capacity. A refusal mutates NOTHING. */
 int32_t chengyin_profile_merge_sync(ChengyinProfile *, ChengyinSync *,
                                     const uint8_t *data, size_t length);
+/* Settings thread: clear only this profile, starting a new source with 16 fresh ID bytes.
+ * Retains existing replicated clear boundaries. The caller must preserve its pending
+ * propagation obligation separately. Returns 0, or CHENGYIN_INVALID with both handles intact. */
+int32_t chengyin_profile_reset_local_source(ChengyinProfile *, ChengyinSync *, const uint8_t *device);
 /* Empties the profile and records a clear boundary that a peer's pre-existing content cannot
  * cross. Settings thread only. Returns 0 or CHENGYIN_INVALID.
  *

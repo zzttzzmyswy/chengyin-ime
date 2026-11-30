@@ -299,6 +299,34 @@ pub unsafe extern "C" fn chengyin_sync_new_binary(
     .unwrap_or(ptr::null_mut())
 }
 
+/// Clear only the local profile, assigning future confirmations to a fresh source.
+#[no_mangle]
+pub unsafe extern "C" fn chengyin_profile_reset_local_source(
+    profile: *mut ChengyinProfile,
+    sync: *mut ChengyinSync,
+    device: *const u8,
+) -> i32 {
+    guard(|| {
+        // SAFETY: callers provide two exclusive live handles and 16 readable ID bytes.
+        let (Some(profile), Some(sync)) = (unsafe { profile.as_mut() }, unsafe { sync.as_mut() })
+        else {
+            return INVALID;
+        };
+        if device.is_null() {
+            return INVALID;
+        }
+        let mut id = [0u8; 16];
+        unsafe { ptr::copy_nonoverlapping(device, id.as_mut_ptr(), id.len()) };
+        match sync
+            .0
+            .reset_local_source(Arc::make_mut(&mut profile.0), DeviceId::from_bytes(id))
+        {
+            Ok(()) => 0,
+            Err(_) => INVALID,
+        }
+    })
+}
+
 /// Empties a profile and replaces its attribution with a clear boundary. Run it on the settings
 /// thread: it allocates and must not interleave with an input context's own mutation.
 #[no_mangle]

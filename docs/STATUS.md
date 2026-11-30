@@ -10,6 +10,8 @@ Windows 用 WinHTTP、Linux 用 libcurl，认证由共享层统一计算。
 隔离 HTTPS WebDAV 服务上的两台设备端到端用例覆盖空首次交换后离线 1+2 收敛为 3、重复重放、
 断网清除与重启续传、回执丢失、上传中新增确认、401/403、超时/5xx 与超大快照。[传输接口与边界](PROFILE_SYNC_TRANSPORT.md)
 
+preview42 候选在关闭同步后清除本机时切换学习来源，保留先前同步清除的覆盖范围和待办。重启后可继续完成离线清除；已完成的清除不会重复覆盖对端的新确认。
+
 系统凭据库与两端设置入口属于下一张卡：Windows 的 Credential Manager、Fcitx 5 的 Secret Service 尚未接入，
 传输模块目前由测试直接驱动。
 

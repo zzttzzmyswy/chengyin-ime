@@ -1373,29 +1373,23 @@ ClearOutcome SyncService::clear(bool synchronized) {
     } else {
         // Retire this copy. Published history remains available at its original URL.
         // The new source records independent confirmations, including the same word.
-        const auto retired = state.source;
         std::random_device entropy;
         for (auto &byte : state.source) { byte = static_cast<uint8_t>(entropy()); }
-        Core emptyRetired;
-        state.profile.clear();
-        LocalState empty;
-        std::vector<uint8_t> emptyEnvelope;
-        if (!emptyRetired.open(state, retired, outcome.error) ||
-            !core.open(empty, state.source, outcome.error) ||
-            !emptyRetired.exportEnvelope(emptyEnvelope) ||
-            chengyin_profile_merge_sync(core.profile(), core.sync(), emptyEnvelope.data(),
-                                        emptyEnvelope.size()) < 0) {
+        if (chengyin_profile_reset_local_source(core.profile(), core.sync(), state.source.data()) < 0) {
             outcome.error = ErrorKind::Storage;
             return outcome;
         }
-        state.pending = {};
+        // The receipt belonged to the retired source. A prior synchronized clear
+        // still has to reach the server, even after one or more local-only resets.
+        state.pending.hasUploadedDigest = false;
+        state.pending.uploadedDigest = {};
     }
     if (!core.profileBytes(state.profile) || !core.syncBytes(state.sync)) {
         outcome.error = ErrorKind::Storage;
         return outcome;
     }
     state.pending.needsUpload = true;
-    state.pending.clearPending = synchronized;
+    state.pending.clearPending = state.pending.clearPending || synchronized;
     if (!store_->commit(state, detail)) { outcome.error = ErrorKind::Storage; return outcome; }
     ++localRevision_;
     outcome.applied = true;

@@ -751,6 +751,54 @@ int main(int argc, char **argv) {
         CHECK(b.rows() == 0);
     }
 
+    for (const bool pending : {true, false}) {
+        begin(pending ? "local-only reset while a synchronized clear is pending"
+                      : "local-only reset after a synchronized clear was delivered");
+        const auto name = pending ? "toggle-pending" : "toggle-delivered";
+        const auto root = makeDir(context.root, name);
+        const auto url = caseUrl(context.serverUrl, name);
+        setControl(context.control, "auth=basic\n");
+        Device b("B", root / "b", identity('b'), url, context.credentials);
+        b.learn("nihao", "你好", 2);
+        CHECK(b.round().converged);
+        {
+            Device a("A", root / "a", identity('a'), url, context.credentials);
+            a.forget();
+            CHECK(a.clear().applied);
+            if (!pending) {
+                a.setPassword(context.credentials.secret);
+                a.service().start();
+                CHECK(waitStatus(a.service(), ErrorKind::None));
+                a.service().stop();
+                CHECK(b.round().converged);
+                CHECK(b.rows() == 0);
+            }
+            // An independent confirmation, still offline in the pending case, or
+            // published after the completed clear. Neither local reset should cover it.
+            b.learn("shi", "是", 1);
+            if (!pending) { CHECK(b.round().converged); }
+            a.disable();
+            a.learn("shi", "是", 1);
+            CHECK(a.rows() == 1);
+            const auto result = a.clear();
+            CHECK(result.error == ErrorKind::None && result.applied);
+            CHECK(a.rows() == 0);
+            LocalState state;
+            std::string error;
+            CHECK(a.store().load(state, error));
+            CHECK(state.pending.clearPending == pending);
+        }
+        Device restarted("A", root / "a", identity('a'), url, context.credentials);
+        restarted.service().start();
+        CHECK(waitStatus(restarted.service(), ErrorKind::None));
+        CHECK(restarted.service().peek().completedClear == pending);
+        restarted.service().stop();
+        CHECK(b.round().converged);
+        CHECK(b.rows() == 1);
+        CHECK(!b.row("nihao", "你好").present);
+        CHECK(b.row("shi", "是").total == 1);
+    }
+
     // ---------------------------------------------------------------- 11. logs stay clean
     begin("no log line or status carries a credential, a spelling or a text");
     {
