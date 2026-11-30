@@ -102,6 +102,25 @@ std::string readText(const std::string &path) {
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
+// The transaction file's own CRC (webdav_sync.cpp), so a test can rebuild the exact crash window a
+// commit leaves when it stops between the queue rename and the profile rename.
+uint32_t crc32OfTest(const uint8_t *data, size_t size) {
+    static const auto table = [] {
+        std::array<uint32_t, 256> entries{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t value = i;
+            for (int bit = 0; bit < 8; ++bit) {
+                value = (value & 1) ? 0xedb88320u ^ (value >> 1) : value >> 1;
+            }
+            entries[i] = value;
+        }
+        return entries;
+    }();
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < size; ++i) { crc = table[(crc ^ data[i]) & 0xff] ^ (crc >> 8); }
+    return crc ^ 0xffffffffu;
+}
+
 // A usable-looking profile with one confirmation, so a clear has something to remove and the
 // resulting bytes are not trivially empty.
 bool seedProfile(const std::string &path, const char *key, const char *text) {
@@ -1209,6 +1228,152 @@ void testScopeOwnRoundReplacesTheRecord() {
     CHECK(state.synced);
 }
 
+// MYS-3186: a status read must not recover a finished transaction over learning made after it.
+//
+// The sequence is ordinary. Sync is never configured, so a default clear runs as this-device-only:
+// the transaction records the pre-clear profile digest and commits an empty one. The user then
+// re-learns the very word the clear removed.
+//
+// The defect: `FileStore::load` decided whether to finish an interrupted publish by comparing the
+// profile with the pre-transaction digest alone. After a committed clear that digest is what a
+// re-learned profile looks like again -- same rows, same length, same score -- so a plain status
+// read (`chengyin-sync state`, or the settings page while another process owns the worker) wrote the
+// cleared profile back over the word, and the round that followed uploaded the empty history.
+//
+// The fix: `commit` marks a transaction published only after the profile rename, and a published
+// transaction is never recovered over. Contents still decide the interrupted case, which the
+// companion test below covers.
+void testStatusReadKeepsRelearnedWord() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    const std::string profile = box.profile();
+    std::string error;
+
+    // Learn, then clear with sync off. This is the transaction the review's directory holds.
+    std::string preClear;
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        CHECK(!host.settings().configured());
+        CHECK(seedProfile(profile, "ma", "马"));
+        preClear = readText(profile);
+        std::string clearError;
+        const auto outcome = host.clearLearning(clearError);
+        check(outcome.applied, clearError.c_str());
+        CHECK(profileIsEmpty(profile));
+    }
+    CHECK(!preClear.empty());
+
+    // Re-learn the word the clear removed. `preClear` is what the transaction captured, so this is
+    // exactly the shape that used to be mistaken for an unfinished publish.
+    CHECK(seedProfile(profile, "ma", "马"));
+    CHECK(!profileIsEmpty(profile));
+    const std::string learned = readText(profile);
+    // The coincidence the defect needs: same size as the capture, so the length half of the old
+    // test cannot tell them apart either.
+    CHECK(learned.size() == preClear.size());
+
+    // A status read from another process, with no worker and no round -- `chengyin-sync state`.
+    // This is the exact operation that destroyed the word.
+    {
+        Host client(profile, credentials);
+        CHECK(client.load(error));
+        CHECK(!client.busy());
+        const auto state = client.syncState();
+        CHECK(!state.synced);
+    }
+    CHECK(readText(profile) == learned);
+    CHECK(!profileIsEmpty(profile));
+
+    // Restarting and reading again does not recover it either.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        Host restarted(profile, credentials);
+        CHECK(restarted.load(error));
+        const auto state = restarted.syncState();
+        CHECK(!state.synced);
+        CHECK(readText(profile) == learned);
+        CHECK(!profileIsEmpty(profile));
+    }
+
+    // The queue still owes the upload, and what would be uploaded is the re-learned word rather
+    // than the cleared history the defect put on the server.
+    Settings settings;
+    settings.account = "tester";
+    settings.serverUrl = "https://127.0.0.1:9/dav";
+    settings.directory = "first";
+    settings.enabled = false;
+    Host host(profile, credentials);
+    CHECK(host.load(error));
+    CHECK(host.applySettings(settings, error));
+    const auto state = host.syncState();
+    CHECK(state.pendingUpload);
+    CHECK(!state.synced);
+    CHECK(readText(profile) == learned);
+}
+
+// The complement: an interrupted publish is still finished. Without this, the fix above would be
+// "stop recovering", and a crash between the queue and the profile rename would lose the clear the
+// transaction committed.
+void testInterruptedPublishStillRecovers() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    const std::string profile = box.profile();
+    std::string error;
+    std::string preClear;
+    std::vector<uint8_t> queue;
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        // A configured relationship, switched off: this is the state the review's status read ran
+        // in, and the state in which a reader actually consults the transaction. Configured first
+        // so the clear below writes to the active queue rather than one `adoptScope` will park.
+        Settings settings;
+        settings.account = "tester";
+        settings.serverUrl = "https://127.0.0.1:9/dav";
+        settings.directory = "first";
+        settings.enabled = false;
+        CHECK(host.applySettings(settings, error));
+        CHECK(seedProfile(profile, "ma", "马"));
+        preClear = readText(profile);
+        std::string clearError;
+        check(host.clearLearning(clearError).applied, clearError.c_str());
+        CHECK(profileIsEmpty(profile));
+        std::ifstream in(profile + ".sync.pending", std::ios::binary);
+        queue.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        CHECK(queue.size() > 8 + 2 + 2 + 4 + kDeviceBytes + 1);
+    }
+    // Rebuild the crash window exactly: the queue as `commit` writes it before its final step, i.e.
+    // with the completion marker still clear, and the profile not yet renamed.
+    {
+        // Header CRC covers everything after it, so clearing the marker needs the CRC recomputed the
+        // way the store does: same table, same seeds.
+        queue[8 + 2 + 2 + 4 + kDeviceBytes + 1] = 0;
+        const auto crc = crc32OfTest(queue.data() + 16, queue.size() - 16);
+        for (int i = 0; i < 4; ++i) {
+            queue[12 + static_cast<size_t>(i)] = static_cast<uint8_t>(crc >> (8 * i));
+        }
+        std::ofstream out(profile + ".sync.pending", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(queue.data()),
+                  static_cast<std::streamsize>(queue.size()));
+        std::ofstream restored(profile, std::ios::binary | std::ios::trunc);
+        restored.write(preClear.data(), static_cast<std::streamsize>(preClear.size()));
+    }
+    CHECK(readText(profile) == preClear);
+    // A reader has to finish it: the empty profile is what the transaction committed.
+    {
+        Host reader(profile, credentials);
+        CHECK(reader.load(error));
+        reader.syncState();
+        CHECK(profileIsEmpty(profile));
+    }
+    // And having finished it, the transaction is marked, so a later read leaves learning alone.
+    CHECK(seedProfile(profile, "ma", "马"));
+    Host again(profile, credentials);
+    CHECK(again.load(error));
+    again.syncState();
+    CHECK(!profileIsEmpty(profile));
+}
+
 void testSyncStateClassification() {
     Sandbox box;
     auto credentials = std::make_shared<FakeCredentials>();
@@ -1285,6 +1450,9 @@ int main() {
     testUpgradeFromCandidateWithoutIdentityFile();
     testRoundStateIsScoped();
     testScopeOwnRoundReplacesTheRecord();
+    // MYS-3186: a status read must not recover a clear over learning made after it.
+    testStatusReadKeepsRelearnedWord();
+    testInterruptedPublishStillRecovers();
     testSyncStateClassification();
     if (failures != 0) {
         std::printf("%d/%d checks failed\n", failures, checks);

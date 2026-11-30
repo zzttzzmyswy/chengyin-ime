@@ -139,6 +139,32 @@ mkdir -p "$scoped"
 echo "== role: scope (A succeeds; B and a second account must not inherit it)"
 "$work/sync-loopback" "$scoped" "$server" "$work/cert.pem" scope
 
+# MYS-3186: a status read must not recover a finished clear transaction over the word the user
+# re-learned, and the first enable must upload the re-learned word rather than the empty history.
+# Two processes, like the review's upgraded host plus `chengyin-sync state`.
+recover="$work/recover"
+mkdir -p "$recover"
+echo "== role: recover (clear + relearn twice with sync off, then first enable)"
+"$work/sync-loopback" "$recover" "$server" "$work/cert.pem" recover
+# What the server actually holds for this relationship: the list has one entry, the file this
+# device wrote. A separate process decodes it, so the count is the server's rather than the disk's.
+recover_remote=$(python3 - "$work/server/chengyin/recover/devices" <<'PY'
+import pathlib, sys
+files = sorted(p for p in pathlib.Path(sys.argv[1]).glob("*.sync") if p.is_file())
+print(files[0] if len(files) == 1 else "")
+PY
+)
+if [[ -z "$recover_remote" ]]; then
+    echo "the recover relationship did not upload exactly one envelope:" >&2
+    ls -la "$work/server/chengyin/recover/devices" >&2 || true
+    exit 1
+fi
+cp "$recover_remote" "$recover/recover-envelope"
+echo "== role: recover-remote (decode the uploaded envelope as a peer would)"
+"$work/sync-loopback" "$recover" "$server" "$work/cert.pem" recover-remote
+echo "== role: recover-read (a separate status reader; the profile must not change)"
+"$work/sync-loopback" "$recover" "$server" "$work/cert.pem" recover-read
+
 # The reviewer's live-host flow: one long-lived owner process with sync on, and a separate CLI
 # process that asks for a round ("now") and then reads the state. The first round runs while the
 # service is NOT yet listening -- "offline, waiting to send" -- and the second, once it is up, has to
@@ -203,5 +229,6 @@ fi
 
 echo "PASS: repeated default clears work, the first enable completes a real round, a separate"
 echo "      process reports that round, an upgraded candidate directory clears and uploads, a"
+echo "      status read leaves a re-learned word alone while the first round uploads it, a"
 echo "      round never leaks to another directory or account, and a client's now is served by"
 echo "      the live host through offline and online"

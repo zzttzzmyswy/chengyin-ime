@@ -55,6 +55,29 @@ std::vector<uint8_t> readAll(const std::string &path) {
     return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
+// The exact queue bytes a commit writes before its last step: the header CRC covers everything after
+// it, so clearing the completion marker has to recompute that CRC the way the store does.
+std::vector<uint8_t> unpublishedQueue(std::vector<uint8_t> queue) {
+    static const auto table = [] {
+        std::array<uint32_t, 256> entries{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t value = i;
+            for (int bit = 0; bit < 8; ++bit) {
+                value = (value & 1) ? 0xedb88320u ^ (value >> 1) : value >> 1;
+            }
+            entries[i] = value;
+        }
+        return entries;
+    }();
+    // header(16) device(16) flags(1) published(1)
+    queue[8 + 2 + 2 + 4 + 16 + 1] = 0;
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 16; i < queue.size(); ++i) { crc = table[(crc ^ queue[i]) & 0xff] ^ (crc >> 8); }
+    crc ^= 0xffffffffu;
+    for (int i = 0; i < 4; ++i) { queue[12 + static_cast<size_t>(i)] = static_cast<uint8_t>(crc >> (8 * i)); }
+    return queue;
+}
+
 struct NoTransport final : HttpTransport {
     HttpResponse perform(const HttpRequest &) override {
         HttpResponse response;
@@ -503,11 +526,17 @@ int main(int argc, char **argv) {
         after.pending.uploadedDigest = sha256(after.profile);
         CHECK(store.commit(after, error));
         const auto newQueue = readAll(store.pendingPath());
+        // `commit` renames queue, metadata, profile and only then marks the queue published. A
+        // process that stopped anywhere inside that sequence left the queue *unmarked*, so that is
+        // the queue every boundary below restores. Writing the marked one while also staging the
+        // pre-commit metadata and profile would describe an artifact no crash can produce, and the
+        // marker would rightly make the reader skip a recovery it has to perform.
+        const auto openQueue = unpublishedQueue(newQueue);
         for (unsigned stage = 0; stage <= 3; ++stage) {
             const auto cut = directory / std::to_string(stage);
             fs::create_directories(cut);
             FileStore restarted((cut / "profile").string());
-            CHECK(writeAll(restarted.pendingPath(), stage >= 1 ? newQueue : oldQueue));
+            CHECK(writeAll(restarted.pendingPath(), stage >= 1 ? openQueue : oldQueue));
             CHECK(writeAll(restarted.syncPath(), stage >= 2 ? after.sync : before.sync));
             CHECK(writeAll(restarted.profilePath(), stage >= 3 ? after.profile : before.profile));
             LocalState result;
@@ -517,6 +546,8 @@ int main(int argc, char **argv) {
             CHECK(result.sync == expected.sync);
             CHECK(result.pending == expected.pending);
             CHECK(readAll(restarted.profilePath()) == expected.profile);
+            // Once a reader has handled it, the queue describes a finished publish.
+            CHECK(readAll(restarted.pendingPath())[8 + 2 + 2 + 4 + 16 + 1] == 1u);
         }
 
         // Force each real temporary write to fail, then reopen without the obstruction.
