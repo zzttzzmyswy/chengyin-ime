@@ -96,4 +96,7 @@ port=$(cat "$work/port")
 echo "== running every scenario against https://127.0.0.1:$port"
 export CHENGYIN_TEST_CA="$work/cert.pem"
 export CHENGYIN_TEST_CONTROL="$control"
+# The server's document root, so the peer-side assertions can read the envelopes a peer actually
+# receives instead of trusting what a device reports about itself (MYS-3190).
+export CHENGYIN_TEST_SERVER_ROOT="$work/server"
 "$work/webdav-sync-e2e" "https://127.0.0.1:$port" "$work/devices"

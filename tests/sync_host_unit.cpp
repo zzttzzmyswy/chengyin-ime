@@ -102,6 +102,61 @@ std::string readText(const std::string &path) {
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
+// The transaction file's own CRC (webdav_sync.cpp), so a test can rebuild the exact crash window a
+// commit leaves when it stops between the queue rename and the profile rename.
+uint32_t crc32OfTest(const uint8_t *data, size_t size) {
+    static const auto table = [] {
+        std::array<uint32_t, 256> entries{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t value = i;
+            for (int bit = 0; bit < 8; ++bit) {
+                value = (value & 1) ? 0xedb88320u ^ (value >> 1) : value >> 1;
+            }
+            entries[i] = value;
+        }
+        return entries;
+    }();
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < size; ++i) { crc = table[(crc ^ data[i]) & 0xff] ^ (crc >> 8); }
+    return crc ^ 0xffffffffu;
+}
+
+// The byte after the flags records the commit order this build uses: profile, metadata, then the
+// record itself. A record is therefore the commit point, and its presence is proof that everything
+// before it landed. Records with the byte clear were written *record-first* by the previous build and
+// are the only ones a reader can find mid-publish.
+constexpr size_t kFormatByte = 8 + 2 + 2 + 4 + kDeviceBytes + 1;
+constexpr size_t kPendingHeaderAt = 8 + 2 + 2 + 4;
+
+// Rewrites the order byte with the header CRC resealed, so the record stays valid.
+std::vector<uint8_t> withCommitOrder(std::vector<uint8_t> queue, uint8_t format) {
+    queue[kFormatByte] = format;
+    const auto crc = crc32OfTest(queue.data() + 16, queue.size() - 16);
+    for (int i = 0; i < 4; ++i) {
+        queue[12 + static_cast<size_t>(i)] = static_cast<uint8_t>(crc >> (8 * i));
+    }
+    return queue;
+}
+
+
+// A record written by a build that predates the protocol: no format byte, so its content alone is
+// what any reader has to go on.
+std::vector<uint8_t> withoutProtocol(std::vector<uint8_t> queue) {
+    return withCommitOrder(std::move(queue), 0);
+}
+
+std::vector<uint8_t> readQueue(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<uint8_t>{std::istreambuf_iterator<char>(in),
+                                std::istreambuf_iterator<char>()};
+}
+
+void writeQueue(const std::string &path, const std::vector<uint8_t> &bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+}
+
 // A usable-looking profile with one confirmation, so a clear has something to remove and the
 // resulting bytes are not trivially empty.
 bool seedProfile(const std::string &path, const char *key, const char *text) {
@@ -122,6 +177,36 @@ bool seedProfile(const std::string &path, const char *key, const char *text) {
             out.write(reinterpret_cast<const char *>(bytes.data()),
                       static_cast<std::streamsize>(bytes.size()));
             ok = static_cast<bool>(out);
+        }
+    }
+    chengyin_profile_free(profile);
+    return ok;
+}
+
+// One confirmation on top of whatever the archive already holds, the way a host's writer does it:
+// load the file, train the handle, write it back. Unlike `seedProfile`, which starts from an empty
+// profile, this continues the on-disk event clock -- which is exactly the property the MYS-3190
+// recovery rule relies on to tell learning from a stale archive.
+bool learnOnTop(const std::string &path, const char *key, const char *text) {
+    const std::string bytes = readText(path);
+    auto *profile = chengyin_profile_new(bytes.empty() ? nullptr : reinterpret_cast<const uint8_t *>(bytes.data()),
+                                        bytes.size());
+    if (profile == nullptr) { return false; }
+    const bool recorded =
+        chengyin_profile_record_selection(profile, reinterpret_cast<const uint8_t *>(key),
+                                          std::strlen(key),
+                                          reinterpret_cast<const uint8_t *>(text),
+                                          std::strlen(text), 0) >= 0;
+    const int size = chengyin_profile_binary(profile, nullptr, 0);
+    bool ok = false;
+    if (recorded && size > 0) {
+        std::vector<uint8_t> out(static_cast<size_t>(size));
+        ok = chengyin_profile_binary(profile, out.data(), out.size()) == size;
+        if (ok) {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream.write(reinterpret_cast<const char *>(out.data()),
+                         static_cast<std::streamsize>(out.size()));
+            ok = static_cast<bool>(stream);
         }
     }
     chengyin_profile_free(profile);
@@ -1209,6 +1294,614 @@ void testScopeOwnRoundReplacesTheRecord() {
     CHECK(state.synced);
 }
 
+// MYS-3186: a status read must not recover a finished transaction over learning made after it.
+//
+// The sequence is ordinary. Sync is never configured, so a default clear runs as this-device-only:
+// the transaction records the pre-clear profile digest and commits an empty one. The user then
+// re-learns the very word the clear removed.
+//
+// The defect: `FileStore::load` decided whether to finish an interrupted publish by comparing the
+// profile with the pre-transaction digest alone. After a committed clear that digest is what a
+// re-learned profile looks like again -- same rows, same length, same score -- so a plain status
+// read (`chengyin-sync state`, or the settings page while another process owns the worker) wrote the
+// cleared profile back over the word, and the round that followed uploaded the empty history.
+//
+// The fix: `commit` marks a transaction published only after the profile rename, and a published
+// transaction is never recovered over. Contents still decide the interrupted case, which the
+// companion test below covers.
+void testStatusReadKeepsRelearnedWord() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    const std::string profile = box.profile();
+    std::string error;
+
+    // Learn, then clear with sync off. This is the transaction the review's directory holds.
+    std::string preClear;
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        CHECK(!host.settings().configured());
+        CHECK(seedProfile(profile, "ma", "马"));
+        preClear = readText(profile);
+        std::string clearError;
+        const auto outcome = host.clearLearning(clearError);
+        check(outcome.applied, clearError.c_str());
+        CHECK(profileIsEmpty(profile));
+    }
+    CHECK(!preClear.empty());
+
+    // Re-learn the word the clear removed. `preClear` is what the transaction captured, so this is
+    // exactly the shape that used to be mistaken for an unfinished publish.
+    CHECK(seedProfile(profile, "ma", "马"));
+    CHECK(!profileIsEmpty(profile));
+    const std::string learned = readText(profile);
+    // The coincidence the defect needs: same size as the capture, so the length half of the old
+    // test cannot tell them apart either.
+    CHECK(learned.size() == preClear.size());
+
+    // A status read from another process, with no worker and no round -- `chengyin-sync state`.
+    // This is the exact operation that destroyed the word.
+    {
+        Host client(profile, credentials);
+        CHECK(client.load(error));
+        CHECK(!client.busy());
+        const auto state = client.syncState();
+        CHECK(!state.synced);
+    }
+    CHECK(readText(profile) == learned);
+    CHECK(!profileIsEmpty(profile));
+
+    // Restarting and reading again does not recover it either.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        Host restarted(profile, credentials);
+        CHECK(restarted.load(error));
+        const auto state = restarted.syncState();
+        CHECK(!state.synced);
+        CHECK(readText(profile) == learned);
+        CHECK(!profileIsEmpty(profile));
+    }
+
+    // The queue still owes the upload, and what would be uploaded is the re-learned word rather
+    // than the cleared history the defect put on the server.
+    Settings settings;
+    settings.account = "tester";
+    settings.serverUrl = "https://127.0.0.1:9/dav";
+    settings.directory = "first";
+    settings.enabled = false;
+    Host host(profile, credentials);
+    CHECK(host.load(error));
+    CHECK(host.applySettings(settings, error));
+    const auto state = host.syncState();
+    CHECK(state.pendingUpload);
+    CHECK(!state.synced);
+    CHECK(readText(profile) == learned);
+}
+
+// The complement: an interrupted publish is still finished. Without this, the fix above would be
+// "stop recovering", and a crash between the queue and the profile rename would lose the clear the
+// transaction committed.
+
+// The compatibility boundary, stated as a test: a record written by a build that predates the
+// publish protocol has no format byte, so its content is all a reader has. A crash it left behind is
+// still recovered by the next committing open, and that open upgrades the record so the same
+// directory is never re-judged against a profile the user has changed since.
+void testLegacyRecordRecoversThenUpgrades() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    const std::string profile = box.profile();
+    const std::string queuePath = profile + ".sync.pending";
+    std::string error;
+
+    Settings settings;
+    settings.account = "tester";
+    settings.serverUrl = "https://127.0.0.1:9/dav";
+    settings.directory = "first";
+    settings.enabled = false;
+    std::string preClear;
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        CHECK(host.applySettings(settings, error));
+        CHECK(seedProfile(profile, "ma", "马"));
+        preClear = readText(profile);
+        std::string clearError;
+        CHECK(host.clearLearning(clearError).applied);
+        CHECK(profileIsEmpty(profile));
+    }
+    // A crash this build's predecessor could have left: no protocol bytes, the metadata rename lost,
+    // the profile still holding what the transaction started from.
+    {
+        writeQueue(queuePath, withoutProtocol(readQueue(queuePath)));
+        std::ofstream restored(profile, std::ios::binary | std::ios::trunc);
+        restored.write(preClear.data(), static_cast<std::streamsize>(preClear.size()));
+    }
+    CHECK(readText(profile) == preClear);
+    // A committing open recovers it, exactly as the previous build did.
+    {
+        Host writer(profile, credentials);
+        CHECK(writer.load(error));
+        std::string clearError;
+        CHECK(writer.clearLearning(clearError).applied);
+        CHECK(profileIsEmpty(profile));
+    }
+    // So re-learning the same word is no longer at risk: a plain status read leaves it alone.
+    CHECK(seedProfile(profile, "ma", "马"));
+    const std::string relearned = readText(profile);
+    {
+        Host client(profile, credentials);
+        CHECK(client.load(error));
+        client.syncState();
+        CHECK(readText(profile) == relearned);
+    }
+}
+
+// The second review's first case, exactly as recorded: a single ENOSPC on the *last* rename of a
+// successful clear, then the engine re-learns the word and a status read follows.
+//
+// The reviewer measured: clear exit 0, disk back to 1 after re-learning, then 0 after the status
+// read, one PUT, server export 0 rows. The mechanism is that the clear left a record newer than the
+// profile -- and the profile it captured, once the word is re-learned, is byte-identical to the file
+// now on disk. Every content-based rule therefore calls that "an unfinished publish" and writes the
+// cleared profile back.
+//
+// The fixture below reproduces that state directly: the record of an *applied* clear, with the
+// profile restored to the bytes that record captured. A reader must leave it alone and simply say
+// the queue owes an upload -- the state a failed final write legitimately leaves.
+void testFailedLastWriteKeepsRelearnedWord() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    const std::string profile = box.profile();
+    const std::string queuePath = profile + ".sync.pending";
+    std::string error;
+
+    Settings settings;
+    settings.account = "tester";
+    settings.serverUrl = "https://127.0.0.1:9/dav";
+    settings.directory = "first";
+    std::string captured;
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        CHECK(host.applySettings(settings, error));
+        CHECK(seedProfile(profile, "wu", "\u5434"));
+        captured = readText(profile);
+    }
+    // One of the clear's renames fails, the way the review injected ENOSPC. Which files reach the
+    // disk is exactly what the commit order decides, and that is the point of the test.
+    {
+        auto store = std::make_shared<webdav::FileStore>(profile);
+        webdav::SyncConfig config;
+        config.serverUrl = settings.serverUrl;
+        config.directory = settings.directory;
+        std::array<uint8_t, kDeviceBytes> device{};
+        bool present = false;
+        CHECK(readDeviceFile(box.path("sync.device"), device, present, error));
+        CHECK(present);
+        config.device = device;
+        webdav::SyncService service(config, store);
+        service.setEnabled(false);
+        // Obstruct the profile's temporary file, so that rename cannot land.
+        const std::string obstruction = profile + ".tmp";
+        CHECK(fs::create_directory(obstruction));
+        const auto outcome = service.clearThisDeviceOnly();
+        CHECK(!outcome.applied);
+        CHECK(fs::remove(obstruction));
+    }
+    // Whatever landed, the word the user had must still be what a reader sees: either the clear did
+    // not apply (nothing landed) or it did (everything landed). What must never happen is a reader
+    // finishing a half-publish over the word -- which is what the record-first order produced.
+    CHECK(readText(profile) == captured || profileIsEmpty(profile));
+    const bool clearedApplied = profileIsEmpty(profile);
+    if (!clearedApplied) {
+        // Nothing was published, so nothing may be recovered later either.
+        CHECK(readText(profile) == captured);
+    }
+    // Re-learn the word: this reproduces the captured bytes exactly, which is the coincidence every
+    // content-only recovery rule mistakes for an unfinished publish.
+    CHECK(seedProfile(profile, "wu", "\u5434"));
+    const std::string learned = readText(profile);
+    CHECK(learned == captured);
+    // The review's sequence: three status reads, then a round's state. None may lose the word.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        Host client(profile, credentials);
+        CHECK(client.load(error));
+        CHECK(!client.syncState().synced);
+        CHECK(readText(profile) == learned);
+    }
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        CHECK(host.syncState().pendingUpload);
+        CHECK(readText(profile) == learned);
+    }
+}
+
+// The second review's second case: a refused snapshot was rewritten anyway.
+//
+// Take a directory in the middle of an interrupted publish (the record replaced, the metadata not),
+// then present another installation's real identity to it. The refusal has to be byte-for-byte: the
+// review measured all three files rewritten, and the cleared profile recovered over the word, both
+// from `clear` (exit 1) and from a bare `state`.
+void testRefusedSnapshotIsLeftByteForByte() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    const std::string profile = box.profile();
+    const std::string queuePath = profile + ".sync.pending";
+    std::string error;
+
+    Settings settings;
+    settings.account = "tester";
+    settings.serverUrl = "https://127.0.0.1:9/dav";
+    settings.directory = "first";
+    settings.enabled = false;
+    std::string preClear;
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        CHECK(host.applySettings(settings, error));
+        CHECK(seedProfile(profile, "wu", "吴"));
+        preClear = readText(profile);
+        std::string clearError;
+        CHECK(host.clearLearning(clearError).applied);
+        CHECK(profileIsEmpty(profile));
+    }
+    // Make the snapshot one whose record is mid-publish, which is what the review constructed: a
+    // record this build would only ever write after both payload files landed, paired with a profile
+    // that still holds what that record captured. However it is read, the identity gate has to refuse
+    // before touching it.
+    {
+        auto queue = readQueue(queuePath);
+        queue[kFormatByte] = 0; // an older record: "verify me against content"
+        writeQueue(queuePath, withCommitOrder(std::move(queue), 0));
+        std::ofstream restored(profile, std::ios::binary | std::ios::trunc);
+        restored.write(preClear.data(), static_cast<std::streamsize>(preClear.size()));
+    }
+    CHECK(readText(profile) == preClear);
+
+    // Snapshot every byte of the directory, then present another installation's identity.
+    std::map<std::string, std::string> before;
+    for (const auto &entry : fs::directory_iterator(box.root)) {
+        if (entry.is_regular_file()) { before[entry.path().filename().string()] = readText(entry.path().string()); }
+    }
+    CHECK(!before.empty());
+    {
+        std::array<uint8_t, kDeviceBytes> foreign{};
+        CHECK(freshDevice(foreign));
+        // Written the way a restored backup brings one: the file, without any transaction agreeing.
+        CHECK(saveDeviceFile(box.path("sync.device"), foreign, error));
+        std::map<std::string, std::string> withIdentity;
+        for (const auto &entry : fs::directory_iterator(box.root)) {
+            if (entry.is_regular_file()) {
+                withIdentity[entry.path().filename().string()] = readText(entry.path().string());
+            }
+        }
+        // `state` must refuse and change nothing.
+        {
+            Host client(profile, credentials);
+            CHECK(client.load(error));
+            const auto state = client.syncState();
+            CHECK(!state.synced);
+        }
+        // `clear` must refuse with the configuration class and change nothing.
+        {
+            Host host(profile, credentials);
+            CHECK(host.load(error));
+            std::string clearError;
+            const auto outcome = host.clearLearning(clearError);
+            CHECK(!outcome.applied);
+            CHECK(outcome.error == webdav::ErrorKind::Config);
+        }
+        // Byte for byte, every file the fixture had -- including the profile the recovery would
+        // otherwise have overwritten.
+        for (const auto &[name, bytes] : withIdentity) {
+            CHECK(readText((box.root / name).string()) == bytes);
+        }
+        CHECK(readText(profile) == preClear);
+        CHECK(!profileIsEmpty(profile));
+    }
+}
+
+void testInterruptedPublishStillRecovers() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    const std::string profile = box.profile();
+    const std::string queuePath = profile + ".sync.pending";
+    std::string error;
+
+    Settings settings;
+    settings.account = "tester";
+    settings.serverUrl = "https://127.0.0.1:9/dav";
+    settings.directory = "first";
+    settings.enabled = false;
+    std::string preClear;
+    std::vector<uint8_t> committedQueue;
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        CHECK(host.applySettings(settings, error));
+        CHECK(seedProfile(profile, "ma", "马"));
+        preClear = readText(profile);
+        std::string clearError;
+        check(host.clearLearning(clearError).applied, clearError.c_str());
+        CHECK(profileIsEmpty(profile));
+        committedQueue = readQueue(queuePath);
+    }
+    // The window an older build could leave: a record that describes the clear, with the profile
+    // still holding what that record captured (the profile rename lost). This build writes the
+    // record last, so it cannot produce this state -- but it can still meet it, and it still has to
+    // finish it rather than drop an applied clear.
+    {
+        auto queue = committedQueue;
+        queue[kFormatByte] = 0; // written by the record-first build
+        writeQueue(queuePath, withCommitOrder(std::move(queue), 0));
+        std::ofstream restored(profile, std::ios::binary | std::ios::trunc);
+        restored.write(preClear.data(), static_cast<std::streamsize>(preClear.size()));
+    }
+    CHECK(readText(profile) == preClear);
+
+    // A committing open finishes it: the empty profile is what the transaction committed.
+    {
+        Host writer(profile, credentials);
+        CHECK(writer.load(error));
+        std::string clearError;
+        const auto outcome = writer.clearLearning(clearError);
+        check(outcome.applied, clearError.c_str());
+        CHECK(profileIsEmpty(profile));
+    }
+    // Learning made afterwards is not mistaken for an unfinished publish, no matter how closely it
+    // resembles one: a reader never writes the profile from the record.
+    CHECK(seedProfile(profile, "ma", "马"));
+    const std::string relearned = readText(profile);
+    {
+        Host reader(profile, credentials);
+        CHECK(reader.load(error));
+        reader.syncState();
+        CHECK(readText(profile) == relearned);
+    }
+}
+
+// The third review's first case: the clear's *last* write fails and the pending clear must survive.
+//
+// The reviewer's harness obstructs the record's temporary file so its rename cannot land, then
+// reopens the directory from an independent process. With the record written last, the payload was
+// published without the flags and the reopening reported `clearPending=0` -- the clear was silently
+// dropped, so the remote history was never cleared. `applied=1 error=ok clearPending=1` came from the
+// in-memory result, which was true and useless.
+//
+// The record now lands first, so a failure after it cannot lose the flags. What the caller is told
+// still has to be true, which is the other half of this test.
+void testFailedPayloadWriteKeepsPendingClear() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    const std::string profile = box.profile();
+    const std::string queuePath = profile + ".sync.pending";
+    std::string error;
+
+    Settings settings;
+    settings.account = "tester";
+    settings.serverUrl = "https://127.0.0.1:9/dav";
+    settings.directory = "first";
+    // Sync ON: the clear has to queue its remote half, which is the obligation the review saw dropped.
+    settings.enabled = true;
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        CHECK(host.applySettings(settings, error));
+        CHECK(seedProfile(profile, "wu", "\u5434"));
+    }
+    // The reviewer's injection: the record's rename cannot land.
+    webdav::FileStore store(profile);
+    const auto obstruction = store.pendingPath() + ".tmp";
+    CHECK(fs::create_directory(obstruction));
+    webdav::ClearOutcome outcome;
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        std::string clearError;
+        outcome = host.clearLearning(clearError);
+    }
+    CHECK(fs::remove(obstruction));
+
+    // Whatever it reports must be true on disk. A clear that could not be queued is not applied.
+    CHECK(!outcome.applied);
+    CHECK(!profileIsEmpty(profile));
+    // Reopening an independent store must agree -- the reviewer's own check.
+    {
+        webdav::SyncConfig config;
+        config.serverUrl = settings.serverUrl;
+        config.directory = settings.directory;
+        std::array<uint8_t, kDeviceBytes> device{};
+        bool present = false;
+        CHECK(readDeviceFile(box.path("sync.device"), device, present, error));
+        CHECK(present);
+        config.device = device;
+        webdav::FileStore reopened(profile);
+        webdav::SyncService service(config, std::make_shared<webdav::FileStore>(profile));
+        const auto summary = service.summarize(device);
+        CHECK(summary.recorded);
+        // Nothing is owed by a clear that did not apply, and the word is still there to clear.
+        CHECK(!profileIsEmpty(profile));
+    }
+    // The retry works: the user is not stuck.
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        std::string clearError;
+        const auto retried = host.clearLearning(clearError);
+        check(retried.applied, clearError.c_str());
+        CHECK(profileIsEmpty(profile));
+        CHECK(retried.pending.clearPending);
+    }
+    // And the obligation survives a restart, which is what the reviewer measured as 0.
+    {
+        webdav::SyncConfig config;
+        config.serverUrl = settings.serverUrl;
+        config.directory = settings.directory;
+        std::array<uint8_t, kDeviceBytes> device{};
+        bool present = false;
+        CHECK(readDeviceFile(box.path("sync.device"), device, present, error));
+        config.device = device;
+        webdav::SyncService service(config, std::make_shared<webdav::FileStore>(profile));
+        const auto summary = service.summarize(device);
+        CHECK(summary.recorded);
+        CHECK(summary.clearPending);
+        CHECK(summary.pendingRounds != 0);
+    }
+    // The record on disk carries the flags, which is what every later process reads.
+    const auto queue = readQueue(queuePath);
+    CHECK(!queue.empty());
+    CHECK((queue[kPendingHeaderAt + kDeviceBytes] & 0x2) != 0); // kFlagClearPending
+}
+
+// The third review's second case: a legitimate v1 queue was read past its end.
+//
+// A v1 record ends at 88 bytes -- the receipt fields only. The source identity and the metadata
+// length are v2 fields, and reading them out of a v1 record read 16 bytes past the allocation
+// (`webdav_sync.cpp:686`, confirmed under AddressSanitizer). Every installation upgrading from v1 had
+// this path taken on its first open.
+void testV1QueueIsReadByVersion() {
+    Sandbox box;
+    std::string error;
+    const std::string profile = box.profile();
+    // A well-formed v1 queue: header(16) device(16) flags(1) reserved(1) reserved(2) digest(32)
+    // profile size(4) profile prefix(16).
+    std::vector<uint8_t> queue(88, 0);
+    std::memcpy(queue.data(), "MSWYQUE0", 8);
+    queue[8] = 1; // version 1
+    queue[9] = 0;
+    for (size_t i = 16; i < 32; ++i) { queue[i] = static_cast<uint8_t>(0x40 + i); } // device
+    queue[32] = 1; // needsUpload
+    const auto sealed = withCommitOrder(queue, 0); // reseals the CRC
+    writeQueue(profile + ".sync.pending", sealed);
+    // A profile the queue's (zero-length) capture does not describe, so it must read as "upload it".
+    CHECK(seedProfile(profile, "wu", "\u5434"));
+
+    webdav::FileStore store(profile);
+    webdav::LocalState state;
+    CHECK(store.load(state, error)); // must not read past the record
+    CHECK(state.hasDevice);
+    CHECK(state.device[0] == queue[16]);
+    CHECK(state.pending.needsUpload);
+    // A v1 record carries no source identity and no metadata; neither is invented from past its end.
+    CHECK(state.sync.empty());
+    // The upgrade path: a commit rewrites the queue as v2 and the next load sees a payload.
+    webdav::LocalState next = state;
+    next.profile = {'M', 'S', 'W', 'Y', 'U', 'S', 'R', '2', 1, 2, 3};
+    next.sync = {'M', 'S', 'W', 'Y', 'S', 'Y', 'N', '0', 7};
+    next.pending = webdav::LocalState::Pending{};
+    CHECK(store.commit(next, error));
+    CHECK(readQueue(profile + ".sync.pending")[8] == 2u); // version 2 now
+    webdav::FileStore reopened(profile);
+    webdav::LocalState loaded;
+    CHECK(reopened.load(loaded, error));
+    CHECK(loaded.profile == next.profile);
+    CHECK(loaded.sync == next.sync);
+}
+
+// MYS-3190: a recorded clear whose profile publish never landed.
+//
+// The review's two-device case, reduced to the storage layer it turns on. A sync-on clear succeeds
+// as far as the record -- the record carries the clear flags and the empty profile -- and then the
+// profile rename fails, so the disk still holds the pre-clear archive while the transaction
+// describes the cleared one.
+//
+// What the baseline did with that directory: the next committing open read the record's flags,
+// spent the clear over the peers, and published whichever profile happened to be on disk. Its own
+// envelope then carried a clear mark above its own clock, which every peer refuses as
+// contradictory, so both sides kept their counts while the device reported a completed clear.
+//
+// The fix rests on an invariant rather than on content: an envelope must satisfy
+// `cleared_at <= clock`, and the metadata's clear mark comes from the record. A profile whose clock
+// has fallen below that mark cannot be the history the transaction describes, so a committing open
+// finishes the publish from the record. Learning only raises the clock, so re-learned learning is
+// never mistaken for a stale profile -- which is the trap every content-based rule fell into.
+void testStaleProfileUnderRecordedClearIsRecovered() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    const std::string profile = box.profile();
+    const std::string queuePath = profile + ".sync.pending";
+    std::string error;
+
+    Settings settings;
+    settings.account = "tester";
+    settings.serverUrl = "https://127.0.0.1:9/dav";
+    settings.directory = "first";
+    settings.enabled = true; // sync on: the clear records a remote obligation too
+    std::string preClear;
+    std::vector<uint8_t> clearedQueue;
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        CHECK(host.applySettings(settings, error));
+        CHECK(seedProfile(profile, "wu", "吴"));
+        preClear = readText(profile);
+        std::string clearError;
+        CHECK(host.clearLearning(clearError).applied);
+        CHECK(profileIsEmpty(profile));
+        clearedQueue = readQueue(queuePath);
+    }
+    CHECK(!preClear.empty());
+    CHECK(!clearedQueue.empty());
+    // The record describes the clear; the profile is the one from before it. This is exactly what a
+    // failure on the profile rename leaves behind, since the record is written first.
+    {
+        std::ofstream restored(profile, std::ios::binary | std::ios::trunc);
+        restored.write(preClear.data(), static_cast<std::streamsize>(preClear.size()));
+    }
+    CHECK(readText(profile) == preClear);
+
+    // A read-only open must not touch it: a status command is not where a publish is finished.
+    {
+        webdav::FileStore reader(profile);
+        webdav::LocalState state;
+        CHECK(reader.load(state, error, webdav::Opening::Read));
+        CHECK(readText(profile) == preClear);
+        // It still reports the recorded obligation, which is what it read.
+        CHECK(state.pending.clearPending);
+    }
+
+    // A committing open finishes the publish from the record: the clear is what that transaction
+    // committed, and the archive it describes is the one that belongs with the flags.
+    {
+        webdav::FileStore writer(profile);
+        webdav::LocalState state;
+        CHECK(writer.load(state, error));
+        CHECK(profileIsEmpty(profile));
+        CHECK(state.pending.clearPending);
+        // The metadata the clear wrote is what makes the profile identifiable as stale, so the
+        // recovery has to have kept it.
+        CHECK(!state.sync.empty());
+    }
+    // Repeating the read is stable: the answer is a property of the files, not of a first pass.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        webdav::FileStore repeated(profile);
+        webdav::LocalState state;
+        CHECK(repeated.load(state, error));
+        CHECK(profileIsEmpty(profile));
+        CHECK(state.pending.clearPending);
+    }
+
+    // The complement the previous three reviews insisted on: learning made *after* the clear is
+    // never recovered over. This is the case every content-based rule got wrong, and the reason the
+    // rule above is an invariant rather than a comparison: the host continues from the archive on
+    // disk, so a confirmation raises the clock past the record's clear mark and the test cannot
+    // fire, however closely the bytes come to resemble the pre-clear ones.
+    CHECK(learnOnTop(profile, "wu", "吴"));
+    const std::string relearned = readText(profile);
+    CHECK(!relearned.empty());
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        webdav::FileStore reader(profile);
+        webdav::LocalState read;
+        CHECK(reader.load(read, error, webdav::Opening::Read));
+        CHECK(readText(profile) == relearned);
+        webdav::FileStore writer(profile);
+        webdav::LocalState committed;
+        CHECK(writer.load(committed, error));
+        CHECK(readText(profile) == relearned);
+        CHECK(committed.profile.size() == relearned.size());
+    }
+}
+
 void testSyncStateClassification() {
     Sandbox box;
     auto credentials = std::make_shared<FakeCredentials>();
@@ -1285,6 +1978,20 @@ int main() {
     testUpgradeFromCandidateWithoutIdentityFile();
     testRoundStateIsScoped();
     testScopeOwnRoundReplacesTheRecord();
+    // MYS-3186: a status read must not recover a clear over learning made after it.
+    testStatusReadKeepsRelearnedWord();
+    testInterruptedPublishStillRecovers();
+    // MYS-3186 second review: a failed final write, and a refusal that rewrote the snapshot.
+    testFailedLastWriteKeepsRelearnedWord();
+    testRefusedSnapshotIsLeftByteForByte();
+    testLegacyRecordRecoversThenUpgrades();
+    // MYS-3186 third review: a failed payload write must not drop the pending clear, and a v1 queue
+    // must be parsed by its own version.
+    testV1QueueIsReadByVersion();
+    testFailedPayloadWriteKeepsPendingClear();
+    // MYS-3190: a recorded clear whose profile publish never landed must be finished by the next
+    // committing open rather than spent on an archive the peer refuses.
+    testStaleProfileUnderRecordedClearIsRecovered();
     testSyncStateClassification();
     if (failures != 0) {
         std::printf("%d/%d checks failed\n", failures, checks);

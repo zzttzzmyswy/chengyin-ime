@@ -198,15 +198,37 @@ struct LocalState {
     } pending;
 };
 
-// Persistence seam. `commit` is the only write. A host that owns its own writer (Windows
-// `LearningWriter`, Fcitx `ProfileStore`) implements this on top of it, so the sync result is
-// published where an ordinary save is published, and a save that happens meanwhile is never
-// overwritten: `commit` returns false, the round's result is dropped, and merging — which is
-// idempotent — recomputes it next round.
+// Whether a caller is about to write through this store, or is only reading it.
+//
+// It matters because finishing an interrupted publish and upgrading an old transaction are both
+// writes, and a caller that was refused -- a foreign profile, or one it has no business rewriting --
+// must leave every byte where it found it. A read-only open therefore never writes; it reports what
+// it read and, when the transaction cannot be trusted, says so instead.
+enum class Opening {
+    // The caller will commit. Recovery and format upgrade happen here, because the caller's own
+    // commit publishes all three files anyway.
+    Commit,
+    // The caller only reads (a status command, the settings page, a summary). Nothing is written.
+    Read,
+    // The caller will commit and has presented the identity it believes this profile belongs to.
+    // A transaction that records another identity, or none at all, is refused before anything is
+    // touched -- including before an interrupted publish is finished, which is what a snapshot of
+    // another installation must never have happen to it.
+    Identity,
+};
+
+// Persistence seam. `commit` is the only write a `Commit`/`Identity` open may perform. A host that
+// owns its own writer (Windows `LearningWriter`, Fcitx `ProfileStore`) implements this on top of it,
+// so the sync result is published where an ordinary save is published, and a save that happens
+// meanwhile is never overwritten: `commit` returns false, the round's result is dropped, and
+// merging -- which is idempotent -- recomputes it next round.
 class LocalStore {
   public:
     virtual ~LocalStore() = default;
-    virtual bool load(LocalState &, std::string &error) = 0;
+    // `opening` defaults to `Commit`: the transport's own reads on the round path are followed by a
+    // commit, and every existing caller wants that. Only a caller that provably will not write may
+    // pass `Read`.
+    virtual bool load(LocalState &, std::string &error, Opening opening = Opening::Commit) = 0;
     virtual bool commit(const LocalState &, std::string &error) = 0;
 };
 
@@ -215,7 +237,7 @@ class LocalStore {
 class FileStore final : public LocalStore {
   public:
     explicit FileStore(std::string profilePath);
-    bool load(LocalState &, std::string &error) override;
+    bool load(LocalState &, std::string &error, Opening opening = Opening::Commit) override;
     bool commit(const LocalState &, std::string &error) override;
     const std::string &profilePath() const { return profilePath_; }
     const std::string &syncPath() const { return syncPath_; }

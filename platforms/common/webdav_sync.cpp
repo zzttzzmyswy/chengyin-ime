@@ -9,6 +9,7 @@
 #include "webdav_sync.h"
 
 #include "chengyin_ime.h"
+#include "sync_record.h"
 #include "webdav_crypto.h"
 
 #include <algorithm>
@@ -32,7 +33,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
-#include <sys/file.h>
+#include "posix_profile_lock.h"
 #include <unistd.h>
 #endif
 
@@ -68,22 +69,39 @@ std::filesystem::path filePath(const std::string &path) {
 std::filesystem::path filePath(const std::string &path) { return std::filesystem::path(path); }
 #endif
 
-// The to-do queue file's own magic, so a profile or a sync file can never be mistaken for it.
-constexpr char kPendingMagic[8] = {'M', 'S', 'W', 'Y', 'Q', 'U', 'E', '0'};
-constexpr uint16_t kPendingVersion = 1;
-constexpr size_t kPendingHeader = 8 + 2 + 2 + 4;
-// device(16) flags(1) reserved(1) reserved(2) digest(32) profile size(4) profile prefix(16)
-constexpr size_t kPendingBody = kDeviceBytes + 1 + 1 + 2 + 32 + 4 + 16;
-constexpr size_t kPendingBytes = kPendingHeader + kPendingBody;
-constexpr size_t kDigestAt = kPendingHeader + kDeviceBytes + 4;
-constexpr size_t kProfileSizeAt = kDigestAt + 32;
-constexpr size_t kProfilePrefixAt = kProfileSizeAt + 4;
+// The record format lives in `sync_record.h`, because the host's writer reads the same file and
+// cannot link this transport (a keystroke must not require libcurl). These names keep the code below
+// readable in its own terms while there stays exactly one definition of every offset.
+using record::kDigestAt;
+using record::kPayloadAt;
+using record::kPendingBody;
+using record::kPendingBytes;
+using record::kPendingHeader;
+using record::kPendingMagic;
+using record::kPendingVersion;
+using record::kPreviousAt;
+using record::kProfilePrefixAt;
+using record::kProfileSizeAt;
+using record::kSyncSizeAt;
 
-// v2 stores the complete transaction after the v1 receipt fields.
-constexpr size_t kPreviousAt = kPendingBytes + kDeviceBytes;
-constexpr size_t kSyncSizeAt = kPreviousAt + 32;
-constexpr size_t kPayloadAt = kSyncSizeAt + 4;
 constexpr size_t kTransactionLimit = kPayloadAt + 2 * kMaxSnapshotBytes;
+
+// The two bytes reserved after the flags read zero. They are written as zero on purpose: the
+// publish protocol is not recorded there, and a reader must not infer anything from them.
+//
+// Two attempts at a recorded publish protocol failed review, and both failed for the same reason:
+// they asked a *reader* to finish an interrupted publish, which requires telling "the publish did not
+// finish" from "the user learned something since". The bytes cannot say. A default clear commits an
+// empty profile, and re-learning the word that clear removed reproduces the pre-clear bytes exactly
+// (same rows, same length, and once the score is back at its starting value, the same bytes). One
+// review measured the clear being recovered over the learning (disk 1 -> 0, server export 0 rows);
+// the next measured a failed final write dropping the pending clear entirely.
+//
+// The commit order therefore stays record, metadata, profile: the record carries the to-do flags and
+// lands first, the metadata is the file only this store writes, and the profile is left to whoever
+// last wrote it. The one profile recovery that remains is not an inference but a proof -- see the
+// event-clock test in `FileStore::load`, which reads a violated format invariant rather than
+// comparing content.
 
 constexpr uint8_t kFlagNeedsUpload = 1;
 constexpr uint8_t kFlagClearPending = 2;
@@ -113,13 +131,18 @@ void append16(std::vector<uint8_t> &out, uint16_t value) {
 void append32(std::vector<uint8_t> &out, uint32_t value) {
     for (int i = 0; i < 4; ++i) { out.push_back(static_cast<uint8_t>(value >> (8 * i))); }
 }
-uint16_t read16(const std::vector<uint8_t> &in, size_t at) {
-    return static_cast<uint16_t>(in[at] | (in[at + 1] << 8));
+// Recomputes the header CRC after an in-place edit of a transaction this store just read.
+void sealQueue(std::vector<uint8_t> &pending) {
+    const uint32_t crc = crc32Of(pending.data() + kPendingHeader, pending.size() - kPendingHeader);
+    for (int i = 0; i < 4; ++i) {
+        pending[12 + static_cast<size_t>(i)] = static_cast<uint8_t>(crc >> (8 * i));
+    }
 }
-uint32_t read32(const std::vector<uint8_t> &in, size_t at) {
-    return static_cast<uint32_t>(in[at]) | (static_cast<uint32_t>(in[at + 1]) << 8) |
-           (static_cast<uint32_t>(in[at + 2]) << 16) | (static_cast<uint32_t>(in[at + 3]) << 24);
-}
+
+// The profile/metadata questions a recovery decision needs live in `sync_record.h`, next to the
+// format they read, because the host's writer asks the same ones without linking this transport.
+using record::read16;
+using record::read32;
 
 // One file, replaced atomically: temp in the same directory, flushed, renamed, and (on POSIX)
 // the directory flushed so the rename itself survives a power cut.
@@ -226,8 +249,7 @@ class StoreLock {
         if (handle_ != INVALID_HANDLE_VALUE &&
             LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &offset)) { return true; }
 #else
-        fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-        if (fd_ >= 0 && ::flock(fd_, LOCK_EX) == 0) { return true; }
+        if (lock_.acquire(path, true)) { return true; }
 #endif
         error = "cannot lock the local state";
         return false;
@@ -235,15 +257,13 @@ class StoreLock {
     ~StoreLock() {
 #ifdef _WIN32
         if (handle_ != INVALID_HANDLE_VALUE) { CloseHandle(handle_); }
-#else
-        if (fd_ >= 0) { ::close(fd_); }
 #endif
     }
   private:
 #ifdef _WIN32
     HANDLE handle_ = INVALID_HANDLE_VALUE;
 #else
-    int fd_ = -1;
+    PosixProfileLock lock_;
 #endif
 };
 
@@ -592,16 +612,24 @@ size_t FileStore::conflicts() const {
     return conflicts_;
 }
 
-bool FileStore::load(LocalState &state, std::string &error) {
+bool FileStore::load(LocalState &state, std::string &error, Opening opening) {
     std::lock_guard<std::mutex> lock(mutex_);
     StoreLock transaction;
     if (!transaction.acquire(profilePath_ + ".sync.lock", error)) { return false; }
+    // The identity an `Identity` caller asserts. It is read before anything else so the gate below
+    // can run before the first write.
+    const std::array<uint8_t, kDeviceBytes> asserted = state.device;
     state = LocalState{};
+    state.device = asserted;
     std::vector<uint8_t> pending;
     if (!readFile(profilePath_, state.profile, error) ||
         !readFile(syncPath_, state.sync, error) ||
         !readFile(pendingPath_, pending, error, kTransactionLimit)) { return false; }
     state.queueRevision = sha256(pending);
+    // Materializing the metadata is a write, so it is reserved for a caller that is going to publish:
+    // a status command (`chengyin-sync state`, the settings page) passes `Read` and leaves all three
+    // files exactly as it found them, even when a publish was interrupted.
+    const bool mayWrite = opening != Opening::Read;
     if (!pending.empty()) {
         if (pending.size() < kPendingBytes ||
             std::memcmp(pending.data(), kPendingMagic, sizeof(kPendingMagic)) != 0 ||
@@ -610,36 +638,84 @@ bool FileStore::load(LocalState &state, std::string &error) {
             error = "invalid local sync transaction";
             return false;
         }
+        // The identity gate runs before any write, for every opening that carries an identity. A
+        // caller may not finish, settle, or rewrite a transaction another installation wrote: such a
+        // directory is what a restored backup or a copied profile looks like, and the caller was
+        // refused precisely so that copy could be inspected untouched.
+        std::memcpy(state.device.data(), pending.data() + kPendingHeader, kDeviceBytes);
+        state.hasDevice = true;
+        if (opening == Opening::Identity && state.device != asserted) {
+            error = "sync metadata belongs to another device identity";
+            return false;
+        }
         const auto version = read16(pending, 8);
-        if (version == 2 && pending.size() >= kPayloadAt) {
-            const size_t profileSize = read32(pending, kProfileSizeAt);
-            const size_t syncSize = read32(pending, kSyncSizeAt);
-            if (profileSize > kMaxSnapshotBytes || syncSize > kMaxSnapshotBytes ||
-                profileSize + syncSize != pending.size() - kPayloadAt) {
-                error = "invalid local sync transaction size";
+        // Parse by version. A v1 record ends at `kPendingBytes`: it carries the receipt fields
+        // (device, flags, confirmation digest, profile size and prefix) and nothing else. The source
+        // identity and the metadata length live in the v2 payload, so reading them out of a v1 record
+        // reads past its end -- a heap over-read for every legitimate v1 queue. The original build
+        // got this right by only entering the payload branch for v2; the recovery rewrite below must
+        // keep that split.
+        if (version == kPendingVersion) {
+            if (pending.size() != kPendingBytes) {
+                error = "unknown local sync transaction version";
                 return false;
             }
-            std::copy_n(pending.data() + kPendingBytes, kDeviceBytes, state.source.begin());
-            const auto split = pending.begin() + kPayloadAt + profileSize;
-            const std::vector<uint8_t> metadata(split, pending.end());
-            if (state.sync != metadata) {
-                if (!replaceFile(syncPath_, metadata.data(), metadata.size(), error)) { return false; }
-                state.sync = metadata;
-            }
-            const auto current = sha256(state.profile);
-            if (std::equal(current.begin(), current.end(), pending.begin() + kPreviousAt)) {
-                const std::vector<uint8_t> profile(pending.begin() + kPayloadAt, split);
-                if (state.profile != profile) {
-                    if (!replaceFile(profilePath_, profile.data(), profile.size(), error)) { return false; }
-                    state.profile = profile;
-                }
-            }
-        } else if (version != kPendingVersion || pending.size() != kPendingBytes) {
+        } else if (!(version == 2 && pending.size() >= kPayloadAt)) {
             error = "unknown local sync transaction version";
             return false;
         }
-        std::memcpy(state.device.data(), pending.data() + kPendingHeader, kDeviceBytes);
-        state.hasDevice = true;
+        const bool hasPayload = version == 2;
+        const size_t payloadAt = hasPayload ? kPayloadAt : 0;
+        // The source identity is a v2 field. A v1 record has none, so the device identity is the only
+        // one it can start from.
+        if (hasPayload) {
+            std::copy_n(pending.data() + kPendingBytes, kDeviceBytes, state.source.begin());
+        }
+        const size_t profileSize = read32(pending, kProfileSizeAt);
+        const size_t syncSize = hasPayload ? read32(pending, kSyncSizeAt) : 0;
+        if (hasPayload &&
+            (profileSize > kMaxSnapshotBytes || syncSize > kMaxSnapshotBytes ||
+             profileSize + syncSize != pending.size() - payloadAt)) {
+            error = "invalid local sync transaction size";
+            return false;
+        }
+        // Where the v2 payload splits into profile and metadata. A v1 record has no payload, so both
+        // ends are the record's own end and neither vector is ever filled.
+        const auto split = hasPayload
+                               ? pending.begin() + static_cast<std::ptrdiff_t>(payloadAt + profileSize)
+                               : pending.end();
+        // The metadata this transaction carries. Only v2 records have one.
+        std::vector<uint8_t> committedSync;
+        if (hasPayload) { committedSync.assign(split, pending.end()); }
+
+        // Materialize the metadata. It is the file the store alone writes, so publishing it is
+        // unambiguous: no host ever saves it, and no user action can reproduce it. This is what lets
+        // a publish interrupted after the record but before the metadata be finished without any
+        // guesswork.
+        if (mayWrite && hasPayload && state.sync != committedSync) {
+            if (!replaceFile(syncPath_, committedSync.data(), committedSync.size(), error)) {
+                return false;
+            }
+        }
+        if (hasPayload) { state.sync = committedSync; }
+
+        // The profile is NOT recovered from the record's payload. A record is written before the
+        // profile, so a profile that does not match the record is either an unfinished publish or
+        // learning made afterwards, and the two cannot be told apart by content -- a clear commits an
+        // empty profile and re-learning the cleared word reproduces the previous bytes exactly.
+        //
+        // There is, however, one profile state the record proves cannot be published: an envelope
+        // must satisfy `cleared_at <= clock`, and the metadata's clear mark is fixed by the record.
+        // A profile whose own event clock has fallen below that mark therefore cannot be the history
+        // this transaction describes -- it is an older profile the interrupted publish never
+        // replaced (a clear records the empty profile and raises the clock; the profile the crash
+        // left behind predates both). Exporting it would build the envelope the third review
+        // measured: A spent the clear obligation, uploaded an archive whose clear mark stood above
+        // its own clock, the peer refused it, and both sides kept the old counts.
+        //
+        // This is a format invariant, not a content guess: it never fires on re-learned learning,
+        // because learning only raises the clock. When it does fire the record's profile is the only
+        // history that satisfies it, so materializing it is the recovery, not an inference.
         const uint8_t flags = pending[kPendingHeader + kDeviceBytes];
         state.pending.needsUpload = (flags & kFlagNeedsUpload) != 0;
         state.pending.clearPending = (flags & kFlagClearPending) != 0;
@@ -647,19 +723,45 @@ bool FileStore::load(LocalState &state, std::string &error) {
         if (state.pending.hasUploadedDigest) {
             std::memcpy(state.pending.uploadedDigest.data(), pending.data() + kDigestAt, 32);
         }
-        const uint32_t profileSize = read32(pending, kProfileSizeAt);
         // A profile the queue does not describe means a local save landed after the queue was
         // written (a crash between the two renames, or a host save this store did not perform).
         // The safe reading is "there is something new to upload": one redundant write, never a
         // lost confirmation.
         const Digest digest = sha256(state.profile);
-        if (profileSize != state.profile.size() ||
-            std::memcmp(digest.data(), pending.data() + kProfilePrefixAt, 16) != 0) {
-            state.pending.needsUpload = true;
+        const bool profileDescribed = profileSize == state.profile.size() &&
+                                      std::memcmp(digest.data(), pending.data() + kProfilePrefixAt,
+                                                  16) == 0;
+        if (!profileDescribed) { state.pending.needsUpload = true; }
+        // Only a committing open may replace the profile, and only when the invariant above proves
+        // the file on disk is stale. A read-only open reports what it found and leaves every byte.
+        //
+        // Not gated on `clearPending`: a round that already spent the clear leaves the same stale
+        // pre-clear profile behind, and keeping it would resurrect the very rows the clear removed
+        // the moment this device next uploads.
+        if (mayWrite && hasPayload && !profileDescribed &&
+            record::clockBelowMark(state.profile, committedSync)) {
+            const auto begin = pending.begin() + static_cast<std::ptrdiff_t>(payloadAt);
+            std::vector<uint8_t> committedProfile(begin, split);
+            if (!replaceFile(profilePath_, committedProfile.data(), committedProfile.size(),
+                             error)) {
+                return false;
+            }
+            state.profile = std::move(committedProfile);
+            // The profile is the one this record describes now, so the obligation is exactly what
+            // the record queued.
+            state.pending.needsUpload = (flags & kFlagNeedsUpload) != 0;
         }
     } else {
+        // No transaction at all: there is nothing to recover and nothing that could disagree with
+        // the caller's identity, so this is an ordinary first commit -- or a profile that never
+        // synced. `hasDevice` stays false: this store has not read an identity from disk, and a
+        // caller that wants one either mints it or is told by `readRecordedIdentity`.
+        state.hasDevice = false;
         state.pending.needsUpload = !state.profile.empty();
     }
+    // Both revisions describe the files as they are on disk now. A commit handed a stale revision
+    // would see its own store's rewrite as a concurrent edit and refuse a save that is valid.
+    state.queueRevision = sha256(pending);
     state.profileRevision = sha256(state.profile);
     return true;
 }
@@ -693,8 +795,12 @@ bool FileStore::commit(const LocalState &state, std::string &error) {
     if (state.pending.clearPending) { flags |= kFlagClearPending; }
     if (state.pending.hasUploadedDigest) { flags |= kFlagHasDigest; }
     pending.push_back(flags);
+    // Two reserved bytes and the reserved uint16 follow the flags, then the payload digest. They
+    // stay zero: the publish order is a property of the code, not of the record, and a reader must
+    // not branch on them. See the block above about the reserved bytes.
     pending.push_back(0);
-    append16(pending, 0);
+    pending.push_back(0);
+    pending.push_back(0);
     const auto digest = state.pending.hasUploadedDigest ? state.pending.uploadedDigest
                                                        : std::array<uint8_t, 32>{};
     pending.insert(pending.end(), digest.begin(), digest.end());
@@ -706,13 +812,30 @@ bool FileStore::commit(const LocalState &state, std::string &error) {
     append32(pending, static_cast<uint32_t>(state.sync.size()));
     pending.insert(pending.end(), state.profile.begin(), state.profile.end());
     pending.insert(pending.end(), state.sync.begin(), state.sync.end());
-    const uint32_t crc = crc32Of(pending.data() + kPendingHeader, pending.size() - kPendingHeader);
-    for (int i = 0; i < 4; ++i) {
-        pending[12 + static_cast<size_t>(i)] = static_cast<uint8_t>(crc >> (8 * i));
-    }
+    sealQueue(pending);
 
-    if (!replaceFile(pendingPath_, pending.data(), pending.size(), error) ||
-        !replaceFile(syncPath_, state.sync.data(), state.sync.size(), error) ||
+    // Write the record first, then the metadata, then the profile.
+    //
+    // The record is the only place the to-do flags are written, so it has to land before anything
+    // that can fail later: a publish whose payload succeeded and whose record failed would silently
+    // drop a pending clear. That is the third review's first case -- the clear reported
+    // `applied=1 error=ok clearPending=1`, the record rename failed, and reopening reported
+    // `clearPending=0`, so the remote clear was never sent and the cleared history came back.
+    //
+    // With the record first, every later failure leaves the record published and the obligation
+    // intact. Nothing is lost because `load` does not invent profile content (see the event-clock
+    // test there): a profile that does not match the record is simply "there is something new to
+    // upload", so the round that follows publishes whatever the user actually has, and an
+    // unfinished clear is retried by the caller that was told it failed.
+    //
+    // A failure here is reported, and the record that already landed is what makes it recoverable:
+    // the caller sees the clear did not apply, and the next committing open finishes the publish
+    // from the record (the metadata it carries, and -- only when the invariant proves the profile on
+    // disk predates the clear -- the profile too).
+    if (!replaceFile(pendingPath_, pending.data(), pending.size(), error)) {
+        return false;
+    }
+    if (!replaceFile(syncPath_, state.sync.data(), state.sync.size(), error) ||
         !replaceFile(profilePath_, state.profile.data(), state.profile.size(), error)) {
         return false;
     }
@@ -1092,14 +1215,18 @@ bool usableIdentity(const std::array<uint8_t, kDeviceBytes> &device) {
 
 // Reads the local triple, checks the identity, and opens the two core handles.
 //
-// The identity check is unconditional, whichever entry point got here. A caller whose identity
-// disagrees with the one the transaction records is looking at another installation's profile --
-// the shape a shared or restored profile directory produces -- and adopting it would attribute
-// this device's confirmations to a stranger. Refusing, with a fixed word, is the only safe answer;
-// the caller then reports it and changes nothing.
+// The identity check is unconditional, whichever entry point got here, and it runs inside `load`
+// *before* that function writes anything. A caller whose identity disagrees with the one the
+// transaction records is looking at another installation's profile -- the shape a shared or
+// restored profile directory produces -- and adopting it would attribute this device's
+// confirmations to a stranger. Refusing, with a fixed word, is the only safe answer, and the store
+// guarantees the refusal changes not one byte of the snapshot it was pointed at.
+//
+// `callerWrites` is what separates the two kinds of caller: a round or a clear publishes its result
+// and so may finish an interrupted publish on the way in; a status summary only reads and must not.
 bool openLocal(const std::shared_ptr<LocalStore> &store,
                const std::array<uint8_t, kDeviceBytes> &device, LocalState &state, Core &core,
-               ErrorKind &error, std::string &summary) {
+               ErrorKind &error, std::string &summary, bool callerWrites = true) {
     if (!store) {
         error = ErrorKind::Config;
         summary = "no local store";
@@ -1114,9 +1241,16 @@ bool openLocal(const std::shared_ptr<LocalStore> &store,
         summary = "no installation identity to commit under";
         return false;
     }
+    // The identity travels into `load` so its gate can run before the first write.
+    state.device = device;
+    state.hasDevice = true;
     std::string detail;
-    if (!store->load(state, detail)) {
-        error = ErrorKind::Storage;
+    if (!store->load(state, detail,
+                     callerWrites ? Opening::Identity : Opening::Read)) {
+        // A refusal is a configuration answer, not a storage failure: the snapshot is intact and the
+        // caller has to change something (its identity, or which profile it pointed at).
+        error = detail == "sync metadata belongs to another device identity" ? ErrorKind::Config
+                                                                           : ErrorKind::Storage;
         summary = "cannot read local files: " + detail;
         return false;
     }
@@ -1621,6 +1755,12 @@ RoundSummary SyncService::summarize(const std::array<uint8_t, kDeviceBytes> &dev
     std::string detail;
     // The same entry point the clear uses, so a status command reports on the transaction this
     // device actually wrote and refuses to summarise another installation's.
+    //
+    // It opens under the identity gate, not read-only: a status command is where an interrupted
+    // publish is normally finished, and the queue it reports on has to be the finished one or the
+    // answer is stale. The gate is what makes that safe -- a snapshot whose transaction records
+    // another installation is refused before the first write, so the copy the second review pointed
+    // at keeps every byte of all three files.
     if (!openLocal(store_, device, state, core, error, detail)) { return summary; }
     summary.recorded = state.hasDevice;
     summary.device = state.device;

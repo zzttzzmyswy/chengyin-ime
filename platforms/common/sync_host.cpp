@@ -867,11 +867,13 @@ bool Host::readRecordedIdentity(std::array<uint8_t, kDeviceBytes> &out, bool &pr
     out = {};
     present = false;
     error.clear();
-    // Read-only use of the store: the caller is about to commit through its own instance, and the
-    // file lock this takes is released when the store goes out of scope here.
+    // Read-only use of the store: this only wants to know which identity the queue names, before
+    // deciding whether to adopt it. It must not finish an interrupted publish on the way -- the
+    // caller has not yet established that this profile is this installation's, and finishing one
+    // would rewrite a snapshot it may be about to refuse.
     auto store = std::make_shared<webdav::FileStore>(profilePath_);
     webdav::LocalState state;
-    if (!store->load(state, error)) { return false; }
+    if (!store->load(state, error, webdav::Opening::Read)) { return false; }
     if (!state.hasDevice || !usableDevice(state.device)) { return true; }
     out = state.device;
     present = true;
