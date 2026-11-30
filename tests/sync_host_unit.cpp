@@ -522,8 +522,39 @@ void testClearWithNoServer() {
     CHECK(seedProfile(box.profile(), "nihao", "你好"));
     std::string clearError;
     const auto outcome = host.clearLearning(clearError);
-    CHECK(outcome.applied);
+    check(outcome.applied, clearError.c_str());
     CHECK(profileIsEmpty(box.profile()));
+}
+
+// An installation that never enabled sync must be left bit for bit as it was: an upgrade that
+// quietly added a sync settings file, an identity file or a lock file to the user's profile
+// directory would show up in every diff, backup and packaging check of that directory.
+void testNoFilesUntilConfigured() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    Host host(box.profile(), credentials);
+    std::string error;
+    CHECK(host.load(error));
+    CHECK(!host.owner());
+    CHECK(!fs::exists(box.path("sync.conf")));
+    CHECK(!fs::exists(box.path("sync.device")));
+    CHECK(!fs::exists(box.profile() + ".sync.owner"));
+    CHECK(!fs::exists(box.path("sync.scopes")));
+
+    // Saving an account is what creates them, and only then.
+    Settings settings;
+    settings.account = "alice";
+    settings.serverUrl = "https://dav.example/dav";
+    settings.enabled = true;
+    CHECK(host.applySettings(settings, error));
+    CHECK(fs::exists(box.path("sync.conf")));
+    CHECK(fs::exists(box.path("sync.device")));
+    CHECK(host.owner());
+    std::array<uint8_t, kDeviceBytes> device{};
+    bool present = false;
+    CHECK(readDeviceFile(box.path("sync.device"), device, present, error));
+    CHECK(present);
+    CHECK(usableDevice(device));
 }
 
 void testDamagedSettingsReported() {
@@ -552,6 +583,7 @@ int main() {
     testLockedStore();
     testClearSemantics();
     testClearWithNoServer();
+    testNoFilesUntilConfigured();
     testDamagedSettingsReported();
     if (failures != 0) {
         std::printf("%d/%d checks failed\n", failures, checks);

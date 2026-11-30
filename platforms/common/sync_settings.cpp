@@ -396,6 +396,27 @@ bool loadDeviceFile(const std::string &path, std::array<uint8_t, kDeviceBytes> &
     return true;
 }
 
+bool readDeviceFile(const std::string &path, std::array<uint8_t, kDeviceBytes> &out, bool &present,
+                    std::string &error) {
+    error.clear();
+    present = false;
+    std::vector<uint8_t> bytes;
+    bool missing = false;
+    if (!readWholeFile(path, bytes, 4096, missing, error)) { return false; }
+    if (missing) { return true; }
+    if (bytes.size() != kDeviceBytes) {
+        error = "the device identity file is not 16 bytes";
+        return false;
+    }
+    std::copy(bytes.begin(), bytes.end(), out.begin());
+    if (!usableDevice(out)) {
+        error = "the device identity file holds a degenerate identity";
+        return false;
+    }
+    present = true;
+    return true;
+}
+
 bool saveDeviceFile(const std::string &path, const std::array<uint8_t, kDeviceBytes> &device,
                     std::string &error) {
     error.clear();

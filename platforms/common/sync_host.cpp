@@ -117,12 +117,13 @@ Host::Host(std::string profilePath, std::shared_ptr<CredentialStore> credentials
     // device bytes -- including a clear issued before a successful load -- has them. A damaged
     // file leaves `device_` zeroed, which the transport refuses rather than silently minting a
     // second identity for the same installation.
+    // Only an identity that already exists is read here; minting one is `load()`'s job, and only
+    // once sync has actually been configured. A host built for an installation that never enabled
+    // sync must not write anything.
     std::string error;
     std::array<uint8_t, kDeviceBytes> device{};
-    if (loadDeviceFile(devicePath_, device, error)) { device_ = device; }
-    // Elected here as well as in `start()`, so a caller that only reads the saved settings still
-    // reports the right owner state.
-    takeOwnership();
+    bool present = false;
+    if (readDeviceFile(devicePath_, device, present, error) && present) { device_ = device; }
 }
 
 Host::~Host() {
@@ -202,18 +203,27 @@ void Host::releaseOwnership() {
 
 bool Host::load(std::string &error) {
     error.clear();
-    // Ownership is decided before anything is read: a client must never start a worker.
-    takeOwnership();
     Settings loaded;
     if (!loadSettings(settingsPath_, loaded, error)) {
         error = "同步设置无法读取：" + error;
         return false;
     }
+    if (!loaded.configured()) {
+        // Nothing has ever been configured, which is the state of every installation that has not
+        // switched sync on. No identity, no lock, no worker: an upgrade must leave the profile
+        // directory untouched.
+        std::lock_guard<std::mutex> lock(mutex_);
+        settings_ = std::move(loaded);
+        return true;
+    }
+    // A configured installation does get an identity, and takes the exclusion so a client never
+    // starts a worker.
     std::array<uint8_t, kDeviceBytes> device{};
     if (!loadDeviceFile(devicePath_, device, error)) {
         error = "同步设备身份无法读取：" + error;
         return false;
     }
+    takeOwnership();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         settings_ = std::move(loaded);
@@ -393,6 +403,17 @@ bool Host::applySettings(const Settings &next, std::string &error) {
     if (!saveSettings(settingsPath_, next, error)) { return false; }
     const bool scopeChanged = scopeId(previous) != scopeId(next) && next.configured();
     const bool switchChanged = previous.enabled != next.enabled;
+    if (next.configured() && !previous.configured()) {
+        // The first time sync is actually configured is when this installation needs an identity.
+        // Minting it here -- not at startup -- is what keeps an upgraded profile directory free of
+        // sync artifacts until the user asks for sync.
+        std::string identityError;
+        if (!loadDeviceFile(devicePath_, device_, identityError)) {
+            error = "同步设备身份无法创建：" + identityError;
+            return false;
+        }
+        takeOwnership();
+    }
     if (scopeChanged) {
         // The previous worker has to be joined before its files move: it may be mid-round
         // against the old directory, and its cadence thread must not outlive the settings that
@@ -605,6 +626,13 @@ webdav::ClearOutcome Host::clearLearning(std::string &error) {
     config.serverUrl = current.serverUrl.empty() ? "https://localhost/" : current.serverUrl;
     config.directory = current.directory;
     config.device = device;
+    // A host that has never been configured has no identity yet, and a clear must still work: the
+    // caller is an installation whose only learning is local, which is exactly the state a clear
+    // exists for. `WebDavClient::validate` refuses a degenerate identity, and `openLocal` hands the
+    // store whatever identity it is given, so a throwaway one is minted for this local commit only.
+    // Nothing is persisted: `FileStore` records it with the transaction, and a later configure mints
+    // the real one, which retires this copy exactly as a device-only clear intends.
+    if (!usableDevice(config.device)) { freshDevice(config.device); }
     auto store = std::make_shared<webdav::FileStore>(profilePath_);
     webdav::SyncService local(config, store);
     local.setEnabled(false);
@@ -617,7 +645,10 @@ webdav::ClearOutcome Host::clearLearning(std::string &error) {
         if (outcome.applied) { break; }
     }
     if (!outcome.applied) {
-        error = "清除学习数据失败，请稍后重试";
+        // The transport's own reason is a fixed word, never content; naming it is what makes a
+        // failed clear diagnosable from the settings page or a log.
+        error = std::string("清除学习数据失败：") + webdav::errorName(outcome.error) +
+                "（请稍后重试；本机学习数据未被改动）";
         return outcome;
     }
     if (current.enabled) { request(); }

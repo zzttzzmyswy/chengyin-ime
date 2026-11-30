@@ -95,9 +95,13 @@ class Host {
     Host(const Host &) = delete;
     Host &operator=(const Host &) = delete;
 
-    // Reads the saved settings and identity, takes the session-wide worker exclusion and builds
-    // the transport. False when the settings or the identity file is damaged: the caller keeps
-    // everything as it was and reports `error`, which is fixed text.
+    // Reads the saved settings, takes the session-wide worker exclusion and builds the transport.
+    //
+    // An installation that has never configured sync is left exactly as it was: no settings file,
+    // no identity file, no lock file and no worker. An upgrade therefore puts nothing new in the
+    // user's profile directory, and the identity is minted the first time sync is actually saved
+    // and switched on. False only when a file that does exist is damaged, in which case the caller
+    // keeps everything as it was and reports `error`, which is fixed text.
     bool load(std::string &error);
 
     const Settings &settings() const { return settings_; }

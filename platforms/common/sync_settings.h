@@ -93,6 +93,11 @@ struct StoredAccount {
 // orphan everything this installation has already uploaded.
 bool loadDeviceFile(const std::string &path, std::array<uint8_t, kDeviceBytes> &out,
                     std::string &error);
+// Reads an existing identity without creating one. Returns true with `present == false` when there
+// is no file, which is the ordinary state of an installation that has never enabled sync: creating
+// the file there would put a sync artifact in a profile directory that does not use sync at all.
+bool readDeviceFile(const std::string &path, std::array<uint8_t, kDeviceBytes> &out, bool &present,
+                    std::string &error);
 bool saveDeviceFile(const std::string &path, const std::array<uint8_t, kDeviceBytes> &,
                     std::string &error);
 // True when the bytes can identify one of two replicas: not all zero, not all equal.
