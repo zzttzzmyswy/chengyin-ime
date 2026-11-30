@@ -1,6 +1,12 @@
 # 项目状态
 
-## 桌面同步：Windows 与 Fcitx 5 设置入口（preview42 候选）
+## 桌面同步：Windows 与 Fcitx 5 设置入口（preview43 候选）
+
+首轮验收退回后修正：清除学习记录（或收到合并结果）之后的第一次上屏不再被「档案已被外部更改」
+拒绝——同步 worker 经 `FileStore` 发布的档案由 `ProfileStore` 采纳（`adoptExternal`，以及 worker 应用
+新一批选择前的 `refreshFromDisk`）。凭据改为按同步档案（服务根 + 目录 + 账户）存放，两个服务共用登录名
+时互不串用。新增 `chengyin-sync now/state` 与 Windows 设置进程 → 已激活宿主的配置重载，跨系统收敛由
+`tests/sync_cross_system.sh` 在隔离服务上验证，两端各自从磁盘读出 1+2=3。
 
 两端接入同一个宿主层（`platforms/common/sync_host.*`、`sync_settings.*`）：设置与 16 字节安装身份、
 同一用户会话内只跑一个 worker（Windows 命名互斥量、Linux `flock`）、账户/服务器/目录各自的作用域，

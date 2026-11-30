@@ -123,6 +123,9 @@ pending=$(mktemp ./profile-request.XXXXXX) &&
 printf '%s' '应用专用密码' | chengyin-sync password   # 从标准输入读取，不进 shell 历史
 chengyin-sync status                                 # 是否已保存
 chengyin-sync forget                                 # 删除
+chengyin-sync now                                    # 请求正在运行的 Fcitx 立即同步
+chengyin-sync state                                  # 开关、账户、凭据状态与上一轮结果
+chengyin-sync clear                                  # 清除学习记录（未配置账户也可用）
 ```
 
 密码只从标准输入读取；写成命令行参数会出现在进程列表里。默认使用配置里的账户，也可加 `--account`。
@@ -141,11 +144,14 @@ chengyin-sync forget                                 # 删除
 
 | 用例 | 内容 |
 | --- | --- |
-| `fcitx5-sync`（CTest） | 默认关闭、选项落盘且无密码键、明文 HTTP 被拒、宿主与引擎接线、无网络下清除并发布、单 worker 选举、按键不等网络 |
-| 同一可执行文件 + 私有 D-Bus + gnome-keyring | Secret Service 写入/读回/更新/删除/双账户隔离、账户切换后不复用旧密码（无服务时报告 SKIP，不假装通过） |
-| `tests/sync_host_unit.cpp` | 宿主层本身：设置校验、设备身份、身份损坏拒绝重铸、作用域停放、两种清除、损坏设置保留原值 |
+| `fcitx5-sync`（CTest） | 默认关闭、选项落盘且无密码键、明文 HTTP 被拒、宿主与引擎接线、无网络下清除并发布、**清除后同一进程内的下一次上屏仍被记录并落盘**、写入器对外部发布档案的采纳（`7.x`）、单 worker 选举、按键不等网络 |
+| 同一可执行文件 + 私有 D-Bus + gnome-keyring | Secret Service 写入/读回/更新/删除、**按同步档案隔离**（换目录、换服务各自独立，切回仍可读）、账户切换后不复用旧密码（无服务时报告 SKIP，不假装通过） |
+| `tests/sync_host_unit.cpp` | 宿主层本身：设置校验、设备身份、身份损坏拒绝重铸、作用域停放、两种清除、凭据按档案隔离、跨进程设置重载与「立即同步」标记、损坏设置保留原值 |
+| `tests/sync_cross_system.sh` | Windows 角色（1 次确认）与 Fcitx 角色（2 次确认）经同一隔离服务交换，两端各自从磁盘档案读出 1+2=3 并收到对端的行 |
+| `scripts/capture_fcitx_sync_ui.py` | `[Sync]` 分组与 `chengyin-sync state/now` 的改动前后证据；选项或状态措辞消失即失败 |
 
-未验证：真实桌面（X11/Wayland）里关闭再启用同步的实际续传表现、与 Windows 端的跨系统互通（需两端同时在线）。
+未验证：真实桌面（X11/Wayland）里关闭再启用同步的实际续传表现；Arch 软件包在真实 Arch 桌面上的运行（CI 用官方
+Arch 容器构建并升级验证，`packaged` 检查覆盖同步工具与依赖）。
 
 ## 中/英文模式与中文标点（I20）
 
