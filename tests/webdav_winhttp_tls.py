@@ -45,12 +45,14 @@ def main():
             port = (root / "port").read_text().strip()
             url = f"https://localhost:{port}/"
             run(probe, "--untrusted", url)
-            run("certutil", "-user", "-addstore", "Root", "ca.cer")
+            # The ephemeral runner is elevated. Its machine root store permits an
+            # unattended import; the current-user store can require an interactive prompt.
             try:
+                run("certutil", "-f", "-addstore", "Root", "ca.cer")
                 run(probe, "--trusted", url)
                 run(probe, "--untrusted", f"https://127.0.0.1:{port}/")
             finally:
-                run("certutil", "-user", "-delstore", "Root", thumbprint)
+                run("certutil", "-delstore", "Root", thumbprint)
         finally:
             proc.terminate()
             proc.wait(timeout=10)
