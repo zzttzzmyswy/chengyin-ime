@@ -139,7 +139,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: >-
           sudo apt-get update && sudo apt-get install -y
-          fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev dbus
+          fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev libcurl4-openssl-dev dbus
           extra-cmake-modules cmake ninja-build dpkg-dev fakeroot python3
           xvfb xauth openbox xdotool python3-gi gir1.2-gtk-3.0 python3-pyqt5
           fcitx5-frontend-gtk3 fcitx5-frontend-qt5 weston qtwayland5

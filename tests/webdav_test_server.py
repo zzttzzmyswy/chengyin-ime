@@ -265,7 +265,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if target.exists():
             self.reply(405)
             return
-        target.mkdir(parents=True)
+        # Each case URL is a separately provisioned service root. Below that
+        # root a DAV server requires parents to exist before accepting MKCOL.
+        parts = target.relative_to(self.server.root).parts
+        if parts:
+            (self.server.root / parts[0]).mkdir(exist_ok=True)
+        try:
+            target.mkdir()
+        except FileNotFoundError:
+            self.reply(409)
+            return
         self.reply(201)
 
     def do_PUT(self) -> None:  # noqa: N802

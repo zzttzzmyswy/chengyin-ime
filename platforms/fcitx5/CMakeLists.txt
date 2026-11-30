@@ -198,6 +198,9 @@ if(BUILD_TESTING)
       "${CHENGYIN_COMMON_DIR}/webdav_sync.cpp"
       "${CHENGYIN_COMMON_DIR}/webdav_crypto.cpp"
       "${CHENGYIN_COMMON_DIR}/webdav_curl.cpp")
+    target_include_directories(chengyin-webdav-sync-test PRIVATE
+      "${CHENGYIN_COMMON_DIR}" "${CHENGYIN_ROOT}/include")
+    target_compile_features(chengyin-webdav-sync-test PRIVATE cxx_std_17)
     target_link_libraries(chengyin-webdav-sync-test PRIVATE
       "${CHENGYIN_RUST_LIBRARY}" PkgConfig::CHENGYIN_CURL Threads::Threads ${CMAKE_DL_LIBS} m)
     target_compile_options(chengyin-webdav-sync-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
