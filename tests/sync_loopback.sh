@@ -162,6 +162,13 @@ fi
 cp "$recover_remote" "$recover/recover-envelope"
 echo "== role: recover-remote (decode the uploaded envelope as a peer would)"
 "$work/sync-loopback" "$recover" "$server" "$work/cert.pem" recover-remote
+# A legitimate v1 to-do queue must be parsed by its own version (it ends at 88 bytes) and upgraded by
+# the next commit, with the remote clear and the re-learned word both reaching the server.
+v1="$work/v1"
+mkdir -p "$v1"
+echo "== role: v1 (a legitimate v1 queue is read, then upgraded, cleared and uploaded)"
+"$work/sync-loopback" "$v1" "$server" "$work/cert.pem" v1
+
 echo "== role: recover-read (a separate status reader; the profile must not change)"
 "$work/sync-loopback" "$recover" "$server" "$work/cert.pem" recover-read
 

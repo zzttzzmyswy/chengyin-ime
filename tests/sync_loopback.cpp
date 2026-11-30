@@ -463,6 +463,95 @@ int main(int argc, char **argv) {
               std::to_string(rowCount(profile)));
         // The server side is checked by the reader role below, which decodes the export.
         std::ofstream(root + "/recover-done", std::ios::trunc) << "1\n";
+    } else if (role == "v1") {
+        // The third review's second case on a real directory: a legitimate v1 to-do queue must be read
+        // by its own version, then upgraded by the next commit. A v1 record ends at 88 bytes, so
+        // reading the v2 source identity out of it reads past the end.
+        fs::create_directories(fs::path(profile).parent_path());
+        Settings off;
+        off.account = "tester";
+        off.serverUrl = serverUrl;
+        off.directory = "chengyin/v1";
+        off.enabled = false;
+        Host host(profile, credentials, caBundle);
+        check(host.load(error), "13.1 the host loads a fresh installation", error);
+        check(host.applySettings(off, error), "13.2 a relationship is configured", error);
+        // A well-formed v1 queue, laid down the way the previous build wrote one.
+        {
+            std::vector<uint8_t> queue(88, 0);
+            std::memcpy(queue.data(), "MSWYQUE0", 8);
+            queue[8] = 1; // version 1
+            // The identity this installation really has: a v1 record names one, and the identity gate
+            // compares it with `sync.device` exactly as it does for a v2 record.
+            std::array<uint8_t, kDeviceBytes> recorded{};
+            bool present = false;
+            check(readDeviceFile(root + "/sync.device", recorded, present, error),
+                  "13.1a the installation identity is readable", error);
+            check(present, "13.1b and exists");
+            std::copy(recorded.begin(), recorded.end(), queue.begin() + 16);
+            queue[32] = 1; // needsUpload
+            // Reseal the header CRC the way the store does.
+            static const auto table = [] {
+                std::array<uint32_t, 256> entries{};
+                for (uint32_t i = 0; i < 256; ++i) {
+                    uint32_t value = i;
+                    for (int bit = 0; bit < 8; ++bit) {
+                        value = (value & 1) ? 0xedb88320u ^ (value >> 1) : value >> 1;
+                    }
+                    entries[i] = value;
+                }
+                return entries;
+            }();
+            uint32_t crc = 0xffffffffu;
+            for (size_t i = 16; i < queue.size(); ++i) { crc = table[(crc ^ queue[i]) & 0xff] ^ (crc >> 8); }
+            crc ^= 0xffffffffu;
+            for (int i = 0; i < 4; ++i) { queue[12 + i] = static_cast<uint8_t>(crc >> (8 * i)); }
+            std::ofstream out(profile + ".sync.pending", std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char *>(queue.data()),
+                      static_cast<std::streamsize>(queue.size()));
+        }
+        // The upgraded build reads it: no over-read, the receipt fields are taken, and a word learned
+        // on disk is what it says still has to be uploaded.
+        check(seedProfile(profile, "wu", "\u5434"), "13.3 a word is on disk");
+        auto store = std::make_shared<webdav::FileStore>(profile);
+        webdav::LocalState loaded;
+        check(store->load(loaded, error), "13.4 the v1 queue is read by its own version", error);
+        check(loaded.hasDevice, "13.5 the record names an installation");
+        check(loaded.sync.empty(), "13.6 a v1 record carries no metadata, and none is invented");
+        check(loaded.pending.needsUpload, "13.7 and it still owes an upload");
+        // Clearing commits, which upgrades the record to v2 and keeps the remote obligation.
+        std::string clearError;
+        const auto cleared = host.clearLearning(clearError);
+        check(cleared.applied, "13.8 the clear applies on an upgraded directory", clearError);
+        check(rowCount(profile) == 0, "13.9 the disk holds nothing",
+              std::to_string(rowCount(profile)));
+        {
+            std::ifstream in(profile + ".sync.pending", std::ios::binary);
+            std::vector<uint8_t> queue{std::istreambuf_iterator<char>(in),
+                                       std::istreambuf_iterator<char>()};
+            check(queue.size() > 9 && queue[8] == 2, "13.10 the record was upgraded to v2",
+                  std::to_string(queue.size()));
+        }
+        // Re-learn, then enable: the remote clear plus the re-learned word must both land.
+        check(seedProfile(profile, "wu", "\u5434"), "13.11 the word is learned again");
+        Settings on = off;
+        on.enabled = true;
+        check(host.applySettings(on, error), "13.12 sync is switched on", error);
+        webdav::Status status;
+        bool finished = false;
+        for (int waited = 0; waited < 600 && !finished; ++waited) {
+            finished = host.lastStatus(status);
+            if (!finished) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+        }
+        check(finished, "13.13 the first enabled round finished");
+        check(status.error == webdav::ErrorKind::None, "13.14 over the loopback service it completed",
+              webdav::errorName(status.error));
+        // The round merged over an empty remote, so the re-learned word is what the profile holds.
+        // The core may keep a cleared generation beside it, so the assertion is that the word is
+        // present, which is what the review's "远端清除及后续重学" asks for.
+        check(rowCount(profile) >= 1, "13.15 the re-learned word is still on disk",
+              std::to_string(rowCount(profile)));
+        std::ofstream(root + "/v1-done", std::ios::trunc) << "1\n";
     } else if (role == "recover-remote") {
         // Decodes the envelope this device uploaded, as a peer would. The review's third case ends
         // here: with the defect, the server held the cleared history and this count was 0.

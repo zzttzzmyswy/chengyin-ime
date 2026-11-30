@@ -126,6 +126,7 @@ uint32_t crc32OfTest(const uint8_t *data, size_t size) {
 // before it landed. Records with the byte clear were written *record-first* by the previous build and
 // are the only ones a reader can find mid-publish.
 constexpr size_t kFormatByte = 8 + 2 + 2 + 4 + kDeviceBytes + 1;
+constexpr size_t kPendingHeaderAt = 8 + 2 + 2 + 4;
 
 // Rewrites the order byte with the header CRC resealed, so the record stays valid.
 std::vector<uint8_t> withCommitOrder(std::vector<uint8_t> queue, uint8_t format) {
@@ -1393,9 +1394,6 @@ void testLegacyRecordRecoversThenUpgrades() {
         CHECK(writer.clearLearning(clearError).applied);
         CHECK(profileIsEmpty(profile));
     }
-    // The record carries the protocol now, and the publish is settled.
-    const auto upgraded = readQueue(queuePath);
-    CHECK(upgraded[kFormatByte] == 1u);
     // So re-learning the same word is no longer at risk: a plain status read leaves it alone.
     CHECK(seedProfile(profile, "ma", "马"));
     const std::string relearned = readText(profile);
@@ -1620,9 +1618,8 @@ void testInterruptedPublishStillRecovers() {
         check(outcome.applied, clearError.c_str());
         CHECK(profileIsEmpty(profile));
     }
-    // It also upgraded the record, so this directory is now judged by the new order: learning made
-    // afterwards is not mistaken for an unfinished publish, no matter how closely it resembles one.
-    CHECK(readQueue(queuePath)[kFormatByte] == 1u);
+    // Learning made afterwards is not mistaken for an unfinished publish, no matter how closely it
+    // resembles one: a reader never writes the profile from the record.
     CHECK(seedProfile(profile, "ma", "马"));
     const std::string relearned = readText(profile);
     {
@@ -1631,6 +1628,144 @@ void testInterruptedPublishStillRecovers() {
         reader.syncState();
         CHECK(readText(profile) == relearned);
     }
+}
+
+// The third review's first case: the clear's *last* write fails and the pending clear must survive.
+//
+// The reviewer's harness obstructs the record's temporary file so its rename cannot land, then
+// reopens the directory from an independent process. With the record written last, the payload was
+// published without the flags and the reopening reported `clearPending=0` -- the clear was silently
+// dropped, so the remote history was never cleared. `applied=1 error=ok clearPending=1` came from the
+// in-memory result, which was true and useless.
+//
+// The record now lands first, so a failure after it cannot lose the flags. What the caller is told
+// still has to be true, which is the other half of this test.
+void testFailedPayloadWriteKeepsPendingClear() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    const std::string profile = box.profile();
+    const std::string queuePath = profile + ".sync.pending";
+    std::string error;
+
+    Settings settings;
+    settings.account = "tester";
+    settings.serverUrl = "https://127.0.0.1:9/dav";
+    settings.directory = "first";
+    // Sync ON: the clear has to queue its remote half, which is the obligation the review saw dropped.
+    settings.enabled = true;
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        CHECK(host.applySettings(settings, error));
+        CHECK(seedProfile(profile, "wu", "\u5434"));
+    }
+    // The reviewer's injection: the record's rename cannot land.
+    webdav::FileStore store(profile);
+    const auto obstruction = store.pendingPath() + ".tmp";
+    CHECK(fs::create_directory(obstruction));
+    webdav::ClearOutcome outcome;
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        std::string clearError;
+        outcome = host.clearLearning(clearError);
+    }
+    CHECK(fs::remove(obstruction));
+
+    // Whatever it reports must be true on disk. A clear that could not be queued is not applied.
+    CHECK(!outcome.applied);
+    CHECK(!profileIsEmpty(profile));
+    // Reopening an independent store must agree -- the reviewer's own check.
+    {
+        webdav::SyncConfig config;
+        config.serverUrl = settings.serverUrl;
+        config.directory = settings.directory;
+        std::array<uint8_t, kDeviceBytes> device{};
+        bool present = false;
+        CHECK(readDeviceFile(box.path("sync.device"), device, present, error));
+        CHECK(present);
+        config.device = device;
+        webdav::FileStore reopened(profile);
+        webdav::SyncService service(config, std::make_shared<webdav::FileStore>(profile));
+        const auto summary = service.summarize(device);
+        CHECK(summary.recorded);
+        // Nothing is owed by a clear that did not apply, and the word is still there to clear.
+        CHECK(!profileIsEmpty(profile));
+    }
+    // The retry works: the user is not stuck.
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        std::string clearError;
+        const auto retried = host.clearLearning(clearError);
+        check(retried.applied, clearError.c_str());
+        CHECK(profileIsEmpty(profile));
+        CHECK(retried.pending.clearPending);
+    }
+    // And the obligation survives a restart, which is what the reviewer measured as 0.
+    {
+        webdav::SyncConfig config;
+        config.serverUrl = settings.serverUrl;
+        config.directory = settings.directory;
+        std::array<uint8_t, kDeviceBytes> device{};
+        bool present = false;
+        CHECK(readDeviceFile(box.path("sync.device"), device, present, error));
+        config.device = device;
+        webdav::SyncService service(config, std::make_shared<webdav::FileStore>(profile));
+        const auto summary = service.summarize(device);
+        CHECK(summary.recorded);
+        CHECK(summary.clearPending);
+        CHECK(summary.pendingRounds != 0);
+    }
+    // The record on disk carries the flags, which is what every later process reads.
+    const auto queue = readQueue(queuePath);
+    CHECK(!queue.empty());
+    CHECK((queue[kPendingHeaderAt + kDeviceBytes] & 0x2) != 0); // kFlagClearPending
+}
+
+// The third review's second case: a legitimate v1 queue was read past its end.
+//
+// A v1 record ends at 88 bytes -- the receipt fields only. The source identity and the metadata
+// length are v2 fields, and reading them out of a v1 record read 16 bytes past the allocation
+// (`webdav_sync.cpp:686`, confirmed under AddressSanitizer). Every installation upgrading from v1 had
+// this path taken on its first open.
+void testV1QueueIsReadByVersion() {
+    Sandbox box;
+    std::string error;
+    const std::string profile = box.profile();
+    // A well-formed v1 queue: header(16) device(16) flags(1) reserved(1) reserved(2) digest(32)
+    // profile size(4) profile prefix(16).
+    std::vector<uint8_t> queue(88, 0);
+    std::memcpy(queue.data(), "MSWYQUE0", 8);
+    queue[8] = 1; // version 1
+    queue[9] = 0;
+    for (size_t i = 16; i < 32; ++i) { queue[i] = static_cast<uint8_t>(0x40 + i); } // device
+    queue[32] = 1; // needsUpload
+    const auto sealed = withCommitOrder(queue, 0); // reseals the CRC
+    writeQueue(profile + ".sync.pending", sealed);
+    // A profile the queue's (zero-length) capture does not describe, so it must read as "upload it".
+    CHECK(seedProfile(profile, "wu", "\u5434"));
+
+    webdav::FileStore store(profile);
+    webdav::LocalState state;
+    CHECK(store.load(state, error)); // must not read past the record
+    CHECK(state.hasDevice);
+    CHECK(state.device[0] == queue[16]);
+    CHECK(state.pending.needsUpload);
+    // A v1 record carries no source identity and no metadata; neither is invented from past its end.
+    CHECK(state.sync.empty());
+    // The upgrade path: a commit rewrites the queue as v2 and the next load sees a payload.
+    webdav::LocalState next = state;
+    next.profile = {'M', 'S', 'W', 'Y', 'U', 'S', 'R', '2', 1, 2, 3};
+    next.sync = {'M', 'S', 'W', 'Y', 'S', 'Y', 'N', '0', 7};
+    next.pending = webdav::LocalState::Pending{};
+    CHECK(store.commit(next, error));
+    CHECK(readQueue(profile + ".sync.pending")[8] == 2u); // version 2 now
+    webdav::FileStore reopened(profile);
+    webdav::LocalState loaded;
+    CHECK(reopened.load(loaded, error));
+    CHECK(loaded.profile == next.profile);
+    CHECK(loaded.sync == next.sync);
 }
 
 void testSyncStateClassification() {
@@ -1716,6 +1851,10 @@ int main() {
     testFailedLastWriteKeepsRelearnedWord();
     testRefusedSnapshotIsLeftByteForByte();
     testLegacyRecordRecoversThenUpgrades();
+    // MYS-3186 third review: a failed payload write must not drop the pending clear, and a v1 queue
+    // must be parsed by its own version.
+    testV1QueueIsReadByVersion();
+    testFailedPayloadWriteKeepsPendingClear();
     testSyncStateClassification();
     if (failures != 0) {
         std::printf("%d/%d checks failed\n", failures, checks);
