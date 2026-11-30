@@ -122,20 +122,14 @@ class WinHttpTransport final : public HttpTransport {
             return response;
         }
 
-        // TLS: verify the chain and the host name. Never disabled, anywhere.
-        DWORD security = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
-                         SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
-                         SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-        WinHttpSetOption(handle.value, WINHTTP_OPTION_SECURITY_FLAGS, &security, sizeof(security));
-        // The shared layer owns authentication: `request.authorization` carries a value it
-        // computed from the server's challenge, and WinHTTP is given no credential and no
-        // scheme of its own. `WINHTTP_OPTION_DISABLE_FEATURE` with
-        // `WINHTTP_DISABLE_AUTHENTICATION` is what stops it from answering a 401 itself, which
-        // would otherwise make Basic and Digest behave differently from the Linux backend.
-        DWORD disabled = WINHTTP_DISABLE_AUTHENTICATION;
-        WinHttpSetOption(handle.value, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled));
-        DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-        WinHttpSetOption(handle.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+        // Keep WinHTTP's system trust, validity, usage and hostname checks.
+        DWORD disabled = WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_REDIRECTS;
+        if (!WinHttpSetOption(handle.value, WINHTTP_OPTION_DISABLE_FEATURE, &disabled,
+                              sizeof(disabled))) {
+            response.transportError = true;
+            response.error = "cannot configure the request";
+            return response;
+        }
 
         std::wstring headers;
         if (!request.authorization.empty()) {

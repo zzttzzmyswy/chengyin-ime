@@ -130,7 +130,20 @@ struct ScriptedTransport final : HttpTransport {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc == 3) {
+        HttpRequest request;
+        request.url = argv[2];
+        request.method = "GET";
+        const auto response = makePlatformTransport("")->perform(request);
+        if (std::string(argv[1]) == "--trusted") {
+            return !response.transportError && response.status == 401 ? 0 : 1;
+        }
+        if (std::string(argv[1]) == "--untrusted") {
+            return response.transportError && response.status == 0 ? 0 : 1;
+        }
+        return 2;
+    }
     // -------------------------------------------------------------- hashes
     // Published test vectors: the transport's upload receipt is only meaningful if the digest
     // is the standard one.
@@ -444,18 +457,18 @@ int main() {
             CHECK(readAll(profilePath) == (std::vector<uint8_t>{'l', 'o', 'c', 'a', 'l'}));
         }
 
-        // A queue file this build cannot read is discarded and the profile is kept; the only
-        // cost is one redundant upload.
+        // Corruption may hide a pending clear. Refuse it and preserve the profile.
         {
+            const auto goodQueue = readAll(store.pendingPath());
             writeAll((directory / "profile.bin").string(), profile);
             writeAll((directory / "profile.bin.sync.pending").string(),
                      std::vector<uint8_t>{'g', 'a', 'r', 'b', 'a', 'g', 'e'});
             FileStore recovered(profilePath);
             LocalState loaded;
-            CHECK(recovered.load(loaded, error));
-            CHECK(loaded.profile == profile);
-            CHECK(loaded.pending.needsUpload);
-            CHECK(!loaded.pending.clearPending);
+            CHECK(!recovered.load(loaded, error));
+            CHECK(readAll(profilePath) == profile);
+            CHECK(readAll(store.pendingPath()).size() == 7u);
+            CHECK(writeAll(store.pendingPath(), goodQueue));
         }
 
         // A profile that no longer matches the queue's remembered size (a crash between the two
@@ -475,6 +488,62 @@ int main() {
             LocalState loaded;
             CHECK(after.load(loaded, error));
             CHECK(loaded.pending.needsUpload);
+        }
+
+        // Restore the durable bytes at each rename boundary in a fresh directory.
+        // Both the pending clear and the upload receipt belong to the selected generation.
+        LocalState before;
+        CHECK(store.load(before, error));
+        const auto oldQueue = readAll(store.pendingPath());
+        LocalState after = before;
+        after.profile = {8, 9};
+        after.sync = {3, 4, 5};
+        after.pending.clearPending = true;
+        after.pending.hasUploadedDigest = true;
+        after.pending.uploadedDigest = sha256(after.profile);
+        CHECK(store.commit(after, error));
+        const auto newQueue = readAll(store.pendingPath());
+        for (unsigned stage = 0; stage <= 3; ++stage) {
+            const auto cut = directory / std::to_string(stage);
+            fs::create_directories(cut);
+            FileStore restarted((cut / "profile").string());
+            CHECK(writeAll(restarted.pendingPath(), stage >= 1 ? newQueue : oldQueue));
+            CHECK(writeAll(restarted.syncPath(), stage >= 2 ? after.sync : before.sync));
+            CHECK(writeAll(restarted.profilePath(), stage >= 3 ? after.profile : before.profile));
+            LocalState result;
+            CHECK(restarted.load(result, error));
+            const auto &expected = stage == 0 ? before : after;
+            CHECK(result.profile == expected.profile);
+            CHECK(result.sync == expected.sync);
+            CHECK(result.pending == expected.pending);
+            CHECK(readAll(restarted.profilePath()) == expected.profile);
+        }
+
+        // Force each real temporary write to fail, then reopen without the obstruction.
+        for (unsigned stage = 0; stage < 3; ++stage) {
+            const auto cut = directory / ("failure-" + std::to_string(stage));
+            fs::create_directories(cut);
+            FileStore writer((cut / "profile").string());
+            CHECK(writeAll(writer.pendingPath(), oldQueue));
+            CHECK(writeAll(writer.syncPath(), before.sync));
+            CHECK(writeAll(writer.profilePath(), before.profile));
+            LocalState next;
+            CHECK(writer.load(next, error));
+            next.profile = after.profile;
+            next.sync = after.sync;
+            next.pending = after.pending;
+            const std::string paths[] = {writer.pendingPath(), writer.syncPath(), writer.profilePath()};
+            const auto obstruction = paths[stage] + ".tmp";
+            CHECK(fs::create_directory(obstruction));
+            CHECK(!writer.commit(next, error));
+            CHECK(fs::remove(obstruction));
+            FileStore reopened(writer.profilePath());
+            LocalState recovered;
+            CHECK(reopened.load(recovered, error));
+            const auto &expected = stage == 0 ? before : after;
+            CHECK(recovered.profile == expected.profile);
+            CHECK(recovered.sync == expected.sync);
+            CHECK(recovered.pending == expected.pending);
         }
 
         fs::remove_all(directory);

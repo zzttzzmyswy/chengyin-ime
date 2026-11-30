@@ -33,6 +33,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -174,6 +175,11 @@ struct LocalState {
     // silently mint a second identity for the same installation.
     std::array<uint8_t, kDeviceBytes> device{};
     bool hasDevice = false;
+    // Optional source identity for learning after a device-only reset. The installation
+    // identity above stays stable across settings reloads.
+    std::array<uint8_t, kDeviceBytes> source{};
+    // Optimistic transaction preconditions captured by FileStore::load.
+    Digest profileRevision{}, queueRevision{};
     // The to-do queue.
     struct Pending {
         // The remote may not hold this device's current envelope.
@@ -204,10 +210,8 @@ class LocalStore {
     virtual bool commit(const LocalState &, std::string &error) = 0;
 };
 
-// Default store: `<profile>`, `<profile>.sync` and `<profile>.sync.pending` beside each other,
-// each replaced by write-temp + fsync + rename + directory fsync. A crash leaves the old or the
-// new triple, never a new profile with old metadata: the queue and the sync metadata are
-// renamed first and the profile last.
+// FileStore atomically publishes the complete transaction in .sync.pending. Recovery
+// materializes the profile and .sync mirrors before returning them to a host.
 class FileStore final : public LocalStore {
   public:
     explicit FileStore(std::string profilePath);
@@ -225,10 +229,6 @@ class FileStore final : public LocalStore {
     std::string syncPath_;
     std::string pendingPath_;
     mutable std::mutex mutex_;
-    // The exact profile bytes this store handed out, so `commit` can tell "unchanged" from
-    // "the host saved in the meantime".
-    std::vector<uint8_t> loadedProfile_;
-    bool loaded_ = false;
     size_t commits_ = 0;
     size_t conflicts_ = 0;
 };
@@ -263,10 +263,9 @@ struct ClearOutcome {
     ErrorKind error = ErrorKind::None;
     // The local profile was emptied.
     bool applied = false;
-    // Remote content read at this moment was named too. False means the clear is pending
-    // completion on reconnect, which the next round performs.
+    // Local operations return false here. Observe Status::completedClear on the worker.
     bool remoteCovered = false;
-    // How many peer envelopes were available to name.
+    // Local operations read zero peers.
     size_t peersRead = 0;
 };
 
@@ -277,6 +276,7 @@ struct ClearOutcome {
 class WebDavClient {
   public:
     WebDavClient(const SyncConfig &, HttpTransport &);
+    ~WebDavClient() { credentials_.wipe(); }
 
     // Validates the configuration without any I/O. `detail` is a fixed string.
     bool validate(std::string &detail) const;
@@ -350,13 +350,11 @@ class SyncService {
 
     // Starts the worker. The host calls this once during startup, never from the input thread.
     void start();
-    // Asks the worker to finish, then joins it. A round in flight notices between its steps and
-    // returns early, so an unload waits for at most the request already in transit rather than
-    // for the whole bounded-retry schedule. `stop()` is the only call that waits.
+    // Cancels between network steps and joins the worker. Use on the shutdown thread.
     void stop();
 
-    // Asks the worker for one round. False means sync is off, a round is already running or
-    // requested, or the service is stopping — never a network wait.
+    // Coalesces requests, including one follow-up while a round is running.
+    // Returns true when a new request was queued.
     bool request();
     // Takes the newest status; true when there is one this caller has not seen yet.
     bool poll(Status &);
@@ -364,17 +362,15 @@ class SyncService {
     Status peek() const;
 
     // The credential for the next round. Called by the settings thread after the user edits
-    // the account; the module keeps no copy beyond that round.
+    // the account. Retained in memory until replaced or cleared.
     void setCredentials(Credentials);
     // The credential store had nothing usable: the next round reports Auth without sending a
     // request.
     void clearCredentials();
+    // Called on the worker for each round, outside service locks.
+    void setCredentialProvider(std::function<Credentials()> provider);
 
-    // Empties learning the way the confirmed scope specifies: with sync enabled, one clear
-    // removes it everywhere it has reached. Reads the remote at this moment when it can, so the
-    // boundary also names records this device never downloaded; otherwise the clear applies
-    // locally immediately and a marker makes the next round complete it. The host publishes the
-    // emptied profile through its own writer; nothing here writes the profile.
+    // Commit the local clear first. When enabled, queue remote coverage on the worker.
     ClearOutcome clearLocalLearning();
     // The same restricted to this device: used when sync is off, and by a host that has no
     // sync configured at all. Never touches a remote.
@@ -404,6 +400,7 @@ class SyncService {
   private:
     void run();
     void publish(const Status &);
+    ClearOutcome clear(bool synchronized);
 
     SyncConfig config_;
     std::shared_ptr<LocalStore> store_;
@@ -415,9 +412,13 @@ class SyncService {
     bool running_ = false;
     bool requested_ = false;
     bool enabled_ = true;
+    std::mutex roundMutex_;
+    std::mutex localMutex_;
+    uint64_t localRevision_ = 0;
     bool hasStatus_ = false;
     bool statusConsumed_ = true;
     Status status_;
+    std::function<Credentials()> credentialProvider_;
     Credentials credentials_;
     bool credentialsAvailable_ = false;
     Counters counters_{};

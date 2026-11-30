@@ -107,6 +107,8 @@ jobs:
         id: build_windows
         shell: powershell
         run: ./platforms/windows/Build.ps1
+      - name: Verify WinHTTP system trust on loopback
+        run: python tests/webdav_winhttp_tls.py build/windows-msvc/Release/windows_webdav_sync_test.exe
       - name: Install, upgrade, rollback and uninstall in this isolated runner
         if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
         shell: powershell

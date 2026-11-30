@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <system_error>
 
 #ifdef _WIN32
@@ -29,6 +30,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -47,23 +49,28 @@ constexpr size_t kDigestAt = kPendingHeader + kDeviceBytes + 4;
 constexpr size_t kProfileSizeAt = kDigestAt + 32;
 constexpr size_t kProfilePrefixAt = kProfileSizeAt + 4;
 
+// v2 stores the complete transaction after the v1 receipt fields.
+constexpr size_t kPreviousAt = kPendingBytes + kDeviceBytes;
+constexpr size_t kSyncSizeAt = kPreviousAt + 32;
+constexpr size_t kPayloadAt = kSyncSizeAt + 4;
+constexpr size_t kTransactionLimit = kPayloadAt + 2 * kMaxSnapshotBytes;
+
 constexpr uint8_t kFlagNeedsUpload = 1;
 constexpr uint8_t kFlagClearPending = 2;
 constexpr uint8_t kFlagHasDigest = 4;
 
 uint32_t crc32Of(const uint8_t *data, size_t size) {
-    static uint32_t table[256];
-    static bool ready = false;
-    if (!ready) {
+    static const auto table = [] {
+        std::array<uint32_t, 256> entries{};
         for (uint32_t i = 0; i < 256; ++i) {
             uint32_t value = i;
             for (int bit = 0; bit < 8; ++bit) {
                 value = (value & 1) ? 0xedb88320u ^ (value >> 1) : value >> 1;
             }
-            table[i] = value;
+            entries[i] = value;
         }
-        ready = true;
-    }
+        return entries;
+    }();
     uint32_t crc = 0xffffffffu;
     for (size_t i = 0; i < size; ++i) { crc = table[(crc ^ data[i]) & 0xff] ^ (crc >> 8); }
     return crc ^ 0xffffffffu;
@@ -107,51 +114,47 @@ bool replaceFile(const std::string &path, const uint8_t *data, size_t size, std:
         if (size != 0) {
             out.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(size));
         }
-        out.flush();
+        out.close();
         if (!out) {
             error = "cannot write the temporary file";
             return false;
         }
     }
 #ifdef _WIN32
-    {
-        const std::wstring wide(temporary.begin(), temporary.end());
-        const HANDLE handle = CreateFileW(wide.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (handle != INVALID_HANDLE_VALUE) {
-            FlushFileBuffers(handle);
-            CloseHandle(handle);
-        }
-    }
-#else
-    const int descriptor = ::open(temporary.c_str(), O_RDONLY);
-    if (descriptor >= 0) {
-        ::fsync(descriptor);
-        ::close(descriptor);
-    }
-#endif
-    fs::rename(temporary, target, code);
-    if (code) {
-        error = "cannot replace the target file";
+    const auto tmp = fs::path(temporary).wstring();
+    HANDLE handle = CreateFileW(tmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool flushed = handle != INVALID_HANDLE_VALUE && FlushFileBuffers(handle);
+    if (handle != INVALID_HANDLE_VALUE) { CloseHandle(handle); }
+    if (!flushed || !MoveFileExW(tmp.c_str(), target.wstring().c_str(),
+                                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        error = "cannot publish the file";
         return false;
     }
-#ifndef _WIN32
-    if (target.has_parent_path()) {
-        const int directory = ::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
-        if (directory >= 0) {
-            ::fsync(directory);
-            ::close(directory);
-        }
-    }
+#else
+    const int fd = ::open(temporary.c_str(), O_RDONLY);
+    bool flushed = fd >= 0 && ::fsync(fd) == 0;
+    if (fd >= 0) { ::close(fd); }
+    if (!flushed) { error = "cannot flush the file"; return false; }
+    fs::rename(temporary, target, code);
+    if (code) { error = "cannot publish the file"; return false; }
+    const auto parent = target.has_parent_path() ? target.parent_path() : fs::path(".");
+    const int dir = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY);
+    flushed = dir >= 0 && ::fsync(dir) == 0;
+    if (dir >= 0) { ::close(dir); }
+    if (!flushed) { error = "cannot flush the directory"; return false; }
 #endif
     return true;
 }
 
-bool readFile(const std::string &path, std::vector<uint8_t> &out, std::string &error) {
+bool readFile(const std::string &path, std::vector<uint8_t> &out, std::string &error,
+              size_t limit = kMaxSnapshotBytes) {
     namespace fs = std::filesystem;
     std::error_code code;
     out.clear();
-    if (!fs::exists(path, code) || code) { return true; }
+    const bool exists = fs::exists(path, code);
+    if (code) { error = "cannot inspect the local file"; return false; }
+    if (!exists) { return true; }
     if (!fs::is_regular_file(path, code) || code) {
         error = "the local file is not a regular file";
         return false;
@@ -163,7 +166,7 @@ bool readFile(const std::string &path, std::vector<uint8_t> &out, std::string &e
     }
     in.seekg(0, std::ios::end);
     const std::streamoff size = in.tellg();
-    if (size < 0 || static_cast<uint64_t>(size) > kMaxSnapshotBytes) {
+    if (size < 0 || static_cast<uint64_t>(size) > limit) {
         error = "the local file is over the size limit";
         return false;
     }
@@ -177,10 +180,42 @@ bool readFile(const std::string &path, std::vector<uint8_t> &out, std::string &e
     return true;
 }
 
-bool fileExists(const std::string &path) {
-    std::error_code code;
-    return std::filesystem::exists(path, code) && !code;
-}
+// Serialize short local file transactions across service instances and processes.
+class StoreLock {
+  public:
+    bool acquire(const std::string &path, std::string &error) {
+        std::error_code ec;
+        const auto parent = std::filesystem::path(path).parent_path();
+        if (!parent.empty()) { std::filesystem::create_directories(parent, ec); }
+        if (ec) { error = "cannot create profile directory"; return false; }
+#ifdef _WIN32
+        handle_ = CreateFileW(std::filesystem::path(path).wstring().c_str(),
+                              GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        OVERLAPPED offset{};
+        if (handle_ != INVALID_HANDLE_VALUE &&
+            LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &offset)) { return true; }
+#else
+        fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd_ >= 0 && ::flock(fd_, LOCK_EX) == 0) { return true; }
+#endif
+        error = "cannot lock the local state";
+        return false;
+    }
+    ~StoreLock() {
+#ifdef _WIN32
+        if (handle_ != INVALID_HANDLE_VALUE) { CloseHandle(handle_); }
+#else
+        if (fd_ >= 0) { ::close(fd_); }
+#endif
+    }
+  private:
+#ifdef _WIN32
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+};
 
 // Percent-encodes one path segment. Only what RFC 3986 allows inside a segment stays literal,
 // so a directory name cannot smuggle a query, a fragment or an extra path.
@@ -236,8 +271,7 @@ bool parseHttpsUrl(const std::string &url, std::string &authority, std::string &
     authority = url.substr(scheme.size(), pathAt == std::string::npos ? std::string::npos
                                                                      : pathAt - scheme.size());
     path = pathAt == std::string::npos ? std::string() : url.substr(pathAt);
-    if (authority.empty() || authority.find('@') != std::string::npos ||
-        authority.find(' ') != std::string::npos) {
+    if (authority.empty() || authority.find_first_of("@?#\\\\ \t\r\n") != std::string::npos) {
         return false;
     }
     if (path.find('?') != std::string::npos || path.find('#') != std::string::npos) {
@@ -338,7 +372,8 @@ bool digestAuthorization(const Credentials &credentials, const std::string &chal
         return false;
     }
     const std::string ha1 = hex(md5(credentials.user + ":" + *realm + ":" + credentials.secret));
-    const std::string ha2 = hex(md5(method + ":" + url));
+    const std::string target = url.substr(url.find('/', sizeof("https://") - 1));
+    const std::string ha2 = hex(md5(method + ":" + target));
     std::string response;
     std::string extra;
     if (qop != nullptr && qop->find("auth") != std::string::npos) {
@@ -350,7 +385,7 @@ bool digestAuthorization(const Credentials &credentials, const std::string &chal
         response = hex(md5(ha1 + ":" + *nonce + ":" + ha2));
     }
     out = "Digest username=\"" + credentials.user + "\", realm=\"" + *realm + "\", nonce=\"" +
-          *nonce + "\", uri=\"" + url + "\", response=\"" + response + "\", algorithm=MD5" +
+          *nonce + "\", uri=\"" + target + "\", response=\"" + response + "\", algorithm=MD5" +
           extra;
     if (opaque != nullptr) { out += ", opaque=\"" + *opaque + "\""; }
     return true;
@@ -424,19 +459,50 @@ size_t FileStore::conflicts() const {
 
 bool FileStore::load(LocalState &state, std::string &error) {
     std::lock_guard<std::mutex> lock(mutex_);
+    StoreLock transaction;
+    if (!transaction.acquire(profilePath_ + ".sync.lock", error)) { return false; }
     state = LocalState{};
-    if (!readFile(profilePath_, state.profile, error)) { return false; }
-    if (!readFile(syncPath_, state.sync, error)) { return false; }
     std::vector<uint8_t> pending;
-    if (!readFile(pendingPath_, pending, error)) { return false; }
-    loadedProfile_ = state.profile;
-    loaded_ = true;
-
-    if (pending.size() == kPendingBytes &&
-        std::memcmp(pending.data(), kPendingMagic, sizeof(kPendingMagic)) == 0 &&
-        read16(pending, 8) == kPendingVersion &&
-        read32(pending, 12) ==
-            crc32Of(pending.data() + kPendingHeader, kPendingBytes - kPendingHeader)) {
+    if (!readFile(profilePath_, state.profile, error) ||
+        !readFile(syncPath_, state.sync, error) ||
+        !readFile(pendingPath_, pending, error, kTransactionLimit)) { return false; }
+    state.queueRevision = sha256(pending);
+    if (!pending.empty()) {
+        if (pending.size() < kPendingBytes ||
+            std::memcmp(pending.data(), kPendingMagic, sizeof(kPendingMagic)) != 0 ||
+            read32(pending, 12) != crc32Of(pending.data() + kPendingHeader,
+                                           pending.size() - kPendingHeader)) {
+            error = "invalid local sync transaction";
+            return false;
+        }
+        const auto version = read16(pending, 8);
+        if (version == 2 && pending.size() >= kPayloadAt) {
+            const size_t profileSize = read32(pending, kProfileSizeAt);
+            const size_t syncSize = read32(pending, kSyncSizeAt);
+            if (profileSize > kMaxSnapshotBytes || syncSize > kMaxSnapshotBytes ||
+                profileSize + syncSize != pending.size() - kPayloadAt) {
+                error = "invalid local sync transaction size";
+                return false;
+            }
+            std::copy_n(pending.data() + kPendingBytes, kDeviceBytes, state.source.begin());
+            const auto split = pending.begin() + kPayloadAt + profileSize;
+            const std::vector<uint8_t> metadata(split, pending.end());
+            if (state.sync != metadata) {
+                if (!replaceFile(syncPath_, metadata.data(), metadata.size(), error)) { return false; }
+                state.sync = metadata;
+            }
+            const auto current = sha256(state.profile);
+            if (std::equal(current.begin(), current.end(), pending.begin() + kPreviousAt)) {
+                const std::vector<uint8_t> profile(pending.begin() + kPayloadAt, split);
+                if (state.profile != profile) {
+                    if (!replaceFile(profilePath_, profile.data(), profile.size(), error)) { return false; }
+                    state.profile = profile;
+                }
+            }
+        } else if (version != kPendingVersion || pending.size() != kPendingBytes) {
+            error = "unknown local sync transaction version";
+            return false;
+        }
         std::memcpy(state.device.data(), pending.data() + kPendingHeader, kDeviceBytes);
         state.hasDevice = true;
         const uint8_t flags = pending[kPendingHeader + kDeviceBytes];
@@ -457,36 +523,33 @@ bool FileStore::load(LocalState &state, std::string &error) {
             state.pending.needsUpload = true;
         }
     } else {
-        // An absent queue means "nothing known to be pending"; a damaged one is discarded and
-        // the profile itself is still exactly as the user left it.
-        state.pending = LocalState::Pending{};
-        state.pending.needsUpload = fileExists(profilePath_) && !state.profile.empty();
+        state.pending.needsUpload = !state.profile.empty();
     }
+    state.profileRevision = sha256(state.profile);
     return true;
 }
 
 bool FileStore::commit(const LocalState &state, std::string &error) {
     std::lock_guard<std::mutex> lock(mutex_);
-    // Nothing may be published over a save this store did not make. The round's result is
-    // dropped; merging is idempotent, so the next round recomputes it and the confirmation the
-    // host just wrote is never overwritten.
-    if (loaded_) {
-        std::vector<uint8_t> current;
-        std::string ignored;
-        if (readFile(profilePath_, current, ignored) && current != loadedProfile_) {
-            ++conflicts_;
-            error = "local learning changed during sync";
-            return false;
-        }
+    StoreLock transaction;
+    if (!transaction.acquire(profilePath_ + ".sync.lock", error)) { return false; }
+    std::vector<uint8_t> current, previousQueue;
+    if (!readFile(profilePath_, current, error) ||
+        !readFile(pendingPath_, previousQueue, error, kTransactionLimit)) { return false; }
+    if (sha256(current) != state.profileRevision || sha256(previousQueue) != state.queueRevision) {
+        ++conflicts_;
+        error = "local learning changed during sync";
+        return false;
     }
-    if (!state.hasDevice) {
-        error = "no device identity";
+    if (!state.hasDevice || state.profile.size() > kMaxSnapshotBytes ||
+        state.sync.size() > kMaxSnapshotBytes) {
+        error = "invalid local state";
         return false;
     }
     std::vector<uint8_t> pending;
-    pending.reserve(kPendingBytes);
+    pending.reserve(kPayloadAt + state.profile.size() + state.sync.size());
     pending.insert(pending.end(), kPendingMagic, kPendingMagic + sizeof(kPendingMagic));
-    append16(pending, kPendingVersion);
+    append16(pending, 2);
     append16(pending, 0);
     append32(pending, 0); // CRC, filled in below
     pending.insert(pending.end(), state.device.begin(), state.device.end());
@@ -503,23 +566,21 @@ bool FileStore::commit(const LocalState &state, std::string &error) {
     append32(pending, static_cast<uint32_t>(state.profile.size()));
     const Digest profileDigest = sha256(state.profile);
     pending.insert(pending.end(), profileDigest.begin(), profileDigest.begin() + 16);
+    pending.insert(pending.end(), state.source.begin(), state.source.end());
+    pending.insert(pending.end(), state.profileRevision.begin(), state.profileRevision.end());
+    append32(pending, static_cast<uint32_t>(state.sync.size()));
+    pending.insert(pending.end(), state.profile.begin(), state.profile.end());
+    pending.insert(pending.end(), state.sync.begin(), state.sync.end());
     const uint32_t crc = crc32Of(pending.data() + kPendingHeader, pending.size() - kPendingHeader);
     for (int i = 0; i < 4; ++i) {
         pending[12 + static_cast<size_t>(i)] = static_cast<uint8_t>(crc >> (8 * i));
     }
 
-    // Queue and metadata first, profile last: a crash between them leaves a profile older than
-    // its queue's remembered size, which `load` reconciles by re-uploading.
-    if (!replaceFile(pendingPath_, pending.data(), pending.size(), error)) { return false; }
-    if (!state.sync.empty() &&
-        !replaceFile(syncPath_, state.sync.data(), state.sync.size(), error)) {
+    if (!replaceFile(pendingPath_, pending.data(), pending.size(), error) ||
+        !replaceFile(syncPath_, state.sync.data(), state.sync.size(), error) ||
+        !replaceFile(profilePath_, state.profile.data(), state.profile.size(), error)) {
         return false;
     }
-    if (!replaceFile(profilePath_, state.profile.data(), state.profile.size(), error)) {
-        return false;
-    }
-    loadedProfile_ = state.profile;
-    loaded_ = true;
     ++commits_;
     return true;
 }
@@ -546,11 +607,11 @@ class Core final {
             return false;
         }
         if (!state.sync.empty()) {
-            // Damaged or unknown metadata costs only the next merge's deduplication; the
-            // profile itself is still valid, so a fresh handle is the right fallback.
             sync_ = chengyin_sync_new_binary(state.sync.data(), state.sync.size());
+            if (!sync_) { error = ErrorKind::Storage; return false; }
+        } else {
+            sync_ = chengyin_sync_new(device.data());
         }
-        if (sync_ == nullptr) { sync_ = chengyin_sync_new(device.data()); }
         if (sync_ == nullptr) {
             error = ErrorKind::Config;
             return false;
@@ -663,7 +724,7 @@ ErrorKind WebDavClient::classify(const HttpResponse &response) const {
     // An oversized body is not an accident that a retry could fix: the peer's file is beyond
     // what this build will hold, so it is an unusable snapshot.
     if (response.overLimit) { return ErrorKind::InvalidSnapshot; }
-    if (response.transportError && response.status == 0) { return ErrorKind::Transient; }
+    if (response.transportError) { return ErrorKind::Transient; }
     if (response.status == 401 || response.status == 403) { return ErrorKind::Auth; }
     if (success(response.status)) { return ErrorKind::None; }
     if (transientStatus(response.status)) { return ErrorKind::Transient; }
@@ -732,7 +793,6 @@ ErrorKind WebDavClient::perform(const char *method, const std::string &url,
             // stored credential, and retrying the same value would only risk a lockout.
             return ErrorKind::Auth;
         }
-        if (success(response.status)) { return ErrorKind::None; }
         const ErrorKind kind = classify(response);
         if (kind != ErrorKind::Transient) { return kind; }
         const auto now = std::chrono::steady_clock::now();
@@ -749,19 +809,17 @@ ErrorKind WebDavClient::perform(const char *method, const std::string &url,
 }
 
 ErrorKind WebDavClient::ensureCollections(long &status) {
-    const std::vector<std::string> urls = {directoryUrl(), devicesUrl()};
-    for (const auto &url : urls) {
+    std::string url = "https://" + authority_ + prefix_;
+    auto collections = segments_;
+    collections.emplace_back("devices");
+    for (const auto &segment : collections) {
+        url += "/" + encodeSegment(segment);
         HttpResponse response;
         const ErrorKind kind = perform("MKCOL", url, std::vector<std::pair<std::string, std::string>>{},
                         std::string(), 4096, response);
         status = response.status;
         // 405 means the collection already exists, which is the ordinary steady state.
         if (kind == ErrorKind::None || response.status == 405) { continue; }
-        if (kind == ErrorKind::Config && response.status == 404) {
-            // A missing parent on a plain WebDAV server. Report the first missing level rather
-            // than guessing how deep to create.
-            return ErrorKind::Config;
-        }
         return kind;
     }
     return ErrorKind::None;
@@ -781,32 +839,31 @@ ErrorKind WebDavClient::list(std::vector<std::array<uint8_t, kDeviceBytes>> &out
         perform("PROPFIND", devicesUrl(), {{"Depth", "1"}}, body, 1024 * 1024, response);
     status = response.status;
     if (kind != ErrorKind::None) { return kind; }
-    // A server that answers 200 with a plain body instead of 207 is treated as a listing too:
-    // the href scan below is the same either way.
-    if (response.status != 207 && !success(response.status)) { return ErrorKind::Config; }
-
-    // The response is a multistatus of `<...:href>` elements. The namespace prefix is chosen by
-    // the server (`<d:href>`, `<D:href>`, `<lp1:href>` all occur), so the scan keys on the local
-    // name rather than on one spelling. Only the file names directly inside `devices/` are
-    // taken, and only ones shaped like `<32 hex>.sync`; anything else in the collection is
-    // ignored, so a stray file cannot become a peer.
+    if (response.status != 207) { return ErrorKind::InvalidSnapshot; }
     out.clear();
     const std::string &xml = response.body;
-    const std::string local = ":href>";
+    const auto last = xml.find_last_not_of(" \t\r\n");
+    const std::string suffix = "multistatus>";
+    if (last == std::string::npos || last + 1 < suffix.size() ||
+        xml.compare(last + 1 - suffix.size(), suffix.size(), suffix) != 0) {
+        return ErrorKind::InvalidSnapshot;
+    }
     size_t at = 0;
-    for (;;) {
-        const size_t found = xml.find(local, at);
-        if (found == std::string::npos) { break; }
-        // The byte before `:href>` must belong to a prefix, not be a stray colon in text.
-        if (found == 0) { break; }
-        const size_t open = xml.rfind('<', found);
-        if (open == std::string::npos || open >= found) { break; }
-        const size_t contentAt = found + local.size();
-        // The closing tag repeats the same prefix.
-        const std::string prefix = xml.substr(open + 1, found - open - 1);
-        const std::string closing = "</" + prefix + ":href>";
-        const size_t close = xml.find(closing, contentAt);
-        if (close == std::string::npos) { break; }
+    while ((at = xml.find('<', at)) != std::string::npos) {
+        const size_t start = ++at;
+        const size_t end = xml.find_first_of(" />\t\r\n", start);
+        if (end == std::string::npos) { return ErrorKind::InvalidSnapshot; }
+        const std::string tag = xml.substr(start, end - start);
+        const size_t colon = tag.rfind(':');
+        if (tag.substr(colon == std::string::npos ? 0 : colon + 1) != "href") { continue; }
+        const size_t openEnd = xml.find('>', end);
+        if (openEnd == std::string::npos) { return ErrorKind::InvalidSnapshot; }
+        const size_t contentAt = openEnd + 1;
+        const std::string closing = "</" + tag + ">";
+        const size_t close = xml.find('<', contentAt);
+        if (close == std::string::npos || xml.compare(close, closing.size(), closing) != 0) {
+            return ErrorKind::InvalidSnapshot;
+        }
         at = close + closing.size();
         std::string href = xml.substr(contentAt, close - contentAt);
         // Strip any XML entity the server escaped into the path. A plain array rather than a
@@ -847,7 +904,7 @@ ErrorKind WebDavClient::list(std::vector<std::array<uint8_t, kDeviceBytes>> &out
         }
         if (!valid) { continue; }
         if (std::find(out.begin(), out.end(), device) != out.end()) { continue; }
-        if (out.size() >= kMaxRemoteDevices) { break; }
+        if (out.size() >= kMaxRemoteDevices + 1) { return ErrorKind::InvalidSnapshot; }
         out.push_back(device);
     }
     return ErrorKind::None;
@@ -907,7 +964,8 @@ bool openLocal(const std::shared_ptr<LocalStore> &store,
     }
     state.device = device;
     state.hasDevice = true;
-    if (!core.open(state, device, error)) {
+    if (state.source == decltype(state.source){}) { state.source = device; }
+    if (!core.open(state, state.source, error)) {
         summary = error == ErrorKind::Config
                       ? "sync metadata belongs to another device identity"
                       : "cannot load the local profile";
@@ -924,13 +982,14 @@ SyncService::SyncService(SyncConfig config, std::shared_ptr<LocalStore> store,
     if (transport_ == nullptr) { transport_ = makePlatformTransport(config_.caBundlePath); }
 }
 
-SyncService::~SyncService() { stop(); }
+SyncService::~SyncService() { stop(); clearCredentials(); }
 
 void SyncService::start() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (worker_.joinable() || transport_ == nullptr) { return; }
     stopping_ = false;
     cancelling_ = false;
+    requested_ = enabled_;
     worker_ = std::thread([this] { run(); });
 }
 
@@ -945,6 +1004,7 @@ void SyncService::stop() {
 }
 
 void SyncService::run() {
+    uint64_t delay = 200;
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -959,8 +1019,16 @@ void SyncService::run() {
         const Status status = round();
         publish(status);
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
             running_ = false;
+            if (enabled_ && (status.error == ErrorKind::Transient || status.error == ErrorKind::Busy)) {
+                wake_.wait_for(lock, std::chrono::milliseconds(delay),
+                               [this] { return stopping_ || requested_ || !enabled_; });
+                requested_ = enabled_ && !stopping_;
+                delay = std::min<uint64_t>(delay * 2, 30000);
+            } else {
+                delay = 200;
+            }
         }
     }
 }
@@ -968,7 +1036,7 @@ void SyncService::run() {
 bool SyncService::request() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!enabled_ || stopping_ || running_ || requested_) { return false; }
+        if (!enabled_ || stopping_ || requested_) { return false; }
         requested_ = true;
     }
     wake_.notify_all();
@@ -1009,17 +1077,31 @@ void SyncService::setCredentials(Credentials credentials) {
     credentials_.wipe();
     credentials_ = std::move(credentials);
     credentialsAvailable_ = credentials_.usable();
+    credentialProvider_ = {};
+    if (enabled_ && worker_.joinable()) { requested_ = true; wake_.notify_one(); }
+}
+
+void SyncService::setCredentialProvider(std::function<Credentials()> provider) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    credentials_.wipe();
+    credentialsAvailable_ = false;
+    credentialProvider_ = std::move(provider);
+    if (enabled_ && worker_.joinable()) { requested_ = true; wake_.notify_one(); }
 }
 
 void SyncService::clearCredentials() {
     std::lock_guard<std::mutex> lock(mutex_);
     credentials_.wipe();
     credentialsAvailable_ = false;
+    credentialProvider_ = {};
 }
 
 void SyncService::setEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     enabled_ = enabled;
+    requested_ = enabled && worker_.joinable();
+    cancelling_ = !enabled || stopping_;
+    wake_.notify_all();
 }
 
 bool SyncService::enabled() const {
@@ -1049,7 +1131,10 @@ Status cancelled() {
 } // namespace
 
 Status SyncService::round() {
+    std::unique_lock<std::mutex> oneRound(roundMutex_, std::try_to_lock);
+    if (!oneRound.owns_lock()) { return cancelled(); }
     Status status;
+    std::function<Credentials()> provider;
     Credentials credentials;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1058,13 +1143,16 @@ Status SyncService::round() {
             status.summary = "sync disabled";
             return status;
         }
-        if (!credentialsAvailable_) {
+        provider = credentialProvider_;
+        if (!provider && !credentialsAvailable_) {
             status.error = ErrorKind::Auth;
             status.summary = "no stored credential";
             return status;
         }
         credentials = credentials_;
     }
+    if (provider) { credentials = provider(); }
+    if (!credentials.usable()) { status.error = ErrorKind::Auth; return status; }
     struct Wipe {
         Credentials &value;
         ~Wipe() { value.wipe(); }
@@ -1089,12 +1177,19 @@ Status SyncService::round() {
     LocalState state;
     Core core;
     ErrorKind coreError = ErrorKind::None;
-    if (!openLocal(store_, config_.device, state, core, coreError, status.summary)) {
-        status.error = coreError;
-        return status;
+    uint64_t revision;
+    {
+        std::lock_guard<std::mutex> lock(localMutex_);
+        revision = localRevision_;
+        if (!openLocal(store_, config_.device, state, core, coreError, status.summary)) {
+            status.error = coreError;
+            return status;
+        }
     }
 
-    WebDavClient client(config_, *transport_);
+    auto activeConfig = config_;
+    activeConfig.device = state.source;
+    WebDavClient client(activeConfig, *transport_);
     client.setCredentials(credentials);
     client.beginRound();
 
@@ -1138,35 +1233,34 @@ Status SyncService::round() {
         if (cancelling_) { return cancelled(); }
         std::vector<uint8_t> bytes;
         const ErrorKind read = client.read(device, bytes, httpStatus);
-        if (device == config_.device) {
-            if (read == ErrorKind::None) {
-                ownRemote = std::move(bytes);
-                ownRemoteRead = true;
-            } else if (read == ErrorKind::Auth || read == ErrorKind::Config) {
-                status.error = read;
-                status.httpStatus = httpStatus;
-                status.summary = std::string("reading the local upload failed: ") + errorName(read);
-                return status;
-            }
-            continue;
-        }
-        if (read == ErrorKind::None) {
-            envelopes.push_back(std::move(bytes));
-            continue;
-        }
-        if (read == ErrorKind::Auth || read == ErrorKind::Config) {
-            // A credential problem or a server that refuses reads is not a per-peer accident:
-            // continuing would fold a partial view and then upload over it.
+        if (read != ErrorKind::None) {
+            ++status.peersRejected;
             status.error = read;
             status.httpStatus = httpStatus;
             status.retried = client.retried();
             status.attempts = client.attempts();
-            status.summary = std::string("reading a peer failed: ") + errorName(read);
+            status.summary = std::string("snapshot read failed: ") + errorName(read);
             return status;
         }
-        // Transient or invalid: this peer is skipped for this round, which stays otherwise
-        // useful. A retry next round is enough; a permanent defect keeps being counted.
-        ++status.peersRejected;
+        if (device == state.source) {
+            ownRemote = std::move(bytes);
+            ownRemoteRead = true;
+        } else {
+            // A reset creates a new origin. All its confirmations are independent
+            // of every remote origin, even if this is their first exchange. Register
+            // an empty exchange before importing history, regardless of listing order.
+            if (state.source != state.device) {
+                Core peer;
+                std::vector<uint8_t> empty;
+                if (!peer.open(LocalState{}, device, status.error) || !peer.exportEnvelope(empty) ||
+                    chengyin_profile_merge_sync(core.profile(), core.sync(), empty.data(),
+                                                empty.size()) < 0) {
+                    status.error = ErrorKind::InvalidSnapshot;
+                    return status;
+                }
+            }
+            envelopes.push_back(std::move(bytes));
+        }
     }
 
     if (cancelling_) { return cancelled(); }
@@ -1176,10 +1270,13 @@ Status SyncService::round() {
     //    confirmation a peer made after the clear.
     if (state.pending.clearPending && !envelopes.empty()) {
         for (const auto &envelope : envelopes) {
-            chengyin_profile_complete_clear_sync(core.profile(), core.sync(), envelope.data(),
-                                                envelope.size());
+            if (chengyin_profile_complete_clear_sync(core.profile(), core.sync(), envelope.data(),
+                                                     envelope.size()) < 0) {
+                ++status.peersRejected;
+                status.error = ErrorKind::InvalidSnapshot;
+                return status;
+            }
         }
-        status.completedClear = true;
     }
 
     // 5. Fold every peer in. Merging is idempotent, so a repeated envelope is a no-op and this
@@ -1194,6 +1291,8 @@ Status SyncService::round() {
             // Refused whole (corrupt, contradictory, or this profile is at capacity), so
             // nothing changed and the local archive is still exactly as the user left it.
             ++status.peersRejected;
+            status.error = ErrorKind::InvalidSnapshot;
+            return status;
         }
     }
 
@@ -1234,16 +1333,20 @@ Status SyncService::round() {
     state.profile = std::move(profileBytes);
     state.sync = std::move(syncBytes);
     state.pending.needsUpload = false;
+    const bool completedClear = state.pending.clearPending;
     state.pending.clearPending = false;
     state.pending.uploadedDigest = digest;
     state.pending.hasUploadedDigest = true;
     std::string detail;
+    std::lock_guard<std::mutex> lock(localMutex_);
+    if (revision != localRevision_ || cancelling_) { return cancelled(); }
     if (!store_->commit(state, detail)) {
-        status.error = ErrorKind::Storage;
-        status.summary = "local learning changed during sync; will retry";
+        status.error = detail == "local learning changed during sync" ? ErrorKind::Busy : ErrorKind::Storage;
+        status.summary = "cannot commit the sync result";
         return status;
     }
 
+    status.completedClear = completedClear;
     status.converged = true;
     status.summary = "sync ok";
     return status;
@@ -1251,124 +1354,52 @@ Status SyncService::round() {
 
 // ---------------------------------------------------------------- clear
 
-namespace {
+ClearOutcome SyncService::clearThisDeviceOnly() { return clear(false); }
 
-// One clear: the core bumps the generation once and empties the profile, then each envelope
-// read at this moment widens that same boundary. Calling `complete_clear` per envelope rather
-// than `clear_covering` over the union keeps the generation at exactly one increment, so a peer
-// cannot read two clear generations out of one user action.
-void applyClear(Core &core, const std::vector<std::vector<uint8_t>> &published) {
-    chengyin_profile_clear_sync(core.profile(), core.sync());
-    for (const auto &envelope : published) {
-        chengyin_profile_complete_clear_sync(core.profile(), core.sync(), envelope.data(),
-                                            envelope.size());
-    }
-}
+ClearOutcome SyncService::clearLocalLearning() { return clear(enabled()); }
 
-} // namespace
-
-ClearOutcome SyncService::clearThisDeviceOnly() {
-    // No request is issued, so the peer and the remote are untouched *now*. The boundary is
-    // still recorded locally, which is what makes a later re-enable converge instead of
-    // resurrecting what the user just cleared: the next round uploads an envelope whose
-    // generation is higher than anything a peer still holds, so the peer discards its own
-    // older copy rather than folding it back in.
+ClearOutcome SyncService::clear(bool synchronized) {
+    std::lock_guard<std::mutex> lock(localMutex_);
     ClearOutcome outcome;
     LocalState state;
     Core core;
-    std::string summary;
-    ErrorKind error = ErrorKind::None;
-    if (!openLocal(store_, config_.device, state, core, error, summary)) {
-        outcome.error = error;
-        return outcome;
-    }
-    applyClear(core, {});
-    outcome.applied = true;
-    std::vector<uint8_t> profileBytes;
-    std::vector<uint8_t> syncBytes;
-    if (!core.profileBytes(profileBytes) || !core.syncBytes(syncBytes)) {
-        outcome.error = ErrorKind::Storage;
-        return outcome;
-    }
-    state.profile = std::move(profileBytes);
-    state.sync = std::move(syncBytes);
-    state.pending.needsUpload = true;
-    state.pending.clearPending = false;
     std::string detail;
-    if (!store_->commit(state, detail)) {
-        outcome.error = ErrorKind::Storage;
-        return outcome;
-    }
-    return outcome;
-}
-
-ClearOutcome SyncService::clearLocalLearning() {
-    if (!enabled()) { return clearThisDeviceOnly(); }
-
-    ClearOutcome outcome;
-    Credentials credentials;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        credentials = credentials_;
-    }
-    struct Wipe {
-        Credentials &value;
-        ~Wipe() { value.wipe(); }
-    } wipe{credentials};
-
-    LocalState state;
-    Core core;
-    ErrorKind coreError = ErrorKind::None;
-    std::string summary;
-    if (!openLocal(store_, config_.device, state, core, coreError, summary)) {
-        outcome.error = coreError;
-        return outcome;
-    }
-
-    // What the remote publishes at this instant. Best effort by design: a clear must never wait
-    // for the network, so an offline clear applies now and leaves the marker the next round
-    // consumes. Every failure here — no credential, no transport, unreachable server, refused
-    // credential — is therefore silent and shows up as `remoteCovered == false`.
-    std::vector<std::vector<uint8_t>> published;
-    if (transport_ != nullptr && credentials.usable()) {
-        WebDavClient client(config_, *transport_);
-        client.setCredentials(credentials);
-        std::string detail;
-        long httpStatus = 0;
-        std::vector<std::array<uint8_t, kDeviceBytes>> devices;
-        if (client.validate(detail) && client.list(devices, httpStatus) == ErrorKind::None) {
-            for (const auto &device : devices) {
-                if (device == config_.device) { continue; }
-                std::vector<uint8_t> bytes;
-                if (client.read(device, bytes, httpStatus) == ErrorKind::None) {
-                    published.push_back(std::move(bytes));
-                }
-            }
+    if (!openLocal(store_, config_.device, state, core, outcome.error, detail)) { return outcome; }
+    if (synchronized) {
+        if (chengyin_profile_clear_sync(core.profile(), core.sync()) < 0) {
+            outcome.error = ErrorKind::Storage;
+            return outcome;
         }
+    } else {
+        // Retire this copy. Published history remains available at its original URL.
+        // The new source records independent confirmations, including the same word.
+        const auto retired = state.source;
+        std::random_device entropy;
+        for (auto &byte : state.source) { byte = static_cast<uint8_t>(entropy()); }
+        Core emptyRetired;
+        state.profile.clear();
+        LocalState empty;
+        std::vector<uint8_t> emptyEnvelope;
+        if (!emptyRetired.open(state, retired, outcome.error) ||
+            !core.open(empty, state.source, outcome.error) ||
+            !emptyRetired.exportEnvelope(emptyEnvelope) ||
+            chengyin_profile_merge_sync(core.profile(), core.sync(), emptyEnvelope.data(),
+                                        emptyEnvelope.size()) < 0) {
+            outcome.error = ErrorKind::Storage;
+            return outcome;
+        }
+        state.pending = {};
     }
-
-    applyClear(core, published);
-    outcome.applied = true;
-    outcome.remoteCovered = !published.empty();
-    outcome.peersRead = published.size();
-
-    std::vector<uint8_t> profileBytes;
-    std::vector<uint8_t> syncBytes;
-    if (!core.profileBytes(profileBytes) || !core.syncBytes(syncBytes)) {
+    if (!core.profileBytes(state.profile) || !core.syncBytes(state.sync)) {
         outcome.error = ErrorKind::Storage;
         return outcome;
     }
-    state.profile = std::move(profileBytes);
-    state.sync = std::move(syncBytes);
     state.pending.needsUpload = true;
-    // Offline: the same clear still has to reach records this device never downloaded, and that
-    // can only happen once the remote is readable again.
-    state.pending.clearPending = !outcome.remoteCovered;
-    std::string detail;
-    if (!store_->commit(state, detail)) {
-        outcome.error = ErrorKind::Storage;
-        return outcome;
-    }
+    state.pending.clearPending = synchronized;
+    if (!store_->commit(state, detail)) { outcome.error = ErrorKind::Storage; return outcome; }
+    ++localRevision_;
+    outcome.applied = true;
+    if (synchronized) { request(); }
     return outcome;
 }
 

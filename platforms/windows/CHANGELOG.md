@@ -1,8 +1,10 @@
 # 发行说明
 
-## 0.1.0-preview41
+## 开发中
 
-- 新增桌面共享的 WebDAV 后台传输模块（`platforms/common/webdav_sync.*`）：HTTPS Basic/Digest（含应用专用密码）、证书校验不可关闭、按设备写入远端文件、断网期间保留待办并在重连后补齐清除、有界退避与可诊断的错误分类。Windows 使用 WinHTTP，Linux 使用 libcurl；认证由共享层统一计算，两端行为一致。设置入口与系统凭据库（Credential Manager / Secret Service）在下一批接入。
+- 桌面共享传输层使用 WinHTTP 校验证书、后台交换按设备保存的 WebDAV 快照，并在重连后补齐清除。设置与系统凭据库将在下一阶段接入。
+
+## 0.1.0-preview41
 
 - 尚无本地学习的设备也能转发其他设备的清除。记满 64 个对端后，已有设备仍可交换，新身份会被拒绝，已保存的学习档案和同步记录可正常恢复。
 

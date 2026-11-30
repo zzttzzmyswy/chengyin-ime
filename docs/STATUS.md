@@ -1,12 +1,12 @@
 # 项目状态
 
-## preview41 · 多设备学习档案合并与桌面 WebDAV 传输
+## 桌面 WebDAV 传输（宿主接入前）
 
-Rust 核心和 C ABI 可交换设备快照，合并离线确认并传播清除。已覆盖首次空同步、三端转发、重启、重放和容量拒绝。[格式与持久化契约](PROFILE_SYNC.md)
+preview41 发布的 Rust 核心和 C ABI 可交换设备快照，合并离线确认并传播清除。已覆盖首次空同步、三端转发、重启、重放和容量拒绝。[格式与持久化契约](PROFILE_SYNC.md)
 
 `platforms/common/webdav_sync.*` 新增桌面共享的后台传输：HTTPS Basic/Digest（含应用专用密码）、
-每设备一个远端文件、按核心契约在重连时补齐清除、有界退避、待办队列与三文件原子提交。
-Windows 用 WinHTTP、Linux 用 libcurl，认证由共享层统一计算，因此两端行为一致。
+每设备一个远端文件、按核心契约在重连时补齐清除、有界退避、待办队列与可恢复的单文件事务。
+Windows 用 WinHTTP、Linux 用 libcurl，认证由共享层统一计算。
 隔离 HTTPS WebDAV 服务上的两台设备端到端用例覆盖空首次交换后离线 1+2 收敛为 3、重复重放、
 断网清除与重启续传、回执丢失、上传中新增确认、401/403、超时/5xx 与超大快照。[传输接口与边界](PROFILE_SYNC_TRANSPORT.md)
 

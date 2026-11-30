@@ -146,7 +146,7 @@ RowView rowOf(const std::vector<uint8_t> &envelope, const char *key, const char 
 class Device {
   public:
     Device(std::string name, fs::path directory, std::array<uint8_t, kDeviceBytes> identity,
-           std::string serverUrl, Credentials credentials)
+           std::string serverUrl, Credentials credentials, uint64_t timeoutMs = 4000)
         : name_(std::move(name)), directory_(std::move(directory)), identity_(identity) {
         fs::create_directories(directory_);
         store_ = std::make_shared<FileStore>((directory_ / "profile.bin").string());
@@ -157,7 +157,7 @@ class Device {
         config.attempts = 2;
         config.windowMs = 4000;
         config.backoffMs = 20;
-        config.timeoutMs = 4000;
+        config.timeoutMs = timeoutMs;
         caPath_ = std::string(std::getenv("CHENGYIN_TEST_CA") ? std::getenv("CHENGYIN_TEST_CA") : "");
         config.caBundlePath = caPath_;
         service_ = std::make_unique<SyncService>(config, store_, transport(caPath_));
@@ -175,18 +175,19 @@ class Device {
     // shape a desktop adapter has, with the platform writer replaced by a direct save so the
     // test does not depend on a particular host's queue timing.
     void learn(const char *key, const char *text, int times) {
-        std::vector<uint8_t> bytes;
-        readFile(profilePath(), bytes);
-        ChengyinProfile *profile =
-            chengyin_profile_new(bytes.empty() ? nullptr : bytes.data(), bytes.size());
-        if (profile == nullptr) {
-            std::printf("  cannot open the profile\n");
-            ++failures;
-            return;
-        }
+        LocalState state;
+        std::string error;
+        if (!store_->load(state, error)) { ++failures; return; }
+        ChengyinProfile *profile = chengyin_profile_new(
+            state.profile.empty() ? nullptr : state.profile.data(), state.profile.size());
+        if (!profile) { ++failures; return; }
         record(profile, key, text, times);
-        writeFile(profilePath(), profileBytes(profile));
+        state.profile = profileBytes(profile);
         chengyin_profile_free(profile);
+        state.device = identity_;
+        state.hasDevice = true;
+        state.pending.needsUpload = true;
+        if (!store_->commit(state, error)) { ++failures; }
     }
 
     RowView row(const char *key, const char *text) {
@@ -263,16 +264,6 @@ class Device {
         if (size != 0) { in.read(reinterpret_cast<char *>(out.data()), size); }
         return true;
     }
-    static bool writeFile(const std::string &path, const std::vector<uint8_t> &bytes) {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        if (!out) { return false; }
-        if (!bytes.empty()) {
-            out.write(reinterpret_cast<const char *>(bytes.data()),
-                      static_cast<std::streamsize>(bytes.size()));
-        }
-        return static_cast<bool>(out);
-    }
-
     std::string name_;
     fs::path directory_;
     std::array<uint8_t, kDeviceBytes> identity_{};
@@ -335,6 +326,17 @@ std::vector<uint8_t> profileBytesOf(Device &device) {
     if (!in) { return {}; }
     return std::vector<uint8_t>(std::istreambuf_iterator<char>(in),
                                 std::istreambuf_iterator<char>());
+}
+
+bool waitStatus(SyncService &service, ErrorKind expected) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    while (std::chrono::steady_clock::now() < until) {
+        Status status;
+        if (service.poll(status) && status.error == expected &&
+            (expected != ErrorKind::None || status.converged)) { return true; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
 }
 
 } // namespace
@@ -546,22 +548,25 @@ int main(int argc, char **argv) {
         Device a("A", root / "a", identity('4'), url, context.credentials);
         a.learn("shangchuan", "上传", 1);
         // Start the round on a worker thread, then write learning while the PUT is stalled.
-        std::thread worker([&a] { a.round(); });
+        a.service().start();
         const fs::path marker = context.control;
         for (int i = 0; i < 200; ++i) {
             if (fs::exists(fs::path(marker.string() + ".inflight"))) { break; }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
+        CHECK(fs::exists(fs::path(marker.string() + ".inflight")));
         a.learn("xinzeng", "新增", 1);
-        worker.join();
+        CHECK(a.service().request());
+        CHECK(waitStatus(a.service(), ErrorKind::None));
+        a.service().stop();
         setControl(context.control, "auth=basic\n");
         // Whatever the round managed to publish, the new confirmation is still here and the
         // next round sends it.
         CHECK(a.row("shangchuan", "上传").total == 1);
         CHECK(a.row("xinzeng", "新增").total == 1);
-        const Status next = a.round();
-        CHECK(next.error == ErrorKind::None);
-        CHECK(a.row("xinzeng", "新增").total == 1);
+        Device peer("B", root / "b", identity('p'), url, context.credentials);
+        CHECK(peer.round().converged);
+        CHECK(peer.row("xinzeng", "新增").total == 1);
     }
 
     // ---------------------------------------------------------------- 7. auth failures
@@ -653,11 +658,31 @@ int main(int argc, char **argv) {
         const std::vector<uint8_t> before = profileBytesOf(b);
         const std::vector<uint8_t> beforePeer = profileBytesOf(a);
         const Status status = b.round();
-        CHECK(status.error == ErrorKind::None); // one rejected peer does not fail the round
+        CHECK(status.error == ErrorKind::InvalidSnapshot);
+        CHECK(!status.converged);
         CHECK(status.peersRejected >= 1);
         CHECK(profileBytesOf(b) == before);
         CHECK(profileBytesOf(a) == beforePeer);
         setControl(context.control, "auth=basic\n");
+    }
+
+    begin("a response timeout preserves the pending upload");
+    {
+        const auto root = makeDir(context.root, "timeout");
+        const auto url = caseUrl(context.serverUrl, "timeout");
+        Device a("A", root / "a", identity('t'), url, context.credentials, 500);
+        CHECK(a.round().converged);
+        a.learn("ceshi", "测试", 1);
+        const auto before = profileBytesOf(a);
+        setControl(context.control, "auth=basic\nstall_get_ms=1800\n");
+        CHECK(a.round().error == ErrorKind::Transient);
+        CHECK(profileBytesOf(a) == before);
+        LocalState pending;
+        std::string error;
+        CHECK(a.store().load(pending, error));
+        CHECK(pending.pending.needsUpload);
+        setControl(context.control, "auth=basic\n");
+        CHECK(a.round().converged);
     }
 
     // ---------------------------------------------------------------- 10. clear scope
@@ -686,6 +711,44 @@ int main(int argc, char **argv) {
         CHECK(b.round().error == ErrorKind::None);
         CHECK(b.row("fanwei", "范围").total == 3);
         a.enable();
+        CHECK(a.round().converged);
+        CHECK(b.round().converged);
+        CHECK(b.row("fanwei", "范围").total == 3);
+        a.disable();
+        CHECK(a.clear().applied);
+        a.learn("fanwei", "范围", 1);
+        Device restarted("A", root / "a", identity('b'), url, context.credentials);
+        restarted.service().start();
+        CHECK(waitStatus(restarted.service(), ErrorKind::None));
+        restarted.service().stop();
+        CHECK(b.round().converged);
+        CHECK(b.row("fanwei", "范围").total == 4);
+    }
+
+    begin("a restarted worker keeps a clear pending after a peer GET fails");
+    {
+        const fs::path root = makeDir(context.root, "retry");
+        const auto url = caseUrl(context.serverUrl, "retry");
+        Device b("B", root / "b", identity('s'), url, context.credentials);
+        b.learn("ceshi", "测试", 2);
+        CHECK(b.round().converged);
+        {
+            Device a("A", root / "a", identity('r'), url, context.credentials);
+            CHECK(a.clear().applied);
+        }
+        Device restarted("A", root / "a", identity('r'), url, context.credentials);
+        setControl(context.control, "auth=basic\nfail_method=GET\nfail_status=503\nfail_count=2\n");
+        restarted.service().setCredentialProvider([&context] { return context.credentials; });
+        restarted.service().start();
+        CHECK(waitStatus(restarted.service(), ErrorKind::Transient));
+        LocalState pending;
+        std::string error;
+        CHECK(restarted.store().load(pending, error));
+        CHECK(pending.pending.clearPending);
+        CHECK(waitStatus(restarted.service(), ErrorKind::None));
+        restarted.service().stop();
+        CHECK(b.round().converged);
+        CHECK(b.rows() == 0);
     }
 
     // ---------------------------------------------------------------- 11. logs stay clean

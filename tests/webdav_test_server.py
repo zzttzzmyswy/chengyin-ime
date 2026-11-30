@@ -194,14 +194,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for match in re.finditer(r'(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))', value):
             fields[match.group(1).lower()] = match.group(2) if match.group(2) is not None else match.group(3)
         nonce = self.directives().get("nonce", "testnonce")
-        if fields.get("username") != user:
+        if fields.get("username") != user or fields.get("uri") != self.path:
             self.challenge("digest")
             return False
         if fields.get("nonce") != nonce:
             self.challenge("digest", stale=True)
             return False
         ha1 = self.md5(f"{user}:{DIGEST_REALM}:{password}")
-        ha2 = self.md5(f"{self.command}:{fields.get('uri', '')}")
+        ha2 = self.md5(f"{self.command}:{self.path}")
         qop = fields.get("qop")
         if qop:
             expected = self.md5(
@@ -304,6 +304,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if self.maybe_fault("GET"):
             return
+        time.sleep(float(self.directives().get("stall_get_ms", "0")) / 1000.0)
         try:
             target = self.local_path(self.path)
         except PermissionError:
