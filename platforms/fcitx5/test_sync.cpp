@@ -129,17 +129,33 @@ class Driver {
     const fcitx::InputMethodEntry entry_{"chengyin", "Chengyin", "zh_CN", "chengyin"};
 };
 
-// Whether a Secret Service provider is reachable in this session's bus. A headless CI runner
-// without gnome-keyring (or any other provider) cannot exercise the store, and this suite says
-// so instead of pretending the round trip succeeded.
-bool secretServiceReachable() {
-    auto store = std::make_shared<chengyin::sync::SecretServiceCredentialStore>();
-    if (!chengyin::sync::SecretServiceCredentialStore::available()) { return false; }
-    std::string secret;
+// Whether the Secret Service can actually hold a password in this session.
+//
+// A read is not enough to answer that. A headless runner can have a daemon that answers a lookup
+// with "nothing stored" and then refuse the write, because it has no default collection and cannot
+// prompt for one; treating that as "reachable" would turn a missing provider into failing
+// assertions rather than a skip. So the probe is a complete write/read/delete round trip on an
+// account of its own, which is exactly the capability the section below needs.
+bool secretServiceUsable(std::string &why) {
+    if (!chengyin::sync::SecretServiceCredentialStore::available()) {
+        why = "this build has no libsecret support";
+        return false;
+    }
+    chengyin::sync::SecretServiceCredentialStore store;
+    const std::string probe = "chengyin-sync-test-probe";
     std::string error;
-    const auto result = store->load("chengyin-sync-test-probe", secret, error);
-    // "Missing" means the provider answered; "Locked"/"Failed" means nobody is there.
-    return result == chengyin::sync::CredentialStore::Result::Missing;
+    std::string value = "probe";
+    if (!store.store(probe, value, error)) {
+        why = error;
+        return false;
+    }
+    std::string read;
+    const bool stored =
+        store.load(probe, read, error) == chengyin::sync::CredentialStore::Result::Stored &&
+        read == "probe";
+    if (!stored) { why = "a stored probe did not read back"; }
+    store.erase(probe, error);
+    return stored;
 }
 
 } // namespace
@@ -231,9 +247,13 @@ int main() {
 
     // ---- the credential store -------------------------------------------------------
     steps.push_back([&] {
-        if (!secretServiceReachable()) {
-            std::cout << "SKIP the Secret Service is not reachable in this session; "
-                         "credential round trips are not verified here" << std::endl;
+        std::string why;
+        if (!secretServiceUsable(why)) {
+            // Not a failure: this runner has no usable provider. The dedicated CI job starts a
+            // real keyring and requires the section below to run, so the skip is reported there
+            // rather than hidden. `why` names the libsecret code, never a secret.
+            std::cout << "SKIP the Secret Service cannot store a password in this session ("
+                      << why << "); credential round trips are not verified here" << std::endl;
             return;
         }
         auto store = std::make_shared<chengyin::sync::SecretServiceCredentialStore>();
@@ -277,7 +297,8 @@ int main() {
         // The engine's own host uses the user's real store; this suite must not write into it.
         // What is asserted here is the rule, through a host whose store is injected.
         auto store = std::make_shared<chengyin::sync::SecretServiceCredentialStore>();
-        if (!secretServiceReachable()) { return; }
+        std::string why;
+        if (!secretServiceUsable(why)) { return; }
         std::string error;
         store->store("chengyin-sync-owner", std::string("owner-secret"), error);
         const auto hostPath = directory.path + "/owner/profile.bin";

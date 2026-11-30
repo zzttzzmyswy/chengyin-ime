@@ -1371,12 +1371,14 @@ Status SyncService::round() {
     state.pending.uploadedDigest = digest;
     state.pending.hasUploadedDigest = true;
     std::string detail;
-    std::lock_guard<std::mutex> lock(localMutex_);
-    if (revision != localRevision_ || cancelling_) { return cancelled(); }
-    if (!store_->commit(state, detail)) {
-        status.error = detail == "local learning changed during sync" ? ErrorKind::Busy : ErrorKind::Storage;
-        status.summary = "cannot commit the sync result";
-        return status;
+    {
+        std::lock_guard<std::mutex> guard(localMutex_);
+        if (revision != localRevision_ || cancelling_) { return cancelled(); }
+        if (!store_->commit(state, detail)) {
+            status.error = detail == "local learning changed during sync" ? ErrorKind::Busy : ErrorKind::Storage;
+            status.summary = "cannot commit the sync result";
+            return status;
+        }
     }
 
     status.completedClear = completedClear;
@@ -1388,14 +1390,17 @@ Status SyncService::round() {
     // separately — a clear removes rows and merges none, which is exactly a round that matters and
     // would otherwise be silent. A completely unchanged round reports neither and stays silent, so
     // an idle installation does not churn its readers every cadence tick.
+    //
+    // The hook is fetched and called with no lock of this module's held -- the commit above has
+    // already released `localMutex_` -- because it is the host's callback and it may take its own
+    // locks. Calling it from inside `localMutex_` would order this module's local mutex against a
+    // host mutex that could be held in the opposite order.
     if (status.rowsMerged != 0 || completedClear) {
         std::function<void()> hook;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard<std::mutex> guard(mutex_);
             hook = mergeObserverHook_;
         }
-        // Outside every lock the transport holds: the observer is the host's, and it may take its
-        // own.
         if (hook) { hook(); }
     }
     return status;

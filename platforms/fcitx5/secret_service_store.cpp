@@ -2,6 +2,7 @@
 #include "secret_service_store.h"
 
 #include <algorithm>
+#include <string>
 
 #if defined(CHENGYIN_HAVE_LIBSECRET)
 #include <libsecret/secret.h>
@@ -42,15 +43,30 @@ CredentialStore::Result classify(const GError *error) {
     }
 }
 
-// Only libsecret's own enum is turned into text: no message, no D-Bus detail, no path.
-const char *describeSecretError(const GError *error) {
-    if (error == nullptr) { return "系统凭据库返回未知错误"; }
-    switch (error->code) {
-    case SECRET_ERROR_NO_SUCH_OBJECT: return "系统凭据库中没有该条目";
-    case SECRET_ERROR_IS_LOCKED: return "系统凭据库已锁定";
-    case SECRET_ERROR_PROTOCOL: return "系统凭据库服务未运行或无法连接";
-    default: return "系统凭据库返回错误";
+// Only libsecret's own enum is turned into text: no message, no D-Bus detail, no path. The
+// numeric code is appended because it is an enum, not content, and without it a failure reported
+// from a machine this project cannot inspect is undiagnosable.
+std::string describeSecretError(const GError *error) {
+    if (error == nullptr) {
+        // libsecret answers a call it could not perform with a success flag AND no GError when
+        // the session has no bus or no provider at all. Naming that case explicitly is what turns
+        // "code 0" into something a user or a log can act on.
+        return "系统没有可用的 Secret Service（未运行或未连接会话总线）";
     }
+    std::string text;
+    switch (error->code) {
+    case SECRET_ERROR_NO_SUCH_OBJECT: text = "系统凭据库中没有该条目"; break;
+    case SECRET_ERROR_IS_LOCKED: text = "系统凭据库已锁定"; break;
+    case SECRET_ERROR_PROTOCOL: text = "系统凭据库服务未运行或无法连接"; break;
+    case SECRET_ERROR_ALREADY_EXISTS: text = "系统凭据库中已存在同一条目"; break;
+    case SECRET_ERROR_INVALID_FILE_FORMAT: text = "系统凭据库的文件格式无效"; break;
+    case SECRET_ERROR_MISMATCHED_SCHEMA: text = "系统凭据库中的条目属性不匹配"; break;
+    case SECRET_ERROR_NO_MATCHING_ATTRIBUTE: text = "系统凭据库请求缺少必要属性"; break;
+    case SECRET_ERROR_WRONG_TYPE: text = "系统凭据库中的条目类型不符"; break;
+    default: text = "系统凭据库返回错误"; break;
+    }
+    text += "（libsecret 代码 " + std::to_string(error->code) + "）";
+    return text;
 }
 #endif
 
@@ -132,6 +148,22 @@ bool SecretServiceCredentialStore::store(const std::string &account, const std::
     }
     if (!ok) {
         error = "系统凭据库拒绝了写入";
+        return false;
+    }
+    // libsecret can answer "no error" without having stored anything -- on a session with no bus
+    // it reports success and simply does nothing. Reading the value back is the only way to tell a
+    // real write from that, and reporting success for a password that was silently dropped would
+    // leave the user with a sync that reports Auth on every round and no explanation.
+    gchar *check = secret_password_lookup_sync(schema(), nullptr, nullptr, "account",
+                                               account.c_str(), nullptr);
+    const bool landed = check != nullptr && secret == check;
+    if (check != nullptr) {
+        volatile gchar *bytes = check;
+        for (size_t i = 0; i < secret.size(); ++i) { bytes[i] = 0; }
+        secret_password_free(check);
+    }
+    if (!landed) {
+        error = "系统凭据库未保存该密码（会话没有可用的 Secret Service）";
         return false;
     }
     return true;
