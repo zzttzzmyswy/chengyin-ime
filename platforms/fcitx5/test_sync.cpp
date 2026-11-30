@@ -323,7 +323,6 @@ int main() {
         std::string why;
         if (!secretServiceUsable(why)) { return; }
         std::string error;
-        store->store("chengyin-sync-owner", std::string("owner-secret"), error);
         const auto hostPath = directory.path + "/owner/profile.bin";
         fs::create_directories(directory.path + "/owner");
         {
@@ -334,6 +333,11 @@ int main() {
             settings.serverUrl = "https://dav.invalid/dav";
             settings.enabled = true;
             check(host.applySettings(settings, error), "3.2 the owner account is configured", error);
+            // Stored through the host, so the entry is keyed on the whole relationship -- the same
+            // way the settings page and `chengyin-sync password` store it.
+            std::string ownerSecret = "owner-secret";
+            check(host.storeCredential(settings, ownerSecret, error),
+                  "3.2a its password is stored for the relationship", error);
             check(host.refreshCredential(), "3.3 its stored password is found");
             check(host.assessment().condition == chengyin::sync::Condition::Ready,
                   "3.4 a configured, credentialed host is ready");
@@ -346,7 +350,13 @@ int main() {
                   "3.6 the new account has no credential yet");
             check(!host.credentialState().ready(), "3.7 and the page says so");
         }
-        store->erase("chengyin-sync-owner", error);
+        // Remove the entry through the same relationship key, so nothing is left in the vault.
+        {
+            chengyin::sync::Host cleanup(hostPath, store);
+            std::string cleanupError;
+            cleanup.load(cleanupError);
+            cleanup.forgetCredential(cleanupError);
+        }
     });
 
     // ---- clearing learning through the adapter, with no network ---------------------
