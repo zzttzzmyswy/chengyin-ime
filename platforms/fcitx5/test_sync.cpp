@@ -600,6 +600,8 @@ int main() {
             device[i] = static_cast<uint8_t>(0x40 + i);
         }
         std::vector<uint8_t> preClear;
+        // Keep the writer alive while another process changes the files it last saw.
+        chengyin::ProfileStore liveWriter(settledProfile);
         check(buildTransaction(device, preClear), "11.1 the interrupted clear is recorded");
 
         // What the record and the file say before the store runs: the record carries the clear, the
@@ -610,13 +612,12 @@ int main() {
 
         // The user's next selection, through the real queue, before anything reads the record.
         {
-            chengyin::ProfileStore store(settledProfile);
-            check(store.available(), "11.4 the store opens");
-            check(store.enqueue(reinterpret_cast<const uint8_t *>("wu"), 2,
+            check(liveWriter.available(), "11.4 the store opens");
+            check(liveWriter.enqueue(reinterpret_cast<const uint8_t *>("wu"), 2,
                                 reinterpret_cast<const uint8_t *>("吴"), 3, 0),
                   "11.5 the post-clear confirmation is queued");
-            check(store.flush(10000), "11.6 and drains");
-            check(store.lastError().empty(), "11.7 the writer did not refuse", store.lastError());
+            check(liveWriter.flush(10000), "11.6 and drains");
+            check(liveWriter.lastError().empty(), "11.7 the writer did not refuse", liveWriter.lastError());
         }
 
         // The count, not the row count: the cleared history and the new confirmation occupy the
@@ -678,6 +679,17 @@ int main() {
         }
         check(rowCount(after) == 2, "11.15 and the second confirmation counts on top of the first",
               std::to_string(rowCount(after)));
+
+        // An explicit installation identity takes precedence over a copied record.
+        auto foreign = device;
+        ++foreign[0];
+        writeFile(separate + "/sync.device", std::string(foreign.begin(), foreign.end()));
+        check(buildTransaction(device, preClear), "11.16 restore the foreign record");
+        chengyin::ProfileStore local(settledProfile);
+        check(local.enqueue(reinterpret_cast<const uint8_t *>("wu"), 2,
+                            reinterpret_cast<const uint8_t *>("吴"), 3, 0) &&
+                  local.flush(10000) && local.lastError().empty(), "11.17 local selection saved");
+        check(rowCount(readFile(settledProfile)) == 2, "11.18 foreign clear did not reset local learning");
     });
 
     // ---- repeated default clears, and the first enable after them ------------------

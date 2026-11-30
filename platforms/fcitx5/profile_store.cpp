@@ -4,6 +4,7 @@
 // this file has to compile in builds that do not put that directory on the include path -- a host
 // writer must not need libcurl, or the common include directory, to save a keystroke.
 #include "../common/sync_record.h"
+#include "../common/posix_profile_lock.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -28,7 +29,7 @@ constexpr mode_t DirectoryMode = 0700;
 constexpr mode_t FileMode = 0600;
 // The sync transaction record is a profile plus its metadata plus a small header, so this bound is
 // the two file ceilings the transport itself uses. A record past it is not one this build wrote.
-constexpr uint64_t kMaxRecordBytes = 2 * MaxProfileBytes + 64 * 1024;
+constexpr uint64_t kMaxRecordBytes = chengyin::webdav::record::kPayloadAt + 2 * MaxProfileBytes + 64 * 1024;
 // A record's receipt fields: magic(8) version(2) reserved(2) crc(4) device(16) flags(1). Enough to
 // answer "does this record claim a pending clear?" without reading the payload behind it.
 constexpr uint64_t kRecordPrefixBytes = 8 + 2 + 2 + 4 + 16 + 1;
@@ -83,6 +84,31 @@ bool readRecordBytes(const std::string &path, uint64_t limit, std::vector<uint8_
         out.insert(out.end(), buffer.data(), buffer.data() + count);
     }
     ::close(fd);
+    return true;
+}
+
+bool recordedClearProfile(const std::string &path, const std::vector<uint8_t> &current,
+                          std::vector<uint8_t> &recovered) {
+    namespace record = chengyin::webdav::record;
+    const auto queue = path + ".sync.pending";
+    std::vector<uint8_t> bytes;
+    if (!readRecordBytes(queue, kMaxRecordBytes, bytes, true) ||
+        !record::prefixClaimsClearPending(bytes)) { return false; }
+    record::Record transaction;
+    if (!readRecordBytes(queue, kMaxRecordBytes, bytes) || !record::parse(bytes, transaction) ||
+        !transaction.clearPending() || !record::clockBelowMark(current, transaction.sync)) {
+        return false;
+    }
+    // Legacy directories can lack an installation identity. When present, it
+    // selects the only installation whose pending clear this writer can apply.
+    const auto identity = std::filesystem::path(path).parent_path() / "sync.device";
+    struct stat info {};
+    if (::lstat(identity.c_str(), &info) == 0) {
+        if (!readRecordBytes(identity.string(), transaction.device.size(), bytes) ||
+            bytes.size() != transaction.device.size() ||
+            !std::equal(bytes.begin(), bytes.end(), transaction.device.begin())) { return false; }
+    } else if (errno != ENOENT) { return false; }
+    recovered = std::move(transaction.profile);
     return true;
 }
 } // namespace
@@ -526,122 +552,25 @@ void ProfileStore::publish(const std::vector<uint8_t> &bytes) {
     shared_->changed.notify_all();
 }
 
-void ProfileStore::settleRecordedTransaction() {
-    // A publish the sync layer recorded but did not finish has to be settled *before* this store
-    // reads a baseline from the profile file.
-    //
-    // `FileStore::commit` writes the transaction record before the profile, so a clear interrupted
-    // between those renames leaves the record describing the empty post-clear profile while the
-    // file still holds the pre-clear one. Reading that file first makes the pre-clear archive this
-    // store's baseline, and the batch's confirmation is then recorded on top of the very rows the
-    // clear removed -- yielding a profile whose clock has moved past the record's clear mark while
-    // its rows are the cleared ones. No later reader can tell that apart from an ordinary
-    // post-clear confirmation, because learning legitimately raises the clock; the clear boundary
-    // and the new confirmation end up describing different histories, and the pair merges to the
-    // pre-clear total plus one on both devices.
-    //
-    // The transaction record itself says whether that happened: it carries the profile it
-    // committed, and its metadata carries the clear mark that profile was published under. A
-    // profile file whose clock is still below that mark provably predates the clear, so the record's
-    // profile is what the user actually has. Publishing it here is the same repair
-    // `FileStore::load` performs on a committing open, done through this store's own atomic replace
-    // so the writer's baseline and the file never disagree.
-    //
-    // Nothing is written in the ordinary case: the record is absent, carries no payload, records no
-    // pending clear, or describes a profile that has since been learned on.
-    if (!shared_) { return; }
-    // Cheap filter first: only a record that *records a pending clear* can describe a profile this
-    // store must not start from. The read below is one header, so the ordinary path -- no record, or
-    // a record from an ordinary upload -- costs 32 bytes and never touches the payload.
-    std::vector<uint8_t> prefix;
-    if (!readRecordBytes(path_ + ".sync.pending", kMaxRecordBytes, prefix, true)) { return; }
-    if (!chengyin::webdav::record::prefixClaimsClearPending(prefix)) { return; }
-    std::vector<uint8_t> raw;
-    if (!readRecordBytes(path_ + ".sync.pending", kMaxRecordBytes, raw)) { return; }
-    chengyin::webdav::record::Record transaction;
-    if (!chengyin::webdav::record::parse(raw, transaction)) { return; }
-    std::vector<uint8_t> committed;
-    const auto current = read(path_, false);
-    if (current.state != FileState::Absent && current.state != FileState::Ready) { return; }
-    if (!chengyin::webdav::record::staleProfile(current.bytes, transaction, committed)) { return; }
-    ChengyinProfile *validated =
-        chengyin_profile_new(committed.empty() ? nullptr : committed.data(), committed.size());
-    if (validated == nullptr) { return; }
-    chengyin_profile_free(validated);
-    std::string error;
-    SaveOutcome outcome;
-    {
-        std::lock_guard<std::mutex> ioLock(shared_->io);
-        uint64_t generation = 0;
-        {
-            std::lock_guard<std::mutex> lock(shared_->state);
-            generation = shared_->generation;
-            shared_->saving = true;
-        }
-        outcome = save(committed, generation, error);
-        {
-            std::lock_guard<std::mutex> lock(shared_->state);
-            shared_->saving = false;
-        }
-    }
-    if (outcome != SaveOutcome::Saved) { return; }
-    // The file now holds the committed profile, so this store's master and baseline have to move
-    // with it; the batch collected next is applied on top of the recovered history, which is what
-    // keeps the user's confirmation instead of dropping it.
-    ChengyinProfile *replacement =
-        chengyin_profile_new(committed.empty() ? nullptr : committed.data(), committed.size());
-    if (replacement == nullptr) { return; }
-    {
-        std::lock_guard<std::mutex> ioLock(shared_->io);
-        std::lock_guard<std::mutex> lock(shared_->state);
-        chengyin_profile_free(shared_->profile);
-        shared_->profile = replacement;
-        shared_->disk = {FileState::Ready, committed};
-    }
-    adopted_ = committed;
-    shared_->changed.notify_all();
-}
-
+// Called under the writer's I/O lock. The disk snapshot is the compare-and-replace
+// baseline; a pending clear can supply a different starting profile for the batch.
 void ProfileStore::refreshFromDisk() {
-    // Called by the worker with no lock held, before a batch is applied. A file that
-    // is unchanged costs one bounded read; one that moved is adopted exactly as
-    // `adoptExternal` describes, because the writer's own file being advanced by the
-    // sync layer is the only way this can happen (`reload()` handles a request file,
-    // and an edit behind the writer's back is still caught by `save()`).
-    if (!shared_) { return; }
-    settleRecordedTransaction();
-    const auto current = read(path_, false);
-    {
-        std::lock_guard<std::mutex> lock(shared_->state);
-        if (current.state == shared_->disk.state && current.bytes == shared_->disk.bytes) {
-            return;
-        }
-    }
-    if (current.state != FileState::Ready) {
-        // A file that vanished or became unreadable is the user's doing, not the sync
-        // layer's; leave it to `reload()`/`save()` to report and refuse.
+    auto current = read(path_, false);
+    if (current.state != FileState::Ready && current.state != FileState::Absent) { return; }
+
+    std::vector<uint8_t> recovered;
+    const bool useRecord = recordedClearProfile(path_, current.bytes, recovered);
+    if (!useRecord && (current.state != FileState::Ready ||
+                       (current.state == shared_->disk.state && current.bytes == shared_->disk.bytes))) {
         return;
     }
-    ChengyinProfile *replacement =
-        chengyin_profile_new(current.bytes.empty() ? nullptr : current.bytes.data(),
-                             current.bytes.size());
-    if (replacement == nullptr) { return; }
-    std::lock_guard<std::mutex> ioLock(shared_->io);
-    {
-        std::lock_guard<std::mutex> lock(shared_->state);
-        // `save()` holds `io` while it publishes and updates `disk`, so re-check under
-        // the lock the serialization uses: a batch that just completed has already
-        // moved the baseline and this read is simply older.
-        if (current.state == shared_->disk.state && current.bytes == shared_->disk.bytes) {
-            chengyin_profile_free(replacement);
-            return;
-        }
-    }
+    const auto &base = useRecord ? recovered : current.bytes;
+    ChengyinProfile *replacement = chengyin_profile_new(base.empty() ? nullptr : base.data(), base.size());
+    if (!replacement) { return; }
     chengyin_profile_free(shared_->profile);
     shared_->profile = replacement;
-    shared_->disk = current;
-    adopted_ = current.bytes;
-    shared_->changed.notify_all();
+    adopted_ = base;
+    shared_->disk = std::move(current);
 }
 
 void ProfileStore::run() {
@@ -666,7 +595,18 @@ void ProfileStore::run() {
         // session. Rebasing on the bytes actually on disk keeps the guard's purpose
         // (never overwrite an edit this store did not make) while making this store's
         // own next write possible.
-        refreshFromDisk();
+        // A sync reader can also recover this clear. Keep both writers on the
+        // same transaction from baseline selection through the final rename.
+        PosixProfileLock transaction;
+        if (!transaction.acquire(path_ + ".sync.lock", false)) {
+            std::lock_guard<std::mutex> guard(shared->state);
+            shared->stats.dropped += shared->queue.size();
+            ++shared->stats.exhausted;
+            shared->queue.clear();
+            shared->lastError = "无法锁定同步中的学习档案";
+            shared->changed.notify_all();
+            continue;
+        }
         std::vector<uint8_t> bytes;
         SaveOutcome outcome = SaveOutcome::Superseded;
         std::string error;
@@ -684,6 +624,7 @@ void ProfileStore::run() {
                 generation = shared->generation;
                 shared->saving = true;
             }
+            refreshFromDisk();
             for (const auto &event : batch) {
                 chengyin_profile_record_selection(shared->profile, event.key.data(), event.keySize,
                                                   event.text.data(), event.textSize, event.flags);

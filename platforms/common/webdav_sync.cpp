@@ -33,7 +33,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
-#include <sys/file.h>
+#include "posix_profile_lock.h"
 #include <unistd.h>
 #endif
 
@@ -141,19 +141,8 @@ void sealQueue(std::vector<uint8_t> &pending) {
 
 // The profile/metadata questions a recovery decision needs live in `sync_record.h`, next to the
 // format they read, because the host's writer asks the same ones without linking this transport.
-using record::clearMark;
-using record::profileClock;
 using record::read16;
 using record::read32;
-
-// A profile cannot be published under this metadata: an envelope must satisfy
-// `cleared_at <= clock`, and this pair violates it. Only a profile that predates the clear its own
-// record describes looks like this -- the clear raised both the mark and the clock, and the
-// profile the interrupted publish left behind carries the older clock.
-bool profileClockBelow(const std::vector<uint8_t> &profile, const std::vector<uint8_t> &metadata) {
-    const uint32_t mark = clearMark(metadata);
-    return mark != 0 && profileClock(profile) < mark;
-}
 
 // One file, replaced atomically: temp in the same directory, flushed, renamed, and (on POSIX)
 // the directory flushed so the rename itself survives a power cut.
@@ -260,8 +249,7 @@ class StoreLock {
         if (handle_ != INVALID_HANDLE_VALUE &&
             LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &offset)) { return true; }
 #else
-        fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-        if (fd_ >= 0 && ::flock(fd_, LOCK_EX) == 0) { return true; }
+        if (lock_.acquire(path, true)) { return true; }
 #endif
         error = "cannot lock the local state";
         return false;
@@ -269,15 +257,13 @@ class StoreLock {
     ~StoreLock() {
 #ifdef _WIN32
         if (handle_ != INVALID_HANDLE_VALUE) { CloseHandle(handle_); }
-#else
-        if (fd_ >= 0) { ::close(fd_); }
 #endif
     }
   private:
 #ifdef _WIN32
     HANDLE handle_ = INVALID_HANDLE_VALUE;
 #else
-    int fd_ = -1;
+    PosixProfileLock lock_;
 #endif
 };
 
@@ -753,7 +739,7 @@ bool FileStore::load(LocalState &state, std::string &error, Opening opening) {
         // pre-clear profile behind, and keeping it would resurrect the very rows the clear removed
         // the moment this device next uploads.
         if (mayWrite && hasPayload && !profileDescribed &&
-            profileClockBelow(state.profile, committedSync)) {
+            record::clockBelowMark(state.profile, committedSync)) {
             const auto begin = pending.begin() + static_cast<std::ptrdiff_t>(payloadAt);
             std::vector<uint8_t> committedProfile(begin, split);
             if (!replaceFile(profilePath_, committedProfile.data(), committedProfile.size(),

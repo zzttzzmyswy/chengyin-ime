@@ -157,38 +157,11 @@ inline bool prefixClaimsClearPending(const std::vector<uint8_t> &prefix) {
     return (prefix[kPendingHeader + 16] & kFlagClearPending) != 0;
 }
 
-// Whether a profile can be published under this metadata. An envelope must satisfy
-// `cleared_at <= clock`, so a profile whose clock has fallen *below* the mark cannot be the history
-// the transaction describes: the clear that set the mark also raised this profile's clock.
-//
-// Strictly below, not at-or-below. A profile that has been learned on since the transaction sits at
-// or above the mark and must be left alone -- and a profile learned on *after an interrupted clear*
-// can land exactly on the mark, which this test therefore cannot catch. That case is prevented by
-// settling the record before the host reads its baseline (see `staleProfile` below), not by widening
-// this test: widening it would discard the very learning it is meant to keep.
+// The metadata of a registered clear sets the minimum publishable event clock.
 inline bool clockBelowMark(const std::vector<uint8_t> &profile,
                            const std::vector<uint8_t> &metadata) {
     const uint32_t mark = clearMark(metadata);
     return mark != 0 && profileClock(profile) < mark;
-}
-
-// Whether the profile a caller is about to use is provably the one the recorded transaction did not
-// finish publishing, and what to use instead.
-//
-// True only when all of the following hold, each of which the format guarantees rather than infers:
-//  * the record carries a payload, so it names a complete committed profile;
-//  * it also records a pending clear, so its metadata carries the clear mark that dates the publish;
-//  * the profile on disk carries no clear mark of its own yet (its clock is below the record's), so
-//    it predates the clear instead of postdating it.
-//
-// `committed` receives the record's profile. Nothing here writes; the caller publishes it through
-// whatever atomic replace it already owns.
-inline bool staleProfile(const std::vector<uint8_t> &onDisk, const Record &record,
-                         std::vector<uint8_t> &committed) {
-    if (!record.hasPayload || !record.clearPending()) { return false; }
-    if (!clockBelowMark(onDisk, record.sync)) { return false; }
-    committed = record.profile;
-    return true;
 }
 
 } // namespace record
