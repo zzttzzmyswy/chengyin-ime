@@ -358,8 +358,12 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
             // the ordinary learning revision channel, so several applications share one merged
             // profile without several pollers or several folds of the same peer.
             {
+                // Sync is a second home for learning, so it is only relevant where learning is on:
+                // an installation that has switched learning off gets no worker, no lock and no
+                // files, which is also what keeps this from appearing in a profile directory that
+                // deliberately has nothing in it.
                 const auto path = userFile(L"learning.profile");
-                if (!path.empty()) {
+                if (!path.empty() && preferences_.learning) {
                     try {
                         auto store = std::make_shared<chengyin::sync::CredentialManagerStore>();
                         // `path` is a wide path; the host takes UTF-8, the same encoding the rest

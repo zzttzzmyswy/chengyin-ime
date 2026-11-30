@@ -302,8 +302,19 @@ def main() -> None:
                 revision = update_released_client(installed, profile, args.published_dictionary, protected)
             type_with_installed_profile(build / "Release/windows_installed_host_test.exe", installed / "chengyin_tsf.dll",
                                         revision, args.check_compounds and not args.published_dictionary)
-            if set(profile.iterdir()) != set(protected) or any(hashlib.sha256(p.read_bytes()).hexdigest() != h for p, h in protected.items()):
-                raise RuntimeError("the released client changed a protected fixture or produced an unexpected file")
+            # `preferences.ini` is Learning=0 in this fixture, so a client that writes nothing
+            # leaves the directory exactly as it was seeded. Any additional path -- a profile, a
+            # sync settings file, an identity, a lock -- is a client that wrote where it was told
+            # not to, and the diff is reported rather than only "something is wrong".
+            expected = {path: digest for path, digest in protected.items()}
+            actual = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in profile.iterdir() if path.is_file()}
+            changed = sorted(str(p.relative_to(profile)) for p, h in expected.items() if actual.get(p) != h)
+            extra = sorted(str(p.relative_to(profile)) for p in set(actual) - set(expected))
+            missing = sorted(str(p.relative_to(profile)) for p in set(expected) - set(actual))
+            if changed or extra or missing or any(not p.is_file() for p in profile.iterdir()):
+                raise RuntimeError(
+                    "the released client changed a protected fixture or produced an unexpected file: "
+                    f"changed={changed} extra={extra} missing={missing}")
             if args.published_dictionary:
                 run(probe, "--verify-files", installed, installed / "SHA256SUMS.txt")
         finally:

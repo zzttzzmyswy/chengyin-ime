@@ -321,7 +321,11 @@ void Settings::ensureSyncHost() {
     // profile the same way the input method does: advancing the configuration generation is what
     // every running application's watcher polls, so a sync started from here reaches them too.
     syncHost_->setMergeObserver([] { notifyConfiguration(); });
-    syncHost_->start();
+    // The sync worker only runs where learning does: with the learning switch off there is nothing
+    // for it to merge, and an installation that deliberately records nothing must not have a
+    // background writer either. Storing a credential or pressing "立即同步" still works, so a user
+    // can set sync up before turning learning on.
+    if (syncHost_->settings().enabled && draft_.learning) { syncHost_->start(); }
     const auto &settings = syncHost_->settings();
     syncDraft_ = settings;
     syncServer_ = widenUtf8(settings.serverUrl);
@@ -1282,6 +1286,13 @@ void Settings::command(int id, int event) {
             if (syncHost_) {
                 readSyncFields();
                 applySyncSettings();
+                // Learning is the switch that decides whether a sync worker may run at all, and a
+                // save can move it in either direction.
+                if (draft_.learning) {
+                    syncHost_->start();
+                } else {
+                    syncHost_->stop();
+                }
             }
             notify(L"设置已应用；候选外观立即同步，词库与纠错从下一段输入生效。");
         } else
