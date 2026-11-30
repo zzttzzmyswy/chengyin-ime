@@ -55,6 +55,7 @@ std::vector<uint8_t> readAll(const std::string &path) {
     return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
+
 struct NoTransport final : HttpTransport {
     HttpResponse perform(const HttpRequest &) override {
         HttpResponse response;
@@ -503,6 +504,10 @@ int main(int argc, char **argv) {
         after.pending.uploadedDigest = sha256(after.profile);
         CHECK(store.commit(after, error));
         const auto newQueue = readAll(store.pendingPath());
+        // `commit` writes record, metadata, then profile. A boundary is the state left when the
+        // process stops after each write, and the invariant across all of them is: the record is
+        // authoritative for the to-do flags, the metadata is materialized from it, and the profile is
+        // never written by a reader.
         for (unsigned stage = 0; stage <= 3; ++stage) {
             const auto cut = directory / std::to_string(stage);
             fs::create_directories(cut);
@@ -512,14 +517,23 @@ int main(int argc, char **argv) {
             CHECK(writeAll(restarted.profilePath(), stage >= 3 ? after.profile : before.profile));
             LocalState result;
             CHECK(restarted.load(result, error));
-            const auto &expected = stage == 0 ? before : after;
-            CHECK(result.profile == expected.profile);
-            CHECK(result.sync == expected.sync);
-            CHECK(result.pending == expected.pending);
-            CHECK(readAll(restarted.profilePath()) == expected.profile);
+            // The record decides the flags from the moment it lands.
+            const auto &expectedPending = stage >= 1 ? after : before;
+            CHECK(result.pending == expectedPending.pending);
+            // The metadata is materialized from the record on a committing open.
+            CHECK(result.sync == (stage >= 1 ? after.sync : before.sync));
+            CHECK(readAll(restarted.syncPath()) == result.sync);
+            // The profile is left to whoever wrote it: a reader never restores it.
+            CHECK(result.profile == (stage >= 3 ? after.profile : before.profile));
+            CHECK(readAll(restarted.profilePath()) == result.profile);
+            // A profile the record does not describe still means "upload it".
+            if (stage < 3) { CHECK(result.pending.needsUpload); }
         }
 
-        // Force each real temporary write to fail, then reopen without the obstruction.
+        // Force each real temporary write to fail, then reopen without the obstruction. `commit`
+        // writes record, metadata, profile. A failure on the record is reported and changes nothing;
+        // a failure on either payload file is reported too, and the record -- already published --
+        // keeps the to-do flags, so a pending clear is never lost with the unwritten payload.
         for (unsigned stage = 0; stage < 3; ++stage) {
             const auto cut = directory / ("failure-" + std::to_string(stage));
             fs::create_directories(cut);
@@ -540,10 +554,21 @@ int main(int argc, char **argv) {
             FileStore reopened(writer.profilePath());
             LocalState recovered;
             CHECK(reopened.load(recovered, error));
-            const auto &expected = stage == 0 ? before : after;
-            CHECK(recovered.profile == expected.profile);
-            CHECK(recovered.sync == expected.sync);
-            CHECK(recovered.pending == expected.pending);
+            if (stage == 0) {
+                // Nothing landed: the previous state is intact, flags included.
+                CHECK(recovered.profile == before.profile);
+                CHECK(recovered.pending == before.pending);
+            } else {
+                // The record landed, so its to-do flags are the truth. This is the third review's
+                // case: the clear's obligation survives a failure on the writes after it.
+                CHECK(recovered.pending == after.pending);
+                CHECK(recovered.pending.clearPending);
+                // The metadata is materialized from the record; the profile is left alone.
+                CHECK(recovered.sync == after.sync);
+                CHECK(readAll(reopened.syncPath()) == after.sync);
+                CHECK(recovered.profile == (stage == 3 ? after.profile : before.profile));
+            }
+            CHECK(recovered.profileRevision == sha256(recovered.profile));
         }
 
         fs::remove_all(directory);

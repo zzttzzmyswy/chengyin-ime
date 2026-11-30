@@ -275,6 +275,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except FileNotFoundError:
             self.reply(409)
             return
+        except FileExistsError:
+            # A top-level collection is created by the line above for a client whose URL root has no
+            # path prefix, so the request that then names it finds it already present. RFC 4918 says
+            # that is 405, the same answer the earlier check gives; before this it escaped as an
+            # uncaught exception and killed the request.
+            self.reply(405)
+            return
         self.reply(201)
 
     def do_PUT(self) -> None:  # noqa: N802

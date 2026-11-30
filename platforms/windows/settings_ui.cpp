@@ -410,16 +410,30 @@ void Settings::buildSyncPage(int &y, const PageHelpers &page) {
     page.paragraph(widenUtf8(credentials.headline()).c_str());
     page.paragraph((std::wstring(L"当前状态：") + conditionText(assessment.condition) +
                (assessment.headline.empty() ? L"" : L"。") + widenUtf8(assessment.headline)).c_str());
-    webdav::Status status;
-    if (host->lastStatus(status)) {
+    // The last round is the profile's, not this process's: the TSF service usually owns the worker
+    // while this window asks, so the answer comes from the record that owner leaves beside the
+    // profile. Without that, a configured and working installation would read "no round yet" here
+    // for as long as the input method was the one syncing.
+    const auto state = host->syncState();
+    if (state.configured && state.ran) {
         std::wstring line = L"上一轮：";
-        line += widenUtf8(webdav::errorName(status.error));
-        line += status.converged ? L"，已收敛" : L"，未收敛";
-        line += L"；上传" + std::wstring(status.uploaded ? L"完成" : L"未完成");
-        line += L"；对端 " + std::to_wstring(status.peersMerged) + L"/" + std::to_wstring(status.peersListed);
-        line += L" 合并，变更 " + std::to_wstring(status.rowsMerged) + L" 行";
-        if (status.completedClear) line += L"；同步清除已补齐";
+        line += widenUtf8(state.round.error);
+        line += state.round.converged ? L"，已收敛" : L"，未收敛";
+        line += L"；上传" + std::wstring(state.round.uploaded ? L"完成" : L"未完成");
+        line += L"；对端 " + std::to_wstring(state.round.peersMerged) + L"/" +
+                std::to_wstring(state.round.peersListed);
+        line += L" 合并，变更 " + std::to_wstring(state.round.rowsMerged) + L" 行";
+        if (state.round.completedClear) line += L"；同步清除已补齐";
         page.paragraph(line.c_str());
+        if (state.pendingClear) {
+            page.paragraph(L"本轮结果：清除待续传（重连后补齐该同步档案已同步的记录）。");
+        } else if (state.pendingUpload && state.offline) {
+            page.paragraph(L"本轮结果：断网待传（本机学习照常，重连后自动补传）。");
+        } else if (!state.pendingUpload && state.synced) {
+            page.paragraph(L"本轮结果：已同步。");
+        }
+    } else if (state.configured && state.enabled) {
+        page.paragraph(L"上一轮：已启用，尚未运行。");
     }
     if (!syncMessage_.empty()) page.paragraph(syncMessage_.c_str());
     page.end();

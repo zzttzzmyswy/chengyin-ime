@@ -84,6 +84,32 @@ struct CredentialState {
     std::string headline() const;
 };
 
+// What the last round of THIS sync relationship did, wherever it ran.
+//
+// A desktop sync has no single process that always knows the answer: the TSF service owner runs the
+// rounds while the settings program asks, and on Fcitx the plugin runs them while `chengyin-sync
+// state` asks from a terminal. The owning process therefore writes each finished round down beside
+// the profile, and every process reports from that record plus the persisted queue. The result is
+// one answer, not "another process has it".
+struct SyncState {
+    // No account is configured, or sync is switched off: nothing is owed and nothing has run.
+    bool configured = false;
+    bool enabled = false;
+    // Whether a round has ever been recorded for this relationship.
+    bool ran = false;
+    // A round is running (or queued) in THIS process.
+    bool runningHere = false;
+    // The persisted queue still owes an upload or a clear.
+    bool pendingUpload = false;
+    bool pendingClear = false;
+    // The last recorded round found the server unreachable.
+    bool offline = false;
+    // The last recorded round finished and nothing is owed.
+    bool synced = false;
+    // The recorded round, when there is one; counters and a fixed word only.
+    webdav::RoundRecord round;
+};
+
 // One host per process. The constructor performs no I/O; `load()` is what reads the files.
 class Host {
   public:
@@ -114,8 +140,12 @@ class Host {
     const Settings &settings() const { return settings_; }
     // Drives the settings page. Reads only in-memory state: no network, no credential store.
     Assessment assessment() const;
-    // The newest round's outcome; false when no round has finished in this process.
+    // The newest round's outcome in THIS process; false when this process has not run one.
     bool lastStatus(webdav::Status &out) const;
+    // The profile's last round, whoever ran it: this process's own result when it has one, else
+    // the record the owner wrote beside the profile. This is what a status command reports, so a
+    // command line and the settings page cannot disagree about what happened.
+    SyncState syncState();
     // The last credential store answer, refreshed by `refreshCredential()`.
     CredentialState credentialState() const;
 
@@ -157,6 +187,11 @@ class Host {
 
     // Empties this copy's learning and, with sync on, queues the same clear for the synced
     // history of this scope. Bounded local work only: no request happens here.
+    //
+    // A clear works on an installation that never configured sync, and repeated clears keep
+    // working. The identity it commits under is this installation's persisted one, created on the
+    // first commit for the active scope -- so a later configure finds the same identity instead of
+    // minting a second one and rejecting the file the clear wrote as another device's.
     webdav::ClearOutcome clearLearning(std::string &error);
 
     // Called on the worker after a round that changed this device's learning — rows merged from a
@@ -177,6 +212,21 @@ class Host {
     void reconfigure();
     // Parks the outgoing scope's files and restores the incoming one's.
     void adoptScope();
+    // The identity a local commit uses: the in-memory one when this host already has it, otherwise
+    // one read from -- or created in -- the identity file. A clear runs without `load()`, so it
+    // reaches this too. False with fixed-text `error` when the file exists but is not a usable
+    // identity, which is reported rather than replaced.
+    bool commitIdentity(std::array<uint8_t, kDeviceBytes> &out, std::string &error);
+    // The identity the active scope's transaction records, read without committing anything. This is
+    // what lets an installation upgraded from a candidate that wrote no identity file adopt the one
+    // its own queue already names, instead of minting a second identity that queue would be refused
+    // under. `present` false means the scope has never committed (or wrote no identity at all).
+    bool readRecordedIdentity(std::array<uint8_t, kDeviceBytes> &out, bool &present,
+                              std::string &error);
+    // Where the owner publishes each finished round for the other processes to read.
+    std::string roundRecordPath() const { return profilePath_ + ".sync.round"; }
+    // Reads the persisted queue under the active scope's identity, for `syncState`.
+    webdav::RoundSummary roundSummary();
     // Reads one secret for the configured relationship. Never retained. `outcome` receives the
     // store's own classification, so "nothing saved" and "the keyring is locked" stay distinct.
     webdav::Credentials readCredential(CredentialStore::Result *outcome = nullptr);
@@ -188,6 +238,10 @@ class Host {
     std::string caBundle_;
     Settings settings_;
     std::array<uint8_t, kDeviceBytes> device_{};
+    // Whether `device_` holds a usable identity. An installation that never enabled sync has no
+    // identity file; `clearLearning` creates one, and this is what makes the second call reuse it
+    // instead of creating another.
+    bool identityLoaded_ = false;
     std::string settingsPath_;
     std::string devicePath_;
     std::string syncPath_;
