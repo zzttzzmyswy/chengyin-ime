@@ -52,6 +52,35 @@ jobs:
           cl /nologo /utf-8 /W4 /WX /Iinclude tests\ffi_smoke.c target\release\chengyin_ime.dll.lib /Fe:target\release\ffi-smoke.exe
           if errorlevel 1 exit /b 1
           target\release\ffi-smoke.exe
+  # The desktop WebDAV transport (stage 2, MYS-3164): the shared module builds here, the
+  # network-free unit test runs, and the two-device exchange runs against an isolated HTTPS
+  # WebDAV server on the loopback interface with a throwaway certificate.
+  webdav-transport:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev openssl
+      - run: cargo build --release -p chengyin-ffi --locked
+      - name: Build and run the network-free store and validation suite
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror -Iinclude -Iplatforms/common \
+            tests/webdav_sync_unit.cpp \
+            platforms/common/webdav_sync.cpp \
+            platforms/common/webdav_crypto.cpp \
+            platforms/common/webdav_curl.cpp \
+            -Ltarget/release -lchengyin_ime -lcurl -Wl,-rpath,"$PWD/target/release" \
+            -pthread -o target/webdav-sync-test
+          target/webdav-sync-test
+      - name: Two devices through an isolated HTTPS WebDAV server
+        run: bash tests/webdav_sync_e2e.sh
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: webdav-transport-diagnostics
+          path: |
+            /tmp/chengyin-webdav.*/**
+          if-no-files-found: ignore
   portable-core:
     runs-on: ubuntu-24.04
     steps:
@@ -78,6 +107,8 @@ jobs:
         id: build_windows
         shell: powershell
         run: ./platforms/windows/Build.ps1
+      - name: Verify WinHTTP system trust on loopback
+        run: python tests/webdav_winhttp_tls.py build/windows-msvc/Release/windows_webdav_sync_test.exe
       - name: Install, upgrade, rollback and uninstall in this isolated runner
         if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
         shell: powershell
@@ -108,7 +139,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: >-
           sudo apt-get update && sudo apt-get install -y
-          fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev dbus
+          fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev libcurl4-openssl-dev dbus
           extra-cmake-modules cmake ninja-build dpkg-dev fakeroot python3
           xvfb xauth openbox xdotool python3-gi gir1.2-gtk-3.0 python3-pyqt5
           fcitx5-frontend-gtk3 fcitx5-frontend-qt5 weston qtwayland5

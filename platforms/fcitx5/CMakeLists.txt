@@ -187,6 +187,36 @@ if(BUILD_TESTING)
   add_test(NAME fcitx5-punctuation-parity COMMAND chengyin-punctuation-parity-test)
   set_tests_properties(fcitx5-punctuation-parity PROPERTIES TIMEOUT 15)
 
+  # The desktop sync transport's network-free half (stage 2, MYS-3164). It needs no Fcitx, no
+  # lexicon, no temporary profile and no WebDAV server: hash test vectors, URL and directory
+  # validation, and the local store's crash-recovery rules. libcurl is required for the Linux
+  # transport, so a machine without it skips this target instead of failing the configure.
+  pkg_check_modules(CHENGYIN_CURL QUIET IMPORTED_TARGET libcurl)
+  if(TARGET PkgConfig::CHENGYIN_CURL)
+    add_executable(chengyin-webdav-sync-test
+      "${CHENGYIN_ROOT}/tests/webdav_sync_unit.cpp"
+      "${CHENGYIN_COMMON_DIR}/webdav_sync.cpp"
+      "${CHENGYIN_COMMON_DIR}/webdav_crypto.cpp"
+      "${CHENGYIN_COMMON_DIR}/webdav_curl.cpp")
+    target_include_directories(chengyin-webdav-sync-test PRIVATE
+      "${CHENGYIN_COMMON_DIR}" "${CHENGYIN_ROOT}/include")
+    target_compile_features(chengyin-webdav-sync-test PRIVATE cxx_std_17)
+    target_link_libraries(chengyin-webdav-sync-test PRIVATE
+      "${CHENGYIN_RUST_LIBRARY}" PkgConfig::CHENGYIN_CURL Threads::Threads ${CMAKE_DL_LIBS} m)
+    target_compile_options(chengyin-webdav-sync-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    add_test(NAME fcitx5-webdav-sync COMMAND chengyin-webdav-sync-test)
+    set_tests_properties(fcitx5-webdav-sync PROPERTIES TIMEOUT 60)
+    # The real two-device exchange over an isolated HTTPS server. It starts its own loopback
+    # server with a throwaway certificate, so it is a local integration test, not a unit test;
+    # it skips (77) when python3, openssl or the curl tooling are absent.
+    add_test(NAME fcitx5-webdav-e2e
+      COMMAND "${CHENGYIN_ROOT}/tests/webdav_sync_e2e.sh")
+    set_tests_properties(fcitx5-webdav-e2e PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 600)
+  else()
+    message(STATUS "libcurl not found; skipping the desktop WebDAV sync tests")
+  endif()
+
   add_executable(chengyin-reload-test test_dictionary_reload.cpp)
   target_link_libraries(chengyin-reload-test PRIVATE chengyin-engine)
   target_compile_options(chengyin-reload-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)

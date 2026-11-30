@@ -882,6 +882,43 @@ fn replaying_a_clear_and_a_late_snapshot_neither_restore_nor_erase() {
     );
 }
 
+#[test]
+fn a_local_reset_keeps_the_previous_clear_boundary_across_restart() {
+    let mut a = Device::new(id(A));
+    let mut b = Device::new(id(B));
+    a.exchange(&mut b);
+    learn(&mut b.profile, "shi", "是", 2);
+    a.merge(&b.export()).unwrap();
+    a.state.clear(&mut a.profile);
+    let clear = a.export();
+    assert!(!clear.cleared.is_empty());
+    learn(&mut a.profile, "nihao", "你好", 1);
+
+    let saved = (a.binary(), a.state.encode());
+    for invalid in [A, B, [0; 16]] {
+        assert_eq!(
+            a.state.reset_local_source(&mut a.profile, id(invalid)),
+            Err(SyncError::Invalid)
+        );
+        assert_eq!((a.binary(), a.state.encode()), saved);
+    }
+
+    a.state.reset_local_source(&mut a.profile, id(C)).unwrap();
+    a.state = SyncState::decode(&a.state.encode()).unwrap();
+    let reset = SyncExport::decode(&a.export().encode()).unwrap();
+    assert_eq!(reset.device, id(C));
+    assert_eq!((reset.clock, reset.cleared_at), (0, 0));
+    assert!(reset.rows.is_empty());
+    assert_eq!(reset.generation, clear.generation);
+    assert_eq!(reset.cleared, clear.cleared);
+    b.merge(&reset).unwrap();
+    assert_eq!(b.count("shi", "是"), 0);
+    learn(&mut b.profile, "shi", "是", 1);
+    b.merge(&reset).unwrap();
+    assert_eq!(b.count("shi", "是"), 1);
+    assert_eq!(b.count("nihao", "你好"), 0);
+}
+
 /// A clear must not erase learning the other device has not uploaded. That independent
 /// confirmation belongs to the other device's own work, not to the content being cleared.
 #[test]

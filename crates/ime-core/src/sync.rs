@@ -858,6 +858,27 @@ impl SyncState {
         Ok(0)
     }
 
+    /// Start a new local learning history without issuing a replicated clear. The old
+    /// source's published confirmations remain on the server. Carry its replicated
+    /// boundaries, but give the new profile and its local clear mark a fresh clock.
+    pub fn reset_local_source(
+        &mut self,
+        profile: &mut Profile,
+        device: DeviceId,
+    ) -> Result<(), SyncError> {
+        if !device.is_usable() || device == self.device || self.peers.contains(&device) {
+            return Err(SyncError::Invalid);
+        }
+        let mut next = Self::new(device);
+        next.peers.insert(self.device);
+        next.generation = self.generation;
+        next.cleared_ids = std::mem::take(&mut self.cleared_ids);
+        next.covered = std::mem::take(&mut self.covered);
+        *profile = Profile::default();
+        *self = next;
+        Ok(())
+    }
+
     /// Record the "clear learning" the hosts already offer.
     ///
     /// Empties the profile in place and moves every boundary it knows, because the counts it

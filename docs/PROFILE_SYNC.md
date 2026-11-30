@@ -166,7 +166,7 @@ count = base + Σ_device (lifetime[device] - covered[device])
 
 ### 桌面端经 C ABI 的同一套操作
 
-核心的三个入口在 ABI v1 里各有一个只追加的对应项，桌面端不要把 `SyncRow` 拼出来，而是把**取回的整份
+核心的三个同步清除入口在 ABI v1 里各有一个只追加的对应项，桌面端不要把 `SyncRow` 拼出来，而是把**取回的整份
 信封**传进去（就是 `chengyin_profile_export_sync` 在对端产出的那些字节）：
 
 | C ABI | 对应核心 | 调用时机 |
@@ -180,6 +180,10 @@ count = base + Σ_device (lifetime[device] - covered[device])
 改动交错）。`tests/sync_merge_abi.cpp` 用纯 ABI 跑通完整桌面时序：A 断网清除、离线学新词、重连补齐、再交换，
 最后两端都只剩那个新词。
 这是协议可证明的下限，不是实现缺陷。
+
+关闭同步后清除本机时调用 `chengyin_profile_reset_local_source`，传入新生成的 16 字节来源 ID。
+成功后本机档案为空，来源的时钟从零开始，已有同步清除的代数和逐来源覆盖量继续生效。
+调用方将两份状态与原先的清除待办一起持久化。新来源收到的上传回执只对应它自己的快照。
 
 ### 上传回执由传输层负责，核心不提供
 
