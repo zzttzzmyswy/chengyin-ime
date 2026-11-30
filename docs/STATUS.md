@@ -13,9 +13,10 @@
 - **Fcitx 5**：`conf/chengyin.conf` 新增 `[Sync]` 分组（`Enabled`/`Server`/`Directory`/`Account`），
   密码用 `chengyin-sync` 存进 Secret Service；引擎构造宿主、学习后请求一轮，事件循环定时把完成的一轮
   通过 `ProfileStore::reload` 发布给空闲会话。
-- **验证**：共享宿主层 119 项断言；Windows 原生 68 项（含 Credential Manager 真实写入/更新/删除/双账户隔离）；
+- **验证**：共享宿主层 140 项断言；Windows 原生 68 项（含 Credential Manager 真实写入/更新/删除/双账户隔离）；
   Fcitx 集成 27 项，在私有 D-Bus 会话加真实 gnome-keyring 时 46 项（含 Secret Service 往返与账户隔离）；
-  Fcitx CTest 14/14；Wine 下 Windows 原生测试按上列通过。学习路径首页与基线逐字节一致（本卡未改排序或学习格式）。
+  Fcitx CTest 14/14；Windows 原生 CTest 13/13；PR 检查 8/8 加 arch-package 通过。学习路径首页与基线逐字节
+  一致（本卡未改排序或学习格式）。同步关闭、或学习开关关闭时，宿主不写任何文件、不取锁、不起 worker。
 
 待真机确认：Windows 11 实机设置页外观与凭据管理器条目、Fcitx 真实桌面（X11/Wayland）下关闭再启用同步的续传表现。
 

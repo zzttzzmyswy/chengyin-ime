@@ -763,6 +763,8 @@ int wmain(int argc, wchar_t **argv) {
     CoUninitialize();
     FreeLibrary(fixtureModule);
     require(chengyin::objects == 0, "UI lifetimes released");
-    std::puts("PASS: eight tabs, live fonts after hover/theme recreation, 96/120/144/192/288 DPI, narrow viewport/scroll, six candidate themes, letter correction marks, compact geometry and embedded test lifetime; no user settings written.");
+    std::printf("PASS: %d tabs (including the WebDAV sync page), live fonts after hover/theme recreation, "
+                "96/120/144/192/288 DPI, narrow viewport/scroll, six candidate themes, letter correction "
+                "marks, compact geometry and embedded test lifetime; no user settings written.\n", kPages);
     return 0;
 }
