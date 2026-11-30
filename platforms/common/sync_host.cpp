@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <system_error>
 #include <vector>
 
@@ -60,14 +61,6 @@ std::string directoryOf(const std::string &path) {
     return slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
 }
 
-// A scope's parked directory name. A digest rather than the account or the address, so a
-// directory listing never shows what the user syncs with.
-std::string digestOf(const std::string &text) {
-    const auto digest = webdav::sha256(reinterpret_cast<const uint8_t *>(text.data()), text.size());
-    std::string out = webdav::hex(digest);
-    return out.substr(0, 32);
-}
-
 // Moves one file, treating "there is nothing there" as success and refusing anything else, so a
 // park or a restore can never leave two scopes half-swapped.
 bool moveFile(const fs::path &from, const fs::path &to, std::string &error) {
@@ -89,12 +82,6 @@ bool moveFile(const fs::path &from, const fs::path &to, std::string &error) {
 }
 
 } // namespace
-
-std::string scopeId(const Settings &settings) {
-    // A scope is the remote relationship as a whole: the same account on another server, or the
-    // same server with another directory, is a different set of remote files.
-    return digestOf(settings.serverUrl + "\n" + settings.directory + "\n" + settings.account);
-}
 
 std::string CredentialState::headline() const {
     switch (result) {
@@ -284,31 +271,41 @@ void Host::reconfigure() {
     }
 }
 
-webdav::Credentials Host::readCredential() {
+webdav::Credentials Host::readCredential(CredentialStore::Result *outcome) {
     webdav::Credentials credentials;
-    std::string account;
+    Settings scope;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        account = settings_.account;
+        scope = settings_;
     }
-    if (!credentials_ || account.empty()) { return credentials; }
+    if (!credentials_ || scope.account.empty()) {
+        if (outcome != nullptr) { *outcome = CredentialStore::Result::Missing; }
+        return credentials;
+    }
     std::string secret;
     std::string detail;
     CredentialStore::Result result = CredentialStore::Result::Failed;
     try {
-        result = credentials_->load(account, secret, detail);
+        // Looked up by the whole relationship, so a password saved for another server or
+        // directory that happens to use this account name is not offered here.
+        result = credentials_->load(credentialTarget(scope), secret, detail);
     } catch (...) {
         result = CredentialStore::Result::Failed;
     }
     if (result != CredentialStore::Result::Stored || secret.empty()) {
         std::fill(secret.begin(), secret.end(), '\0');
+        if (outcome != nullptr) {
+            *outcome = result == CredentialStore::Result::Stored ? CredentialStore::Result::Missing
+                                                                 : result;
+        }
         return credentials;
     }
     // The Basic/Digest user is the account name the user typed; a separate login name is not
     // part of this version's scope, so the two cannot disagree.
-    credentials.user = account;
+    credentials.user = scope.account;
     credentials.secret = secret;
     std::fill(secret.begin(), secret.end(), '\0');
+    if (outcome != nullptr) { *outcome = CredentialStore::Result::Stored; }
     return credentials;
 }
 
@@ -341,15 +338,15 @@ CredentialState Host::credentialState() const {
 }
 
 bool Host::refreshCredential() {
-    webdav::Credentials credentials = readCredential();
+    auto outcome = CredentialStore::Result::Missing;
+    webdav::Credentials credentials = readCredential(&outcome);
     const bool ready = credentials.usable();
     credentials.wipe();
     std::lock_guard<std::mutex> lock(mutex_);
-    const bool wasReady = credentialState_.ready();
-    credentialState_.result = ready ? CredentialStore::Result::Stored
-                                    : (settings_.account.empty() ? CredentialStore::Result::Missing
-                                                                 : CredentialStore::Result::Failed);
-    return wasReady != ready ? ready : ready;
+    // The store's own classification is kept: a keyring that could not be read reports Locked and
+    // an empty slot reports Missing, which are different things for the page to say.
+    credentialState_.result = ready ? CredentialStore::Result::Stored : outcome;
+    return ready;
 }
 
 void Host::adoptScope() {
@@ -446,7 +443,7 @@ bool Host::applySettings(const Settings &next, std::string &error) {
     return true;
 }
 
-bool Host::storeCredential(const std::string &account, std::string &secret, std::string &error) {
+bool Host::storeCredential(const Settings &scope, std::string &secret, std::string &error) {
     error.clear();
     // The secret is wiped before this returns, whatever happened: no copy survives in this
     // object, so a later save, status or crash dump cannot reproduce it.
@@ -461,13 +458,13 @@ bool Host::storeCredential(const std::string &account, std::string &secret, std:
         error = "此版本没有可用的系统凭据库";
         return false;
     }
-    if (account.empty() || secret.empty()) {
-        error = "账户与密码都不能为空";
+    if (scope.account.empty() || scope.serverUrl.empty() || secret.empty()) {
+        error = "账户、服务地址与密码都不能为空";
         return false;
     }
     bool ok = false;
     try {
-        ok = credentials_->store(account, secret, error);
+        ok = credentials_->store(credentialTarget(scope), secret, error);
     } catch (...) {
         error = "系统凭据库写入失败";
         ok = false;
@@ -476,11 +473,25 @@ bool Host::storeCredential(const std::string &account, std::string &secret, std:
     bool configured = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        configured = account == settings_.account;
+        configured = credentialTarget(scope) == credentialTarget(settings_);
         if (configured) { credentialState_.result = CredentialStore::Result::Stored; }
     }
     if (configured && settings_.enabled) { start(); }
     return true;
+}
+
+bool Host::hasCredential(const Settings &scope) {
+    if (!credentials_ || scope.account.empty()) { return false; }
+    std::string secret;
+    std::string detail;
+    auto result = CredentialStore::Result::Failed;
+    try {
+        result = credentials_->load(credentialTarget(scope), secret, detail);
+    } catch (...) {
+        result = CredentialStore::Result::Failed;
+    }
+    std::fill(secret.begin(), secret.end(), '\0');
+    return result == CredentialStore::Result::Stored;
 }
 
 bool Host::forgetCredential(std::string &error) {
@@ -496,7 +507,12 @@ bool Host::forgetCredential(std::string &error) {
     }
     bool ok = false;
     try {
-        ok = credentials_->erase(account, error);
+        Settings scope;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            scope = settings_;
+        }
+        ok = credentials_->erase(credentialTarget(scope), error);
     } catch (...) {
         error = "系统凭据库删除失败";
         ok = false;
@@ -533,11 +549,22 @@ void Host::start() {
     try {
         cadence_ = std::thread([this] {
             std::unique_lock<std::mutex> lock(cadenceMutex_);
+            auto nextCadence = std::chrono::steady_clock::now() + std::chrono::seconds(kCadenceSeconds);
             while (!cadenceStop_) {
-                cadenceWake_.wait_for(lock, std::chrono::seconds(kCadenceSeconds),
-                                      [this] { return cadenceStop_; });
+                // Short slices, so an explicit "立即同步" written by another process is picked up in
+                // about a second rather than up to a full cadence later. The periodic round itself
+                // still runs only every kCadenceSeconds.
+                cadenceWake_.wait_for(lock, std::chrono::seconds(1), [this] { return cadenceStop_; });
                 if (cadenceStop_) { return; }
                 lock.unlock();
+                // A marker from another process means "run now"; this process owns the worker, so
+                // it is the one that has to honour it.
+                std::error_code code;
+                const std::string marker = profilePath_ + ".sync.request";
+                const bool requested = fs::exists(filePath(marker), code);
+                if (requested) { fs::remove(filePath(marker), code); }
+                const bool due = std::chrono::steady_clock::now() >= nextCadence;
+                if (due) { nextCadence = std::chrono::steady_clock::now() + std::chrono::seconds(kCadenceSeconds); }
                 std::shared_ptr<webdav::SyncService> service;
                 {
                     std::lock_guard<std::mutex> inner(mutex_);
@@ -545,7 +572,7 @@ void Host::start() {
                 }
                 // Only announces work; the transport decides whether a round is needed and a
                 // converged, unchanged profile turns it into a no-op commit.
-                if (service && !service->busy()) { service->request(); }
+                if ((requested || due) && service && !service->busy()) { service->request(); }
                 lock.lock();
             }
         });
@@ -577,6 +604,31 @@ void Host::stop() {
     // ends -- is what lets another application that is already running take over: a host whose
     // window closes must not leave the whole session un-synced.
     releaseOwnership();
+}
+
+void Host::requestSyncNow() {
+    // One empty marker file. A file rather than a named event or a socket because it works the same
+    // way on both platforms, costs nothing when unused, and leaves no handle to leak.
+    const std::string marker = profilePath_ + ".sync.request";
+    std::ofstream out(filePath(marker), std::ios::binary | std::ios::trunc);
+    if (out) { out.put('\n'); }
+    // The owner may be this process; then the request does not need a round trip through the file.
+    request();
+}
+
+bool Host::reloadFromDisk(std::string &error) {
+    error.clear();
+    Settings loaded;
+    if (!loadSettings(settingsPath_, loaded, error)) { return false; }
+    Settings previous;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        previous = settings_;
+    }
+    if (loaded == previous) { return true; }
+    // Reuse the same path a settings save takes, so an edit made in another process lands in the
+    // same order: park or restore the scope, rebuild the transport, then start or stop the worker.
+    return applySettings(loaded, error);
 }
 
 void Host::request() {

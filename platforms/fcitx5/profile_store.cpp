@@ -400,6 +400,110 @@ ProfileStore::SaveOutcome ProfileStore::save(const std::vector<uint8_t> &bytes, 
     return SaveOutcome::Saved;
 }
 
+void ProfileStore::adoptExternal(const std::vector<uint8_t> &bytes) {
+    if (!shared_) { return; }
+    // The sync worker published this file through `FileStore`. Two views have to
+    // move together, or the next save is refused:
+    //
+    //  * `shared_->disk` is what `save()` compares the file against. Leaving it at
+    //    the pre-sync bytes makes every later save report "changed externally".
+    //  * the master profile is what queued selections are applied to. Leading it at
+    //    the old copy would drop everything the sync round merged in.
+    //
+    // No generation bump and no queue drop: unlike `reload()`, this is not an edit
+    // the user made behind the writer's back -- it is the writer's own file being
+    // advanced, and selections confirmed before the round are still meaningful on
+    // top of it.
+    ChengyinProfile *replacement =
+        chengyin_profile_new(bytes.empty() ? nullptr : bytes.data(), bytes.size());
+    if (replacement == nullptr) {
+        // Nothing usable arrived. Keep the master and stop writing over it, which is
+        // what `reload()` does with an unreadable file as well.
+        std::lock_guard<std::mutex> lock(shared_->state);
+        shared_->writable = false;
+        warning_ = "同步写入的学习档案内容无效，本次运行停止写入";
+        return;
+    }
+    std::lock_guard<std::mutex> ioLock(shared_->io);
+    chengyin_profile_free(shared_->profile);
+    shared_->profile = replacement;
+    shared_->disk = {FileState::Ready, bytes};
+    adopted_ = bytes;
+    {
+        std::lock_guard<std::mutex> lock(shared_->state);
+        shared_->writable = true;
+        shared_->lastError.clear();
+        warning_.clear();
+    }
+    shared_->changed.notify_all();
+}
+
+void ProfileStore::publish(const std::vector<uint8_t> &bytes) {
+    if (!shared_) { return; }
+    // The sync layer has a profile to publish and this store owns the file. It goes
+    // through the same baseline check and the same atomic replace an ordinary save
+    // uses, so a sync commit and a queued selection cannot publish over each other.
+    std::lock_guard<std::mutex> ioLock(shared_->io);
+    uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> lock(shared_->state);
+        generation = shared_->generation;
+    }
+    std::string error;
+    const auto outcome = save(bytes, generation, error);
+    {
+        std::lock_guard<std::mutex> lock(shared_->state);
+        if (outcome == SaveOutcome::Saved) {
+            shared_->lastError.clear();
+        } else if (outcome == SaveOutcome::Failed) {
+            ++shared_->stats.exhausted;
+            if (!error.empty()) { shared_->lastError = std::move(error); }
+        }
+    }
+    shared_->changed.notify_all();
+}
+
+void ProfileStore::refreshFromDisk() {
+    // Called by the worker with no lock held, before a batch is applied. A file that
+    // is unchanged costs one bounded read; one that moved is adopted exactly as
+    // `adoptExternal` describes, because the writer's own file being advanced by the
+    // sync layer is the only way this can happen (`reload()` handles a request file,
+    // and an edit behind the writer's back is still caught by `save()`).
+    if (!shared_) { return; }
+    const auto current = read(path_, false);
+    {
+        std::lock_guard<std::mutex> lock(shared_->state);
+        if (current.state == shared_->disk.state && current.bytes == shared_->disk.bytes) {
+            return;
+        }
+    }
+    if (current.state != FileState::Ready) {
+        // A file that vanished or became unreadable is the user's doing, not the sync
+        // layer's; leave it to `reload()`/`save()` to report and refuse.
+        return;
+    }
+    ChengyinProfile *replacement =
+        chengyin_profile_new(current.bytes.empty() ? nullptr : current.bytes.data(),
+                             current.bytes.size());
+    if (replacement == nullptr) { return; }
+    std::lock_guard<std::mutex> ioLock(shared_->io);
+    {
+        std::lock_guard<std::mutex> lock(shared_->state);
+        // `save()` holds `io` while it publishes and updates `disk`, so re-check under
+        // the lock the serialization uses: a batch that just completed has already
+        // moved the baseline and this read is simply older.
+        if (current.state == shared_->disk.state && current.bytes == shared_->disk.bytes) {
+            chengyin_profile_free(replacement);
+            return;
+        }
+    }
+    chengyin_profile_free(shared_->profile);
+    shared_->profile = replacement;
+    shared_->disk = current;
+    adopted_ = current.bytes;
+    shared_->changed.notify_all();
+}
+
 void ProfileStore::run() {
     const std::shared_ptr<Shared> &shared = shared_;
     for (;;) {
@@ -412,6 +516,17 @@ void ProfileStore::run() {
         }
         // Lock order matches reload(): no old-generation event can be applied to
         // the replacement master between dequeuing the batch and serializing it.
+        //
+        // Before the batch is applied, pick up a file that arrived from outside this
+        // store. The sync worker publishes through `FileStore`, and the engine's
+        // periodic poll may not have run yet when the user's next selection lands --
+        // a clear in a CLI process followed immediately by typing is exactly that
+        // case. Without this, the batch is recorded on the pre-sync copy and then
+        // refused by `save()`'s external-change guard, losing every selection of the
+        // session. Rebasing on the bytes actually on disk keeps the guard's purpose
+        // (never overwrite an edit this store did not make) while making this store's
+        // own next write possible.
+        refreshFromDisk();
         std::vector<uint8_t> bytes;
         SaveOutcome outcome = SaveOutcome::Superseded;
         std::string error;

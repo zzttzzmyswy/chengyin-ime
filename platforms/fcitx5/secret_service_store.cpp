@@ -14,15 +14,15 @@ namespace {
 
 #if defined(CHENGYIN_HAVE_LIBSECRET)
 // This build's own namespace, so an entry can never be confused with another application's.
-// `account` is the only attribute: the server and the directory are not part of the key,
-// because a user who moves to another server with the same account still has one password to
-// manage, and the settings page asks for it by account.
+// The only attribute is the relationship's own name (`sync::credentialTarget`), which already
+// folds in server, directory and account. Keying on the account alone would let a password saved
+// for one server be offered to another that happens to use the same login name.
 const SecretSchema *schema() {
     static const SecretSchema value = [] {
         SecretSchema schema{};
         schema.name = "top.zztweb.chengyin.WebDav";
         schema.flags = SECRET_SCHEMA_NONE;
-        schema.attributes[0] = {"account", SECRET_SCHEMA_ATTRIBUTE_STRING};
+        schema.attributes[0] = {"target", SECRET_SCHEMA_ATTRIBUTE_STRING};
         schema.attributes[1] = {nullptr, SECRET_SCHEMA_ATTRIBUTE_STRING};
         return schema;
     }();
@@ -83,25 +83,25 @@ bool SecretServiceCredentialStore::available() {
 #endif
 }
 
-CredentialStore::Result SecretServiceCredentialStore::load(const std::string &account,
+CredentialStore::Result SecretServiceCredentialStore::load(const std::string &target,
                                                            std::string &secret,
                                                            std::string &error) {
     error.clear();
     secret.clear();
 #if !defined(CHENGYIN_HAVE_LIBSECRET)
-    (void)account;
+    (void)target;
     error = "本次构建未链接 libsecret，无法读取系统凭据库";
     return Result::Failed;
 #else
-    if (account.empty()) {
-        error = "账户为空";
+    if (target.empty()) {
+        error = "凭据目标为空";
         return Result::Missing;
     }
     GError *failure = nullptr;
     // A synchronous lookup on the caller's thread. The callers are the worker's round start and
     // the settings page, never a key event: the task card requires that separation.
-    gchar *value = secret_password_lookup_sync(schema(), nullptr, &failure, "account",
-                                               account.c_str(), nullptr);
+    gchar *value = secret_password_lookup_sync(schema(), nullptr, &failure, "target",
+                                               target.c_str(), nullptr);
     if (failure != nullptr) {
         const auto result = classify(failure);
         error = describeSecretError(failure);
@@ -122,17 +122,17 @@ CredentialStore::Result SecretServiceCredentialStore::load(const std::string &ac
 #endif
 }
 
-bool SecretServiceCredentialStore::store(const std::string &account, const std::string &secret,
+bool SecretServiceCredentialStore::store(const std::string &target, const std::string &secret,
                                          std::string &error) {
     error.clear();
 #if !defined(CHENGYIN_HAVE_LIBSECRET)
-    (void)account;
+    (void)target;
     (void)secret;
     error = "本次构建未链接 libsecret，无法保存到系统凭据库";
     return false;
 #else
-    if (account.empty() || secret.empty()) {
-        error = "账户与密码都不能为空";
+    if (target.empty() || secret.empty()) {
+        error = "凭据目标与密码都不能为空";
         return false;
     }
     GError *failure = nullptr;
@@ -140,7 +140,7 @@ bool SecretServiceCredentialStore::store(const std::string &account, const std::
     // build chooses: whichever provider answers decides where the item lives.
     const gboolean ok = secret_password_store_sync(schema(), SECRET_COLLECTION_DEFAULT,
                                                    "澄音输入法 WebDAV 同步", secret.c_str(), nullptr,
-                                                   &failure, "account", account.c_str(), nullptr);
+                                                   &failure, "target", target.c_str(), nullptr);
     if (failure != nullptr) {
         error = describeSecretError(failure);
         g_error_free(failure);
@@ -154,8 +154,8 @@ bool SecretServiceCredentialStore::store(const std::string &account, const std::
     // it reports success and simply does nothing. Reading the value back is the only way to tell a
     // real write from that, and reporting success for a password that was silently dropped would
     // leave the user with a sync that reports Auth on every round and no explanation.
-    gchar *check = secret_password_lookup_sync(schema(), nullptr, nullptr, "account",
-                                               account.c_str(), nullptr);
+    gchar *check = secret_password_lookup_sync(schema(), nullptr, nullptr, "target",
+                                               target.c_str(), nullptr);
     const bool landed = check != nullptr && secret == check;
     if (check != nullptr) {
         volatile gchar *bytes = check;
@@ -170,19 +170,19 @@ bool SecretServiceCredentialStore::store(const std::string &account, const std::
 #endif
 }
 
-bool SecretServiceCredentialStore::erase(const std::string &account, std::string &error) {
+bool SecretServiceCredentialStore::erase(const std::string &target, std::string &error) {
     error.clear();
 #if !defined(CHENGYIN_HAVE_LIBSECRET)
-    (void)account;
+    (void)target;
     error = "本次构建未链接 libsecret，无法访问系统凭据库";
     return false;
 #else
-    if (account.empty()) {
-        error = "账户为空";
+    if (target.empty()) {
+        error = "凭据目标为空";
         return false;
     }
     GError *failure = nullptr;
-    secret_password_clear_sync(schema(), nullptr, &failure, "account", account.c_str(), nullptr);
+    secret_password_clear_sync(schema(), nullptr, &failure, "target", target.c_str(), nullptr);
     if (failure != nullptr) {
         // Erasing something that is not there is success: the page's "forget" button has to work
         // on a half-configured account too.

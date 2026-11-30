@@ -492,25 +492,26 @@ void Settings::saveSyncCredential() {
     std::string secret = narrowUtf8(password);
     std::fill(password.begin(), password.end(), L'\0');
     std::string error;
-    const bool ok = syncHost_->storeCredential(account, secret, error);
+    // The credential belongs to the whole relationship the fields describe -- server, directory
+    // and account -- so those are saved first and the secret is stored against exactly them. That
+    // is what keeps a password typed for one server from being offered to another that happens to
+    // use the same account name.
+    sync::Settings scope = syncDraft_;
+    scope.account = account;
+    scope.serverUrl = narrowUtf8(syncServer_);
+    scope.directory = narrowUtf8(syncDirectory_);
+    if (!syncHost_->applySettings(scope, error)) {
+        std::fill(secret.begin(), secret.end(), '\0');
+        setSyncMessage(L"凭据保存失败：同步设置无法保存（" + widenUtf8(error) + L"）", true);
+        return;
+    }
+    syncDraft_ = scope;
+    const bool ok = syncHost_->storeCredential(scope, secret, error);
     // `secret` is wiped by the host; clear anything the conversion left behind too.
     std::fill(secret.begin(), secret.end(), '\0');
     if (!ok) {
         setSyncMessage(L"凭据保存失败：" + widenUtf8(error), true);
         return;
-    }
-    // Storing a password is also an account change when the field was edited without Apply.
-    if (account != syncHost_->settings().account) {
-        sync::Settings next = syncDraft_;
-        next.account = account;
-        next.serverUrl = narrowUtf8(syncServer_);
-        next.directory = narrowUtf8(syncDirectory_);
-        std::string applyError;
-        if (!syncHost_->applySettings(next, applyError)) {
-            setSyncMessage(L"凭据已保存，但账户设置无法保存：" + widenUtf8(applyError), true);
-            return;
-        }
-        syncDraft_ = next;
     }
     setSyncMessage(L"凭据已保存到 Windows 凭据管理器。");
 }

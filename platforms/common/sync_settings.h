@@ -61,9 +61,20 @@ struct Settings {
     bool operator!=(const Settings &other) const { return !(*this == other); }
 };
 
-// The credential store's target name for one account. Derived, never stored: changing the
-// account moves the stored password with it instead of leaving an orphan behind.
-std::string credentialTarget(const std::string &account);
+// A digest of what a pending queue belongs to: server, directory and account. Short enough for
+// a directory name, long enough that two scopes do not collide by accident.
+std::string scopeId(const Settings &);
+
+// The credential store's target name for one sync relationship.
+//
+// Keyed on the scope -- server, directory and account together -- rather than on the account
+// alone. A saved account name is not unique across servers: two WebDAV providers routinely both
+// use an address as the login, and the same person may point one installation at a personal
+// server and a work server with the same name. Keying on the account would let a password saved
+// for the first relationship be sent to the second, which is the one failure this whole layer
+// exists to prevent. Switching between two configured relationships therefore keeps each one's
+// password, and switching back finds it again.
+std::string credentialTarget(const Settings &);
 
 // Reads and writes the non-secret half. The text format is a small, strictly validated
 // `key=value` file — the same shape `preferences.cpp` uses for the INI it already owns, minus

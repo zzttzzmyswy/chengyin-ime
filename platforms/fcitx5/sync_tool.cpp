@@ -14,6 +14,8 @@
 //   chengyin-sync forget   [--account ACCOUNT]   delete the stored password
 //   chengyin-sync status                         report whether a password is stored
 //   chengyin-sync clear                          "clear learning records" for this device
+//   chengyin-sync now                            ask the running Fcitx to sync and report
+//   chengyin-sync state                          the last round's outcome
 //
 // `clear` is the same operation the Windows settings page offers: with sync off it empties this
 // copy only, with sync on it also queues the clear for the synced history of this account, and it
@@ -25,6 +27,7 @@
 // process list and in the shell's history. `--account` defaults to the account already
 // configured, so the common case names no account at all.
 #include "secret_service_store.h"
+#include "sync_host.h"
 #include "sync_settings.h"
 
 #include <cstdio>
@@ -67,6 +70,8 @@ void usage() {
         "  forget     删除系统凭据库中该账户的密码\n"
         "  status     报告系统凭据库中是否已保存密码\n"
         "  clear      清除学习记录（同步关闭时只清本机；开启时也清除该同步档案已同步的记录）\n"
+        "  now        请求正在运行的 Fcitx 立即同步（由持有后台 worker 的进程执行）\n"
+        "  state      查看上一次同步的轮次结果\n"
         "密码只从标准输入读取，不要写在命令行参数里：命令行会进入进程列表与 shell 历史。\n",
         stderr);
 }
@@ -105,11 +110,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (account.empty()) { account = settings.account; }
-    if (account.empty()) {
-        std::fputs("尚未配置账户：请先在 Fcitx 配置工具里填写「同步 → 账户」，或用 --account 指定。\n",
-                   stderr);
-        return 1;
-    }
+    // `clear` is the one command that needs no account. Clearing local learning works on an
+    // installation that has never configured sync at all -- that is the ordinary case for a user
+    // who has never enabled it, and refusing there would make the entry point unusable exactly
+    // where it is simplest. The host decides the scope from the saved settings: with sync off it
+    // clears this copy only, with sync on it also queues the remote clear.
     if (command == "clear") {
         // The host owns the clear: it commits through the same transaction an ordinary save uses,
         // and decides the scope from the saved settings. No network is touched here; the remote
@@ -131,6 +136,66 @@ int main(int argc, char **argv) {
             std::fputs("已清除本机学习记录（同步未启用，其他设备不受影响）。\n", stdout);
         }
         return 0;
+    }
+    if (command == "now") {
+        // "立即同步" from outside the plugin: the Fcitx configuration tool has no button for it, and
+        // the process that owns the worker is usually the long-running Fcitx, not this program. The
+        // host writes a marker the owner's cadence loop consumes, so this returns immediately and
+        // does not need an account of its own -- a client may not even be the elected owner.
+        auto credentials = std::make_shared<chengyin::sync::SecretServiceCredentialStore>();
+        chengyin::sync::Host host(profile, credentials);
+        if (!host.load(error)) {
+            std::fprintf(stderr, "同步状态无法载入：%s\n", error.c_str());
+            return 1;
+        }
+        if (!host.settings().configured() || !host.settings().enabled) {
+            std::fputs("同步未启用：请先在 Fcitx 配置工具里填写「同步」并打开开关。\n", stderr);
+            return 1;
+        }
+        host.requestSyncNow();
+        std::fputs("已请求同步：持有后台任务的 Fcitx 进程会在约一秒内执行一轮。\n", stdout);
+        return 0;
+    }
+    if (command == "state") {
+        auto credentials = std::make_shared<chengyin::sync::SecretServiceCredentialStore>();
+        chengyin::sync::Host host(profile, credentials);
+        if (!host.load(error)) {
+            std::fprintf(stderr, "同步状态无法载入：%s\n", error.c_str());
+            return 1;
+        }
+        const auto settings = host.settings();
+        std::printf("同步：%s\n", settings.enabled ? "已开启" : "已关闭");
+        if (settings.configured()) {
+            std::printf("账户：%s\n服务根：%s\n目录：%s\n", settings.account.c_str(),
+                        settings.serverUrl.c_str(), settings.directory.c_str());
+        } else {
+            std::fputs("账户：未配置\n", stdout);
+        }
+        // The credential is reported as a state, never as content.
+        host.refreshCredential();
+        std::printf("凭据：%s\n", host.credentialState().headline().c_str());
+        // The last round lives in the process that ran it; a client can only report what it has.
+        if (host.owner()) {
+            chengyin::webdav::Status status;
+            if (host.lastStatus(status)) {
+                std::printf("上一轮：%s，%s，上传%s，对端 %zu/%zu 合并，变更 %zu 行\n",
+                            chengyin::webdav::errorName(status.error), status.converged ? "已收敛" : "未收敛",
+                            status.uploaded ? "完成" : "未完成", status.peersMerged,
+                            status.peersListed, status.rowsMerged);
+            } else {
+                std::fputs("上一轮：本进程尚未运行同步轮次\n", stdout);
+            }
+        } else {
+            std::fputs("上一轮：由另一个 Fcitx 进程持有后台任务，本进程无轮次状态\n", stdout);
+        }
+        return 0;
+    }
+
+    // Every remaining command is about a credential, and a credential belongs to an account.
+    if (account.empty()) {
+        std::fputs("尚未配置账户：请先在 Fcitx 配置工具里填写「同步 → 账户」，或用 --account 指定。\n",
+                   stderr);
+        return 1;
     }
     chengyin::sync::SecretServiceCredentialStore store;
     if (command == "password") {

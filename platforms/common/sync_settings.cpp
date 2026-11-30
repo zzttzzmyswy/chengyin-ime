@@ -202,10 +202,28 @@ bool parseFlag(const std::string &value, bool &out) {
 
 } // namespace
 
-std::string credentialTarget(const std::string &account) {
-    // A fixed prefix plus the account: the prefix is what makes the entry recognisable in the
-    // platform's own credential UI, and the account is what keeps two accounts apart.
-    return "ChengyinIME.WebDav." + account;
+namespace {
+// The scope's own name: a content digest of the relationship, so a directory listing never shows
+// the account or the address, and two relationships cannot collide by accident.
+std::string scopeName(const Settings &settings) {
+    const std::string text =
+        settings.serverUrl + "\n" + settings.directory + "\n" + settings.account;
+    const auto digest = webdav::sha256(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+    return webdav::hex(digest).substr(0, 32);
+}
+} // namespace
+
+std::string scopeId(const Settings &settings) {
+    // A scope is the remote relationship as a whole: the same account on another server, or the
+    // same server with another directory, is a different set of remote files.
+    return scopeName(settings);
+}
+
+std::string credentialTarget(const Settings &settings) {
+    // A fixed prefix plus the scope's own name, so the entry is recognisable in the platform's
+    // credential UI while the account, the server and the directory together decide which entry
+    // it is. The scope word is what makes two relationships with the same account name safe.
+    return "ChengyinIME.WebDav." + scopeName(settings);
 }
 
 std::string settingsPathFor(const std::string &profilePath) {

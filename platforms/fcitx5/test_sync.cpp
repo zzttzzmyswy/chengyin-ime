@@ -120,6 +120,29 @@ class Driver {
     void escape() const { press(FcitxKey_Escape); }
     void commit() const { press(FcitxKey_space); }
     std::string preedit() const { return context_.inputPanel().preedit().toString(); }
+    // The rows the core is showing, in order, so a case can assert what the user would see.
+    std::vector<std::string> page() const {
+        std::vector<std::string> rows;
+        const auto list = context_.inputPanel().candidateList();
+        if (!list) { return rows; }
+        for (int i = 0; i < list->size(); ++i) { rows.push_back(list->candidate(i).text().toString()); }
+        return rows;
+    }
+    // Selects a row by its text, paging forward if it is not on the first page -- the same path a
+    // user takes with the mouse or a digit, rather than reaching into the session.
+    bool choose(const std::string &text) const {
+        for (int at = 0; at < 32; ++at) {
+            const auto rows = page();
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (rows[i] != text) { continue; }
+                press(static_cast<fcitx::KeySym>(FcitxKey_1 + static_cast<int>(i)));
+                return true;
+            }
+            if (rows.empty()) { return false; }
+            press(FcitxKey_equal);
+        }
+        return false;
+    }
     const std::string &committed() const { return context_.committed; }
     void clearCommitted() const { context_.committed.clear(); }
 
@@ -357,6 +380,121 @@ int main() {
         auto *host = engine.syncHost();
         if (host != nullptr) {
             check(host->settings().enabled, "4.7 the account configuration survived the clear");
+        }
+    });
+
+    // ---- a clear, then another selection in the same run ----------------------------
+    //
+    // The first review rejected the submission on exactly this sequence: after a clear issued
+    // outside this process, the writer refused the next selection with "the profile was changed
+    // externally" and the whole session's learning was lost. The writer's own view of the file has
+    // to follow a clear (or a merge) that went through `FileStore`, or the guard that exists to
+    // protect an unread file destroys every selection after it.
+    //
+    // The clear and the next selection happen inside ONE step, with no event-loop turn between
+    // them. That is what makes this a real regression: the engine's periodic poll also repairs the
+    // writer's baseline, so a case that let the loop run would pass with or without the fix. A user
+    // who clears and keeps typing does not wait a second in between.
+    steps.push_back([&] {
+        // The clear goes through the HOST, not the engine: `sync::Host` commits through its own
+        // `FileStore`, which is precisely what `chengyin-sync clear` does in a separate process.
+        // The engine's writer therefore learns about the new file only if the adapter tells it,
+        // which is the seam this case exists to pin down. (An `engine.clearLearning` here would be
+        // useless as a regression: it calls `reload()` on the writer, which repairs the baseline by
+        // itself, so the case would pass with or without the fix.)
+        auto *host = engine.syncHost();
+        if (host == nullptr) { return; }
+        std::string error;
+        const auto cleared = host->clearLearning(error);
+        check(cleared.applied, "4.8 a clear from outside the writer applies", error);
+        check(engine.profileCount() == 0, "4.9 the engine's master is empty before the next selection");
+
+        driver.clearCommitted();
+        driver.type("ma");
+        check(!driver.page().empty(), "4.10 the fixture offers candidates again after a clear");
+        check(driver.choose("马"), "4.11 the fixture row is reachable after a clear");
+        check(driver.committed() == "马", "4.12 the selection after a clear commits", driver.committed());
+        check(engine.flushLearning(10000), "4.13 it reaches the disk");
+        // Both halves are asserted, because either one failing is the same lost learning.
+        check(engine.profileError().empty(), "4.14 no external-change error after a clear",
+              engine.profileError());
+        check(engine.profileCount() == 1, "4.15 the post-clear selection was recorded",
+              std::to_string(engine.profileCount()));
+    });
+    steps.push_back([&] {
+        // And it is on disk, not only in memory: the next start must find it.
+        const auto bytes = readFile(profilePath);
+        check(!bytes.empty(), "4.16 the profile exists on disk");
+        auto *stored = chengyin_profile_new(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+        check(stored != nullptr, "4.17 the stored profile parses");
+        if (stored != nullptr) {
+            check(chengyin_profile_count(stored) == 1, "4.18 the disk holds exactly the post-clear row",
+                  std::to_string(chengyin_profile_count(stored)));
+            chengyin_profile_free(stored);
+        }
+    });
+
+    // ---- the writer follows a file published by the sync layer ----------------------
+    //
+    // This is the seam the first review rejected on, tested where it actually lives: a
+    // `ProfileStore` whose file was replaced by the sync layer's `FileStore` -- what a clear from
+    // `chengyin-sync clear` in another process, or a merge folded in by the worker, does. Two
+    // things must then hold, and neither may depend on the engine's poll timer having run:
+    //
+    //  * the next selection is recorded on top of the new file rather than refused;
+    //  * the write lands, so a restart finds it.
+    //
+    // It is a direct test on purpose. Driving it through `Engine::clearLearning` would call
+    // `ProfileStore::reload`, which repairs the baseline by itself, and going through the host in
+    // this process leaves the engine running a round whose poll repairs it within the flush
+    // window. Neither reproduces the reported failure; this does.
+    steps.push_back([&] {
+        const auto separate = directory.path + "/seam";
+        std::filesystem::create_directories(separate);
+        const auto seamProfile = separate + "/profile.bin";
+        // One confirmed selection in the file, the way a user's session starts.
+        {
+            auto *seed = chengyin_profile_new(nullptr, 0);
+            check(seed != nullptr, "7.1 the seed profile allocates");
+            if (seed == nullptr) { return; }
+            chengyin_profile_record_selection(seed, reinterpret_cast<const uint8_t *>("ma"), 2,
+                                              reinterpret_cast<const uint8_t *>("马"), 3, 0);
+            const int size = chengyin_profile_binary(seed, nullptr, 0);
+            std::vector<uint8_t> bytes(static_cast<size_t>(size));
+            chengyin_profile_binary(seed, bytes.data(), bytes.size());
+            writeFile(seamProfile, std::string(bytes.begin(), bytes.end()));
+            chengyin_profile_free(seed);
+        }
+        chengyin::ProfileStore store(seamProfile);
+        check(store.available(), "7.2 the store opens");
+
+        // The sync layer publishes a different file through its own store -- a clear, here.
+        {
+            auto *empty = chengyin_profile_new(nullptr, 0);
+            const int size = chengyin_profile_binary(empty, nullptr, 0);
+            std::vector<uint8_t> bytes(static_cast<size_t>(std::max(0, size)));
+            if (size > 0) { chengyin_profile_binary(empty, bytes.data(), bytes.size()); }
+            writeFile(seamProfile, std::string(bytes.begin(), bytes.end()));
+            chengyin_profile_free(empty);
+        }
+
+        // A selection confirmed after that, through the store's real queue.
+        check(store.enqueue(reinterpret_cast<const uint8_t *>("wu"), 2,
+                            reinterpret_cast<const uint8_t *>("吴"), 3, 0),
+              "7.3 the post-clear selection is accepted into the queue");
+        check(store.flush(10000), "7.4 the queue drains");
+        check(store.lastError().empty(), "7.5 the writer did not refuse the file", store.lastError());
+        check(store.stats().saved >= 1, "7.6 the selection was published",
+              std::to_string(store.stats().saved));
+
+        // And the file on disk is the post-clear selection, not the pre-clear one.
+        const auto bytes = readFile(seamProfile);
+        auto *stored = chengyin_profile_new(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+        check(stored != nullptr, "7.7 the published profile parses");
+        if (stored != nullptr) {
+            check(chengyin_profile_count(stored) == 1, "7.8 the disk holds only the new selection",
+                  std::to_string(chengyin_profile_count(stored)));
+            chengyin_profile_free(stored);
         }
     });
 

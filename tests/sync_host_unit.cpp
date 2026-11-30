@@ -300,7 +300,7 @@ void testSingleOwner() {
     settings.enabled = true;
     std::string error;
     CHECK(saveSettings(box.path("sync.conf"), settings, error));
-    credentials->secrets["alice"] = "s3cret";
+    credentials->secrets[credentialTarget(settings)] = "s3cret";
 
     {
         Host first(box.profile(), credentials);
@@ -351,13 +351,12 @@ void testSingleOwner() {
 void testScopeParking() {
     Sandbox box;
     auto credentials = std::make_shared<FakeCredentials>();
-    credentials->secrets["alice"] = "s3cret";
-    credentials->secrets["bob"] = "other";
     Settings settings;
     settings.account = "alice";
     settings.serverUrl = "https://dav.example/dav";
     settings.directory = "chengyin/v1";
     settings.enabled = true;
+    credentials->secrets[credentialTarget(settings)] = "s3cret";
     std::string error;
     CHECK(saveSettings(box.path("sync.conf"), settings, error));
 
@@ -408,11 +407,11 @@ void testScopeParking() {
 void testCredentialScoping() {
     Sandbox box;
     auto credentials = std::make_shared<FakeCredentials>();
-    credentials->secrets["alice"] = "s3cret";
     Settings settings;
     settings.account = "alice";
     settings.serverUrl = "https://dav.example/dav";
     settings.enabled = true;
+    credentials->secrets[credentialTarget(settings)] = "s3cret";
     std::string error;
     CHECK(saveSettings(box.path("sync.conf"), settings, error));
     Host host(box.profile(), credentials);
@@ -420,7 +419,8 @@ void testCredentialScoping() {
     CHECK(host.credentialState().ready());
 
     // Switching the account must not keep reusing A's secret: until the page stores one for
-    // the new account, the worker reports Auth rather than sending A's password to B's server.
+    // the new relationship, the worker reports Auth rather than sending A's password to B's
+    // server.
     Settings other = settings;
     other.account = "bob";
     CHECK(host.applySettings(other, error));
@@ -429,26 +429,84 @@ void testCredentialScoping() {
 
     // Storing B's secret makes it usable, and the local copy is wiped by the call.
     std::string secret = "b-secret";
-    CHECK(host.storeCredential("bob", secret, error));
+    CHECK(host.storeCredential(other, secret, error));
     CHECK(secret.empty());
-    CHECK(credentials->secrets["bob"] == "b-secret");
+    CHECK(credentials->secrets[credentialTarget(other)] == "b-secret");
     CHECK(host.credentialState().ready());
 
     // Forgetting removes only the stored secret; the address the user typed stays.
     CHECK(host.forgetCredential(error));
-    CHECK(credentials->secrets.count("bob") == 0);
+    CHECK(credentials->secrets.count(credentialTarget(other)) == 0);
     CHECK(!host.credentialState().ready());
     CHECK(host.settings().serverUrl == settings.serverUrl);
+    // A's secret is untouched: forgetting one relationship must not clear another.
+    CHECK(credentials->secrets.count(credentialTarget(settings)) == 1);
+}
+
+// The reviewer's second requirement: a saved password belongs to one relationship, not to one
+// account name. Two WebDAV providers routinely use the same login, and the same user may point one
+// installation at a personal server and a work server under one name, so keying on the account
+// would offer the first server's password to the second.
+void testCredentialScopingByRelationship() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    Settings original;
+    original.account = "same@example.com";
+    original.serverUrl = "https://first.invalid/dav";
+    original.directory = "one";
+    original.enabled = false;  // sync off throughout, exactly as the review asked
+    std::string error;
+    CHECK(saveSettings(box.path("sync.conf"), original, error));
+    Host host(box.profile(), credentials);
+    CHECK(host.load(error));
+
+    std::string marker = "local-fixture";
+    CHECK(host.storeCredential(original, marker, error));
+    CHECK(marker.empty());
+    CHECK(host.hasCredential(original));
+
+    // Changing the directory is a different relationship: no password has been saved for it.
+    Settings otherDirectory = original;
+    otherDirectory.directory = "two";
+    CHECK(host.applySettings(otherDirectory, error));
+    host.refreshCredential();
+    CHECK(!host.credentialState().ready());
+    CHECK(!host.hasCredential(otherDirectory));
+
+    // So is changing the server, with the directory held fixed.
+    Settings otherServer = original;
+    otherServer.serverUrl = "https://second.invalid/dav";
+    CHECK(host.applySettings(otherServer, error));
+    host.refreshCredential();
+    CHECK(!host.credentialState().ready());
+    CHECK(!host.hasCredential(otherServer));
+
+    // Switching back to the first relationship finds its password again: switching does not
+    // destroy what the other relationship saved.
+    CHECK(host.applySettings(original, error));
+    CHECK(host.refreshCredential());
+    CHECK(host.credentialState().ready());
+    CHECK(host.hasCredential(original));
+    // And the three targets really are three entries, not one shared by the account name.
+    CHECK(credentials->secrets.size() == 1u);
+    CHECK(credentials->secrets.count(credentialTarget(original)) == 1u);
+
+    // Saving a password for the second relationship must not disturb the first.
+    std::string secondSecret = "second-fixture";
+    CHECK(host.storeCredential(otherServer, secondSecret, error));
+    CHECK(host.hasCredential(original));
+    CHECK(host.hasCredential(otherServer));
+    CHECK(!host.hasCredential(otherDirectory));
 }
 
 void testLockedStore() {
     Sandbox box;
     auto credentials = std::make_shared<FakeCredentials>();
-    credentials->secrets["alice"] = "s3cret";
     Settings settings;
     settings.account = "alice";
     settings.serverUrl = "https://dav.example/dav";
     settings.enabled = true;
+    credentials->secrets[credentialTarget(settings)] = "s3cret";
     std::string error;
     CHECK(saveSettings(box.path("sync.conf"), settings, error));
     credentials->answer = FakeCredentials::Result::Locked;
@@ -580,6 +638,7 @@ int main() {
     testSingleOwner();
     testScopeParking();
     testCredentialScoping();
+    testCredentialScopingByRelationship();
     testLockedStore();
     testClearSemantics();
     testClearWithNoServer();

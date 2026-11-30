@@ -829,6 +829,10 @@ void Engine::adoptSyncSettings() {
     // first and refuses when it cannot, so the page and the worker cannot drift apart.
     if (!sync_->applySettings(next, error) && !error.empty()) {
         FCITX_WARN() << "Chengyin IM sync: " << error;
+    } else if (next.enabled) {
+        // The configuration save is the user's "apply": a worker that was stopped (learning off,
+        // or a previous disable) starts here on whichever process is the elected owner.
+        sync_->start();
     }
 }
 
@@ -859,6 +863,11 @@ void Engine::pollSync() {
         // and the input path ever sharing a lock.
         store_->reload(adopted, changed);
         if (changed) {
+            // The store's own writer has to be told what landed, or its external-change guard
+            // refuses the next selection of this session: the sync worker published this file
+            // through `FileStore`, which the writer never saw. Telling it here is what lets a user
+            // clear (or receive a merge) and then keep typing in the same run.
+            store_->adoptExternal(adopted);
             auto replacement = std::unique_ptr<ChengyinProfile, decltype(&chengyin_profile_free)>(
                 chengyin_profile_new(adopted.empty() ? nullptr : adopted.data(), adopted.size()),
                 chengyin_profile_free);
@@ -891,6 +900,11 @@ webdav::ClearOutcome Engine::clearLearning(std::string &error) {
     std::vector<uint8_t> adopted;
     bool changed = false;
     store_->reload(adopted, changed);
+    // The clear was committed by the host through `FileStore`; the writer that owns this file has
+    // to adopt the same bytes, or the very next selection after a clear is refused as an external
+    // edit and the whole session's learning is lost. `adoptExternal` is the seam that keeps an
+    // ordinary save, a clear and a sync merge on one baseline.
+    store_->adoptExternal(adopted);
     auto replacement = std::unique_ptr<ChengyinProfile, decltype(&chengyin_profile_free)>(
         chengyin_profile_new(adopted.empty() ? nullptr : adopted.data(), adopted.size()),
         chengyin_profile_free);

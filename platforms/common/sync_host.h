@@ -62,14 +62,17 @@ class CredentialStore {
     virtual ~CredentialStore() = default;
     enum class Result {
         Stored,  // the secret is in `secret`
-        Missing, // nothing is stored for this account
+        Missing, // nothing is stored for this target
         Locked,  // the store exists but could not be read (locked, denied)
         Failed,  // an unexpected storage error
     };
-    virtual Result load(const std::string &account, std::string &secret, std::string &error) = 0;
-    virtual bool store(const std::string &account, const std::string &secret,
+    // `target` is what `sync::credentialTarget` builds from the whole sync relationship -- server,
+    // directory and account -- so a password saved for one relationship is never offered to
+    // another that happens to use the same account name.
+    virtual Result load(const std::string &target, std::string &secret, std::string &error) = 0;
+    virtual bool store(const std::string &target, const std::string &secret,
                        std::string &error) = 0;
-    virtual bool erase(const std::string &account, std::string &error) = 0;
+    virtual bool erase(const std::string &target, std::string &error) = 0;
 };
 
 // The settings page's view of one account's stored secret. Never holds the secret itself.
@@ -80,10 +83,6 @@ struct CredentialState {
     // a collection or an attribute.
     std::string headline() const;
 };
-
-// A digest of what a pending queue belongs to: server, directory and account. Short enough for
-// a directory name, long enough that two scopes do not collide by accident.
-std::string scopeId(const Settings &);
 
 // One host per process. The constructor performs no I/O; `load()` is what reads the files.
 class Host {
@@ -116,12 +115,16 @@ class Host {
     // reconfigures the worker. False when the file could not be written, in which case nothing
     // changed. Never reads the credential store and never performs a request.
     bool applySettings(const Settings &, std::string &error);
-    // Stores one account's secret; `secret` is wiped before returning either way. When the
-    // account is the configured one, the next round uses the new secret.
-    bool storeCredential(const std::string &account, std::string &secret, std::string &error);
-    // Removes the configured account's stored secret. The rest of the settings stay, so the page
-    // shows "no credential" rather than losing the server address the user typed.
+    // Stores the secret for `scope`'s relationship; `secret` is wiped before returning either way.
+    // The caller passes the settings the secret belongs to, which is what keeps two relationships
+    // that share an account name apart.
+    bool storeCredential(const Settings &scope, std::string &secret, std::string &error);
+    // Removes the configured relationship's stored secret. The rest of the settings stay, so the
+    // page shows "no credential" rather than losing the server address the user typed.
     bool forgetCredential(std::string &error);
+    // Whether the configured relationship has a stored secret, without changing anything. Used by
+    // the Fcitx command-line entry point to report status for a scope other than the active one.
+    bool hasCredential(const Settings &scope);
     // Reads the configured account's secret once and remembers only whether it was usable.
     bool refreshCredential();
 
@@ -130,8 +133,17 @@ class Host {
     void start();
     // Stops and joins this host's worker. Bounded by one in-flight request.
     void stop();
-    // Asks for a round. Non-blocking and coalescing; a no-op on a client process.
+    // Asks for a round in THIS process. Non-blocking and coalescing; a no-op on a client process.
+    // Called on the learning-save path, which must never write a file.
     void request();
+    // Asks for a round in whichever process owns the worker, including another one: "立即同步" from
+    // the settings program has to reach the application that loaded the input method, which is
+    // usually the owner. Writes one small marker file and consumes it in the owner's cadence loop.
+    void requestSyncNow();
+    // Re-reads the saved settings and reconfigures. The settings program and the input method are
+    // different processes, so an edit made in the first has to reach the second's worker: the
+    // platform calls this from its existing configuration-change notification.
+    bool reloadFromDisk(std::string &error);
     // True while a round is running or queued in this process.
     bool busy() const;
 
@@ -157,8 +169,9 @@ class Host {
     void reconfigure();
     // Parks the outgoing scope's files and restores the incoming one's.
     void adoptScope();
-    // Reads one secret for the configured account. Never retained.
-    webdav::Credentials readCredential();
+    // Reads one secret for the configured relationship. Never retained. `outcome` receives the
+    // store's own classification, so "nothing saved" and "the keyring is locked" stay distinct.
+    webdav::Credentials readCredential(CredentialStore::Result *outcome = nullptr);
     bool takeOwnership();
     void releaseOwnership();
 

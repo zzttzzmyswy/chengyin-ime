@@ -26,21 +26,22 @@ std::wstring widen(const std::string &text) {
 
 } // namespace
 
-CredentialStore::Result CredentialManagerStore::load(const std::string &account,
+CredentialStore::Result CredentialManagerStore::load(const std::string &target,
                                                      std::string &secret, std::string &error) {
     error.clear();
     secret.clear();
-    if (account.empty()) {
-        error = "账户为空";
+    if (target.empty()) {
+        error = "凭据目标为空";
         return Result::Missing;
     }
-    const std::wstring target = widen(credentialTarget(account));
-    if (target.empty()) {
-        error = "账户名不是有效的 UTF-8";
+    const std::wstring wide = widen(target);
+    if (wide.empty()) {
+        error = "凭据目标不是有效的 UTF-8";
         return Result::Failed;
     }
+    const std::wstring &name = wide;
     PCREDENTIALW credential = nullptr;
-    if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &credential)) {
+    if (!CredReadW(name.c_str(), CRED_TYPE_GENERIC, 0, &credential)) {
         switch (GetLastError()) {
         case ERROR_NOT_FOUND:
         case ERROR_NO_SUCH_LOGON_SESSION:
@@ -66,25 +67,32 @@ CredentialStore::Result CredentialManagerStore::load(const std::string &account,
     return secret.empty() ? Result::Missing : Result::Stored;
 }
 
-bool CredentialManagerStore::store(const std::string &account, const std::string &secret,
+bool CredentialManagerStore::store(const std::string &target, const std::string &secret,
                                    std::string &error) {
+    // The vault entry's user name is this program's own: the account is part of `target`'s
+    // attributes already, and a reader of the vault should see which program owns the entry.
+    return storeFor(target, "ChengyinIME", secret, error);
+}
+
+bool CredentialManagerStore::storeFor(const std::string &target, const std::string &user,
+                                      const std::string &secret, std::string &error) {
     error.clear();
-    if (account.empty() || secret.empty()) {
-        error = "账户与密码都不能为空";
+    if (target.empty() || secret.empty()) {
+        error = "凭据目标与密码都不能为空";
         return false;
     }
-    const std::wstring target = widen(credentialTarget(account));
-    const std::wstring user = widen(account);
-    if (target.empty() || user.empty()) {
-        error = "账户名不是有效的 UTF-8";
+    const std::wstring name = widen(target);
+    const std::wstring owner = widen(user);
+    if (name.empty() || owner.empty()) {
+        error = "凭据目标不是有效的 UTF-8";
         return false;
     }
     // CRED_PERSIST_LOCAL_MACHINE: the password survives a reboot but does not roam to another
     // machine, which is the scope a per-device sync account belongs to.
     CREDENTIALW credential{};
     credential.Type = CRED_TYPE_GENERIC;
-    credential.TargetName = const_cast<LPWSTR>(target.c_str());
-    credential.UserName = const_cast<LPWSTR>(user.c_str());
+    credential.TargetName = const_cast<LPWSTR>(name.c_str());
+    credential.UserName = const_cast<LPWSTR>(owner.c_str());
     credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
     credential.CredentialBlobSize = static_cast<DWORD>(secret.size());
     credential.CredentialBlob =
@@ -97,18 +105,18 @@ bool CredentialManagerStore::store(const std::string &account, const std::string
     return true;
 }
 
-bool CredentialManagerStore::erase(const std::string &account, std::string &error) {
+bool CredentialManagerStore::erase(const std::string &target, std::string &error) {
     error.clear();
-    if (account.empty()) {
-        error = "账户为空";
-        return false;
-    }
-    const std::wstring target = widen(credentialTarget(account));
     if (target.empty()) {
-        error = "账户名不是有效的 UTF-8";
+        error = "凭据目标为空";
         return false;
     }
-    if (!CredDeleteW(target.c_str(), CRED_TYPE_GENERIC, 0)) {
+    const std::wstring name = widen(target);
+    if (name.empty()) {
+        error = "凭据目标不是有效的 UTF-8";
+        return false;
+    }
+    if (!CredDeleteW(name.c_str(), CRED_TYPE_GENERIC, 0)) {
         // Deleting what is not there is success: "forget password" has to work on a
         // half-configured account as well.
         if (GetLastError() == ERROR_NOT_FOUND) { return true; }
@@ -118,12 +126,12 @@ bool CredentialManagerStore::erase(const std::string &account, std::string &erro
     return true;
 }
 
-std::wstring CredentialManagerStore::storedUser(const std::string &account) {
-    if (account.empty()) { return std::wstring(); }
-    const std::wstring target = widen(credentialTarget(account));
+std::wstring CredentialManagerStore::storedUser(const std::string &target) {
     if (target.empty()) { return std::wstring(); }
+    const std::wstring name = widen(target);
+    if (name.empty()) { return std::wstring(); }
     PCREDENTIALW credential = nullptr;
-    if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &credential)) { return std::wstring(); }
+    if (!CredReadW(name.c_str(), CRED_TYPE_GENERIC, 0, &credential)) { return std::wstring(); }
     std::wstring user = credential->UserName ? credential->UserName : L"";
     if (credential->CredentialBlobSize != 0) {
         SecureZeroMemory(credential->CredentialBlob, credential->CredentialBlobSize);

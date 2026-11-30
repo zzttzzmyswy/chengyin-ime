@@ -11,7 +11,7 @@
 //
 //  * **The secret never leaves this class in any other form.** No method logs, formats or
 //    reports it; every failure is a fixed word. The only strings that travel out are the
-//    account (a store key, not a secret) and a short classification.
+//    target (a store key, not a secret) and a short classification.
 //  * **A locked collection is not "no password".** libsecret reports the difference through
 //    `Secret.Error`/the daemon's own error, and mapping it to `Locked` is what lets the settings
 //    page say "unlock the keyring" instead of asking the user to retype a correct password.
@@ -36,9 +36,10 @@ class SecretServiceCredentialStore final : public CredentialStore {
     SecretServiceCredentialStore &operator=(const SecretServiceCredentialStore &) = delete;
 
     static bool available();
-    Result load(const std::string &account, std::string &secret, std::string &error) override;
-    bool store(const std::string &account, const std::string &secret, std::string &error) override;
-    bool erase(const std::string &account, std::string &error) override;
+    // `target` is `sync::credentialTarget(settings)`: the whole relationship, already encoded.
+    Result load(const std::string &target, std::string &secret, std::string &error) override;
+    bool store(const std::string &target, const std::string &secret, std::string &error) override;
+    bool erase(const std::string &target, std::string &error) override;
 
 };
 

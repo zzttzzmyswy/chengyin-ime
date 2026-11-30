@@ -117,55 +117,65 @@ bool profileIsEmpty(const std::string &path) {
 
 // ---------------------------------------------------------------- credential manager
 
+Settings scopeFor(const std::string &account, const std::string &server, const std::string &directory) {
+    Settings settings;
+    settings.account = account;
+    settings.serverUrl = server;
+    settings.directory = directory;
+    return settings;
+}
+
 void testCredentialManager(const std::string &root) {
     CredentialManagerStore store;
     std::string error;
-    std::string account = kFixtureAccount;
+    const std::string account = kFixtureAccount;
+    const std::string target = credentialTarget(scopeFor(account, "https://dav.invalid/dav", "chengyin/v1"));
+    const std::string otherTarget =
+        credentialTarget(scopeFor(std::string(kFixtureAccount) + "-b", "https://dav.invalid/dav", "chengyin/v1"));
     // Start from a clean slate: a previous run that crashed must not make this one pass or fail
     // for the wrong reason.
-    store.erase(account, error);
+    store.erase(target, error);
 
     std::string missing;
-    CHECK(store.load(account, missing, error) == CredentialStore::Result::Missing);
+    CHECK(store.load(target, missing, error) == CredentialStore::Result::Missing);
     CHECK(missing.empty());
 
     std::string secret = kFixtureSecret;
-    CHECK(store.store(account, secret, error));
+    CHECK(store.store(target, secret, error));
     CHECK(error.empty());
 
     // Read back through a different instance: the vault, not this object, is what holds it.
     {
         CredentialManagerStore other;
         std::string read;
-        CHECK(other.load(account, read, error) == CredentialStore::Result::Stored);
+        CHECK(other.load(target, read, error) == CredentialStore::Result::Stored);
         CHECK(read == kFixtureSecret);
         // The user name recorded beside the secret is the account, which is what the settings page
         // shows to say which account a password belongs to.
-        CHECK(CredentialManagerStore::storedUser(account) ==
-              std::wstring(account.begin(), account.end()));
+        CHECK(CredentialManagerStore::storedUser(target) == L"ChengyinIME");
         std::fill(read.begin(), read.end(), '\0');
     }
 
     // Updating replaces rather than duplicating: one account has exactly one entry.
     const std::string updated = "second secret";
-    CHECK(store.store(account, updated, error));
+    CHECK(store.store(target, updated, error));
     {
         std::string read;
-        CHECK(store.load(account, read, error) == CredentialStore::Result::Stored);
+        CHECK(store.load(target, read, error) == CredentialStore::Result::Stored);
         CHECK(read == "second secret");
         std::fill(read.begin(), read.end(), '\0');
     }
 
     // Two accounts are two entries. A password stored for one is never returned for the other,
     // which is the rule that stops it being sent to a different server.
-    std::string otherAccount = std::string(kFixtureAccount) + "-b";
+    const std::string otherAccount = std::string(kFixtureAccount) + "-b";
     const std::string otherSecret = "b secret";
-    CHECK(store.store(otherAccount, otherSecret, error));
+    CHECK(store.store(otherTarget, otherSecret, error));
     {
         std::string a;
         std::string b;
-        CHECK(store.load(account, a, error) == CredentialStore::Result::Stored);
-        CHECK(store.load(otherAccount, b, error) == CredentialStore::Result::Stored);
+        CHECK(store.load(target, a, error) == CredentialStore::Result::Stored);
+        CHECK(store.load(otherTarget, b, error) == CredentialStore::Result::Stored);
         CHECK(a == "second secret");
         CHECK(b == "b secret");
         std::fill(a.begin(), a.end(), '\0');
@@ -173,23 +183,23 @@ void testCredentialManager(const std::string &root) {
     }
 
     // Deleting one leaves the other alone.
-    CHECK(store.erase(account, error));
+    CHECK(store.erase(target, error));
     {
         std::string a;
         std::string b;
-        CHECK(store.load(account, a, error) == CredentialStore::Result::Missing);
-        CHECK(store.load(otherAccount, b, error) == CredentialStore::Result::Stored);
+        CHECK(store.load(target, a, error) == CredentialStore::Result::Missing);
+        CHECK(store.load(otherTarget, b, error) == CredentialStore::Result::Stored);
         std::fill(b.begin(), b.end(), '\0');
     }
     // Deleting what is not there is a success, so "forget password" works on a half-configured
     // account too.
-    CHECK(store.erase(account, error));
-    CHECK(store.erase(otherAccount, error));
-    CHECK(CredentialManagerStore::storedUser(account).empty());
+    CHECK(store.erase(target, error));
+    CHECK(store.erase(otherTarget, error));
+    CHECK(CredentialManagerStore::storedUser(target).empty());
 
     // Empty inputs are refused rather than stored: an empty password is not a credential.
     std::string empty;
-    CHECK(!store.store(account, empty, error));
+    CHECK(!store.store(target, empty, error));
     CHECK(!error.empty());
 
     // No file in the sandbox ever gained the secret. This is the check that would catch a future
@@ -328,7 +338,7 @@ void testLockedCredentialReporting() {
 
     // Storing one makes the page ready without any settings change.
     std::string secret = "live secret";
-    CHECK(host.storeCredential(settings.account, secret, error));
+    CHECK(host.storeCredential(settings, secret, error));
     CHECK(secret.empty());
     CHECK(host.credentialState().ready());
     CHECK(host.assessment().condition == Condition::Ready);
@@ -348,9 +358,9 @@ int main() {
     testLockedCredentialReporting();
     // Leave nothing behind in the user's vault, even on failure.
     std::string cleanup;
-    CredentialManagerStore().erase(kFixtureAccount, cleanup);
-    CredentialManagerStore().erase(std::string(kFixtureAccount) + "-b", cleanup);
-    CredentialManagerStore().erase(std::string(kFixtureAccount) + "-unused", cleanup);
+    CredentialManagerStore().erase(credentialTarget(scopeFor(kFixtureAccount, "https://dav.invalid/dav", "chengyin/v1")), cleanup);
+    CredentialManagerStore().erase(credentialTarget(scopeFor(std::string(kFixtureAccount) + "-b", "https://dav.invalid/dav", "chengyin/v1")), cleanup);
+    CredentialManagerStore().erase(credentialTarget(scopeFor(std::string(kFixtureAccount) + "-unused", "https://dav.invalid/dav", "chengyin/v1")), cleanup);
     if (failures != 0) {
         std::printf("%d/%d checks failed\n", failures, checks);
         return 1;

@@ -463,6 +463,17 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
                     }, [this](ConfigurationWatcher::Snapshot snapshot) {
                         Ptr<Service>
                         keep(this);
+                        // A settings save is also where the sync page's account, server and switch
+                        // change, and the settings program is a different process. Re-reading the
+                        // sync settings here is what makes an edit in that window reach a host that
+                        // is already running -- including the process that owns the worker.
+                        if (sync_) {
+                            std::string syncError;
+                            if (!sync_->reloadFromDisk(syncError)) {
+                                syncError.clear(); // reported once at startup; keep the running one
+                            }
+                            if (sync_->owner()) { sync_->start(); }
+                        }
                         receiveConfiguration(std::move(snapshot));
                     }, kConfigurationEpoch, userFile(L"preferences.ini"), profileRevisionName(profilePath),
 #ifdef CHENGYIN_FIXED_TEST_VOCABULARY
