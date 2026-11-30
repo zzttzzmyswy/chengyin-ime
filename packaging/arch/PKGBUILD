@@ -36,9 +36,9 @@ options=('!debug')
 # Pin the reviewed preview43 candidate even before its release tag exists, at the
 # commit that carries this cycle's final implementation.
 # README.arch is part of this outer recipe and is shipped with the PKGBUILD.
-_commit=4518068cd2d5404e81c59fa92229c72683c2cb2a
+_commit=041c1491391c94c00c513e69482fe7495b221c3f
 source=("$pkgname-$_commit.tar.gz::$url/archive/$_commit.tar.gz" 'README.arch')
-sha256sums=('1c0a6ff9fa0aee0013f6ecbc8158090e3064a966b1f008b671a6ceace09691c1'
+sha256sums=('5d5bf65818019a34016f981e9db56f8005659d515bce7f05941deb670e4bb327'
             'c5fa816da5b4fa349a78cfe311934577529811e34fc42ab5387ef7c1d562ed66')
 
 prepare() {
