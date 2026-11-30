@@ -217,6 +217,12 @@ class Host {
     // reaches this too. False with fixed-text `error` when the file exists but is not a usable
     // identity, which is reported rather than replaced.
     bool commitIdentity(std::array<uint8_t, kDeviceBytes> &out, std::string &error);
+    // The identity the active scope's transaction records, read without committing anything. This is
+    // what lets an installation upgraded from a candidate that wrote no identity file adopt the one
+    // its own queue already names, instead of minting a second identity that queue would be refused
+    // under. `present` false means the scope has never committed (or wrote no identity at all).
+    bool readRecordedIdentity(std::array<uint8_t, kDeviceBytes> &out, bool &present,
+                              std::string &error);
     // Where the owner publishes each finished round for the other processes to read.
     std::string roundRecordPath() const { return profilePath_ + ".sync.round"; }
     // Reads the persisted queue under the active scope's identity, for `syncState`.

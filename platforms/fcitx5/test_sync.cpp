@@ -621,7 +621,9 @@ int main() {
         // The record the owner writes is what makes a finished round reportable from here.
         chengyin::webdav::RoundRecord record;
         std::string recordError;
-        chengyin::webdav::readRoundRecord(profilePath + ".sync.round", record, recordError);
+        chengyin::webdav::readRoundRecord(profilePath + ".sync.round",
+                                          chengyin::sync::scopeId(command.settings()), record,
+                                          recordError);
         // Format-level behaviour is covered by the host suite; here the point is that a client can
         // read the file at all, with no worker and no lock of its own.
         check(recordError.empty(), "10.7 a client can read the round record", recordError);

@@ -489,10 +489,13 @@ void appendCounter(std::string &out, const char *key, size_t value) {
 } // namespace
 
 bool writeRoundRecord(const std::string &path, const std::array<uint8_t, kDeviceBytes> &device,
-                      const Status &status, std::string &error) {
+                      const std::string &scope, const Status &status, std::string &error) {
     error.clear();
     std::string text = kRoundRecordMagic;
     text += std::string("Device=") + hex(device) + "\n";
+    // The relationship the round belongs to. A round of directory A says nothing about directory B
+    // under the same account, and a reader asking about B must not be answered with A's.
+    text += std::string("Scope=") + scope + "\n";
     text += std::string("Error=") + errorName(status.error) + "\n";
     text += std::string("Converged=") + (status.converged ? "1" : "0") + "\n";
     text += std::string("Uploaded=") + (status.uploaded ? "1" : "0") + "\n";
@@ -510,7 +513,8 @@ bool writeRoundRecord(const std::string &path, const std::array<uint8_t, kDevice
     return replaceFile(path, bytes.data(), bytes.size(), error);
 }
 
-bool readRoundRecord(const std::string &path, RoundRecord &out, std::string &error) {
+bool readRoundRecord(const std::string &path, const std::string &scope, RoundRecord &out,
+                     std::string &error) {
     error.clear();
     out = RoundRecord{};
     std::vector<uint8_t> bytes;
@@ -545,6 +549,11 @@ bool readRoundRecord(const std::string &path, RoundRecord &out, std::string &err
     };
     const auto named = values.find("Error");
     if (named == values.end() || values.find("Device") == values.end()) { return true; }
+    // A record written before the scope was part of it names no relationship: it cannot be shown
+    // to belong to the one being asked about, so it is not reported. The alternative -- trusting it
+    // -- is exactly the cross-scope leak this field removes.
+    const auto namedScope = values.find("Scope");
+    if (namedScope == values.end() || namedScope->second != scope) { return true; }
     // The identity is written as hex; a record that does not carry one is not this device's.
     const std::string identity = values["Device"];
     if (identity.size() != 2 * kDeviceBytes) { return true; }
@@ -554,6 +563,7 @@ bool readRoundRecord(const std::string &path, RoundRecord &out, std::string &err
         out.device[i] = static_cast<uint8_t>(value);
     }
     out.present = true;
+    out.scope = namedScope->second;
     out.error = named->second;
     out.converged = flag("Converged");
     out.uploaded = flag("Uploaded");
@@ -1613,6 +1623,7 @@ RoundSummary SyncService::summarize(const std::array<uint8_t, kDeviceBytes> &dev
     // device actually wrote and refuses to summarise another installation's.
     if (!openLocal(store_, device, state, core, error, detail)) { return summary; }
     summary.recorded = state.hasDevice;
+    summary.device = state.device;
     summary.clearPending = state.pending.clearPending;
     summary.acknowledged = state.pending.hasUploadedDigest && !state.pending.clearPending;
     if (state.pending.needsUpload) { ++summary.pendingRounds; }

@@ -294,17 +294,24 @@ struct RoundSummary {
     bool acknowledged = false;
     // Nothing at all is owed: no upload and no clear.
     bool settled() const { return !pendingRounds && !clearPending; }
+    // The identity this scope's transaction records, which is the one the caller must present to
+    // `readRoundRecord`: a scope's queue and its round record are written by the same installation.
+    // False with `recorded == false` when the scope has never committed anything.
+    std::array<uint8_t, kDeviceBytes> device{};
 };
 
 // The last round the process that owns the worker finished, as it wrote it down for every other
-// process to read. Only counters and a fixed word, so the file can be shown or attached to a bug
+// process to read. Only counters and fixed words, so the file can be shown or attached to a bug
 // report: no URL, no account, no spelling, no text.
 struct RoundRecord {
-    // False when no round has been recorded under this device's identity.
+    // False when no round has been recorded for the scope being asked about.
     bool present = false;
-    // The installation identity the round ran under, so a record left behind by a previous scope
-    // or a replaced identity is not reported as this one's.
+    // The full scope the round belongs to: which installation, talking to which server, in which
+    // directory, as which account. A round belongs to a relationship, not to an installation: two
+    // directories under one account are two separate remote histories, and reporting directory A's
+    // successful round while directory B has never run is the defect this field exists to prevent.
     std::array<uint8_t, kDeviceBytes> device{};
+    std::string scope;
     // `Status::error` as its stable lower-case word ("ok", "transient", "auth", ...).
     std::string error;
     bool converged = false;
@@ -323,10 +330,13 @@ struct RoundRecord {
 
 // Reads and writes that record beside the profile. Both are best-effort and content-free; a
 // failed write costs the next process a lookup, never a round.
-bool readRoundRecord(const std::string &path, RoundRecord &out, std::string &error);
-bool writeRoundRecord(const std::string &path,
-                      const std::array<uint8_t, kDeviceBytes> &device, const Status &status,
-                      std::string &error);
+//
+// `scope` is `sync::scopeId(settings)` -- the digest of server, directory and account. The host
+// passes its active scope, so a record left by another relationship is simply not returned.
+bool readRoundRecord(const std::string &path, const std::string &scope, RoundRecord &out,
+                     std::string &error);
+bool writeRoundRecord(const std::string &path, const std::array<uint8_t, kDeviceBytes> &device,
+                      const std::string &scope, const Status &status, std::string &error);
 
 // The WebDAV client. Standard verbs only: PROPFIND Depth:1 to list, GET to read, PUT to write,
 // MKCOL to create the two collections a first sync needs. A transport failure is retried under

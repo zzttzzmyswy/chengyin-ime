@@ -123,5 +123,85 @@ wait "$enable_pid"
 echo "== what the owner wrote down for the other processes"
 cat "$installation/profile.bin.sync.round"
 
-echo "PASS: repeated default clears work, the first enable completes a real round, and a"
-echo "      separate process reports that round from disk"
+# A directory left by the previous candidate: a queue naming a throwaway identity and no identity
+# file beside the profile. The upgraded client has to adopt that identity rather than mint a second
+# one and then refuse its own queue. Each phase is its own process, as an upgrade is.
+legacy="$work/legacy"
+mkdir -p "$legacy"
+echo "== role: legacy (leave a directory the way fdf0ac14 did)"
+"$work/sync-loopback" "$legacy" "$server" "$work/cert.pem" legacy
+echo "== role: upgrade (first clear, then first enable and a real round)"
+"$work/sync-loopback" "$legacy" "$server" "$work/cert.pem" upgrade
+
+# Directory A succeeds, then B and a second account must not inherit A's round.
+scoped="$work/scoped"
+mkdir -p "$scoped"
+echo "== role: scope (A succeeds; B and a second account must not inherit it)"
+"$work/sync-loopback" "$scoped" "$server" "$work/cert.pem" scope
+
+# The reviewer's live-host flow: one long-lived owner process with sync on, and a separate CLI
+# process that asks for a round ("now") and then reads the state. The first round runs while the
+# service is NOT yet listening -- "offline, waiting to send" -- and the second, once it is up, has to
+# be run by the owner and end as synced.
+live="$work/live"
+mkdir -p "$live"
+mkdir -p "$work/live-server"
+live_control="$work/live-control.txt"
+printf 'auth=basic\nuser=tester\npass=loopback fixture\n' > "$live_control"
+# A port nothing is listening on yet: the owner is configured against it, so its first rounds have
+# nowhere to go. The server is started on that same port after the offline check.
+live_port=$(python3 - <<'PYPORT'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PYPORT
+)
+live_server="https://127.0.0.1:$live_port"
+echo "== role: owner (a long-lived host with sync on, holding the worker; service not yet listening)"
+CHENGYIN_LOOPBACK_SECRET="$CHENGYIN_LOOPBACK_SECRET" \
+    "$work/sync-loopback" "$live" "$live_server" "$work/cert.pem" owner &
+owner_pid=$!
+for _ in $(seq 1 600); do
+    if [[ -s "$live/sync.conf" ]]; then break; fi
+    if ! kill -0 "$owner_pid" 2>/dev/null; then break; fi
+    sleep 0.05
+done
+echo "== role: offline (the client asks for a round while the service is down)"
+CHENGYIN_LOOPBACK_SECRET="$CHENGYIN_LOOPBACK_SECRET" \
+    "$work/sync-loopback" "$live" "$live_server" "$work/cert.pem" offline
+
+echo "== starting the service the owner is configured against, on port $live_port"
+python3 tests/webdav_test_server.py \
+    --root "$work/live-server" \
+    --control "$live_control" \
+    --cert "$work/cert.pem" \
+    --key "$work/key.pem" \
+    --port "$live_port" \
+    --print-port "$work/live-port" \
+    >"$work/live-server.out" 2>"$work/live-server.err" &
+live_pid=$!
+for _ in $(seq 1 200); do
+    if [[ -s "$work/live-port" ]]; then break; fi
+    if ! kill -0 "$live_pid" 2>/dev/null; then
+        echo "the live fixture server exited:" >&2
+        cat "$work/live-server.err" >&2
+        exit 1
+    fi
+    sleep 0.05
+done
+echo "== role: online (the client asks again now that the service is up)"
+CHENGYIN_LOOPBACK_SECRET="$CHENGYIN_LOOPBACK_SECRET" \
+    "$work/sync-loopback" "$live" "$live_server" "$work/cert.pem" online
+touch "$live/owner-done"
+wait "$owner_pid"
+if [[ -n "${live_pid:-}" ]] && kill -0 "$live_pid" 2>/dev/null; then
+    kill "$live_pid" 2>/dev/null || true
+    wait "$live_pid" 2>/dev/null || true
+fi
+
+echo "PASS: repeated default clears work, the first enable completes a real round, a separate"
+echo "      process reports that round, an upgraded candidate directory clears and uploads, a"
+echo "      round never leaks to another directory or account, and a client's now is served by"
+echo "      the live host through offline and online"

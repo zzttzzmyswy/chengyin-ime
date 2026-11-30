@@ -821,6 +821,90 @@ void testClearSurvivesRestart() {
 
 // A profile directory that really does belong to another installation is still refused: the
 // protection this fix had to keep. Two identities, one transaction, must not be reconciled.
+// The third review's first case, reproduced from its actual artefact: an installation upgraded from
+// the `fdf0ac14` candidate. That candidate cleared learning on a never-configured install by minting a
+// throwaway identity per call and recording it in the queue, and wrote NO identity file beside the
+// profile. An upgraded copy therefore starts with a queue naming an identity nothing else knows.
+//
+// The fixture below is that directory, built the way the old candidate built it: a v2 transaction
+// whose recorded device is a throwaway, a profile learned after that clear, and no `sync.device`.
+// The new code must adopt the recorded identity, not mint a second one and then refuse its own queue.
+void testUpgradeFromCandidateWithoutIdentityFile() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    const std::string profile = box.profile();
+    std::string error;
+
+    // A throwaway identity, exactly what the old candidate recorded.
+    std::array<uint8_t, kDeviceBytes> legacy{};
+    CHECK(freshDevice(legacy));
+    // The profile the user had learned after that clear.
+    CHECK(seedProfile(profile, "wu", "吴"));
+
+    // The transaction: the same layout `FileStore` writes, with `legacy` as the recorded device.
+    {
+        webdav::LocalState state;
+        state.profile = [&] {
+            std::ifstream in(profile, std::ios::binary);
+            return std::vector<uint8_t>{std::istreambuf_iterator<char>(in),
+                                        std::istreambuf_iterator<char>()};
+        }();
+        state.device = legacy;
+        state.source = legacy;
+        state.hasDevice = true;
+        state.pending.needsUpload = true;
+        auto store = std::make_shared<webdav::FileStore>(profile);
+        webdav::LocalState loaded;
+        CHECK(store->load(loaded, error));
+        // The transaction is committed against the revisions the load observed, the way a host does.
+        state.profileRevision = loaded.profileRevision;
+        state.queueRevision = loaded.queueRevision;
+        CHECK(store->commit(state, error));
+    }
+    // The old candidate left no identity beside the profile. That is the whole point of the case.
+    CHECK(!fs::exists(box.path("sync.device")));
+
+    // A fresh process, as after an upgrade: no in-memory identity, nothing to read.
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        std::string clearError;
+        const auto outcome = host.clearLearning(clearError);
+        check(outcome.applied, clearError.c_str());
+        CHECK(profileIsEmpty(profile));
+        // The adoption is what makes the second and further clears work as well.
+        CHECK(seedProfile(profile, "ma", "马"));
+        clearError.clear();
+        const auto again = host.clearLearning(clearError);
+        check(again.applied, clearError.c_str());
+        CHECK(profileIsEmpty(profile));
+    }
+    // And an identity file now exists, holding the identity the legacy transaction named -- so a
+    // later configure adopts it instead of inventing a third one.
+    std::array<uint8_t, kDeviceBytes> written{};
+    bool present = false;
+    CHECK(readDeviceFile(box.path("sync.device"), written, present, error));
+    CHECK(present);
+    CHECK(written == legacy);
+
+    // First configuration after the upgrade finds that same identity and does not rewrite it.
+    {
+        Host host(profile, credentials);
+        CHECK(host.load(error));
+        Settings settings;
+        settings.account = "fixture";
+        settings.serverUrl = "https://127.0.0.1:9/dav";
+        settings.directory = "first";
+        settings.enabled = true;
+        CHECK(host.applySettings(settings, error));
+        std::array<uint8_t, kDeviceBytes> after{};
+        bool stillPresent = false;
+        CHECK(readDeviceFile(box.path("sync.device"), after, stillPresent, error));
+        CHECK(stillPresent);
+        CHECK(after == legacy);
+    }
+}
+
 void testForeignIdentityStillRefused() {
     Sandbox box;
     auto credentials = std::make_shared<FakeCredentials>();
@@ -868,11 +952,22 @@ void testRoundStateSurvivesProcesses() {
     const std::string recordPath = box.profile() + ".sync.round";
     std::array<uint8_t, kDeviceBytes> device{};
     CHECK(freshDevice(device));
+    // A round belongs to a relationship, so every read and write names one. Two scope words stand in
+    // for two directories under one account.
+    Settings here;
+    here.account = "alice";
+    here.serverUrl = "https://dav.example/dav";
+    here.directory = "one";
+    Settings elsewhere = here;
+    elsewhere.directory = "two";
+    const std::string scope = scopeId(here);
+    const std::string otherScope = scopeId(elsewhere);
+    CHECK(scope != otherScope);
 
     // No record yet: a fresh installation reports "nothing has run", not "another process has it".
     webdav::RoundRecord none;
     std::string error;
-    CHECK(webdav::readRoundRecord(recordPath, none, error));
+    CHECK(webdav::readRoundRecord(recordPath, scope, none, error));
     CHECK(!none.present);
     CHECK(!none.remoteReached());
 
@@ -884,54 +979,219 @@ void testRoundStateSurvivesProcesses() {
     ok.peersListed = 1;
     ok.peersMerged = 1;
     ok.rowsMerged = 3;
-    CHECK(webdav::writeRoundRecord(recordPath, device, ok, error));
+    CHECK(webdav::writeRoundRecord(recordPath, device, scope, ok, error));
     webdav::RoundRecord read;
-    CHECK(webdav::readRoundRecord(recordPath, read, error));
+    CHECK(webdav::readRoundRecord(recordPath, scope, read, error));
     CHECK(read.present);
     CHECK(read.device == device);
+    CHECK(read.scope == scope);
     CHECK(read.error == "ok");
     CHECK(read.converged);
     CHECK(read.uploaded);
     CHECK(read.rowsMerged == 3u);
     CHECK(read.peersMerged == 1u);
     CHECK(read.remoteReached());
-    // The file holds counters and a fixed word; nothing the user typed can be in it.
+    // The file holds counters and fixed words; nothing the user typed can be in it.
     const std::string text = readText(recordPath);
     CHECK(text.find("Device=") != std::string::npos);
+    CHECK(text.find("Scope=") != std::string::npos);
     CHECK(text.find("119") == std::string::npos);
+
+    // The same record asked about ANOTHER relationship is "no round": that is the cross-scope leak
+    // the first review found, where directory B reported directory A's success.
+    webdav::RoundRecord crossed;
+    CHECK(webdav::readRoundRecord(recordPath, otherScope, crossed, error));
+    CHECK(!crossed.present);
 
     // An offline round: no answer at all. That is the one classification a later reader cannot
     // recover from the queue alone, so it has to be recorded.
     webdav::Status offline;
     offline.error = webdav::ErrorKind::Transient;
     offline.httpStatus = 0;
-    CHECK(webdav::writeRoundRecord(recordPath, device, offline, error));
-    CHECK(webdav::readRoundRecord(recordPath, read, error));
+    CHECK(webdav::writeRoundRecord(recordPath, device, scope, offline, error));
+    CHECK(webdav::readRoundRecord(recordPath, scope, read, error));
     CHECK(read.error == "transient");
     CHECK(read.unreachable);
     CHECK(!read.remoteReached());
 
-    // A record written under another identity says nothing about this one: that is how a previous
-    // scope's or a replaced identity's round is kept from being reported as this device's.
+    // A record written under another identity says nothing about this one: that is how a replaced
+    // identity's round is kept from being reported as this device's.
     std::array<uint8_t, kDeviceBytes> other{};
     CHECK(freshDevice(other));
     while (other == device) { CHECK(freshDevice(other)); }
-    CHECK(webdav::writeRoundRecord(recordPath, other, ok, error));
-    CHECK(webdav::readRoundRecord(recordPath, read, error));
+    CHECK(webdav::writeRoundRecord(recordPath, other, scope, ok, error));
+    CHECK(webdav::readRoundRecord(recordPath, scope, read, error));
     CHECK(read.present);
     CHECK(!(read.device == device));
 
+    // A record written before the scope was part of the format cannot be shown to belong to the
+    // relationship being asked about, so it is not reported either.
+    std::ofstream(recordPath, std::ios::trunc) << "ChengyinSyncRound=1\nDevice=" << webdav::hex(device)
+                                              << "\nError=ok\nConverged=1\nUploaded=1\n";
+    CHECK(webdav::readRoundRecord(recordPath, scope, read, error));
+    CHECK(!read.present);
+
     // A damaged or foreign file is "no record", never an error the page has to report.
     std::ofstream(recordPath, std::ios::trunc) << "garbage\n";
-    CHECK(webdav::readRoundRecord(recordPath, read, error));
+    CHECK(webdav::readRoundRecord(recordPath, scope, read, error));
     CHECK(!read.present);
     std::filesystem::remove(recordPath);
-    CHECK(webdav::readRoundRecord(recordPath, read, error));
+    CHECK(webdav::readRoundRecord(recordPath, scope, read, error));
     CHECK(!read.present);
 }
 
 // The queue half of the same answer: `SyncState` has to distinguish "nothing owed" from "an upload
 // is owed" and from "a clear is owed", reading the transaction rather than any process's memory.
+// ---------------------------------------------------------------- scope isolation (3rd review)
+
+// The third review's second case: directory A syncs successfully, sync is switched off, the directory
+// is changed to a B that has never run, and then the account changes as well. An independent
+// `chengyin-sync state` reported A's `ok`/converged/uploaded for B and for the new account.
+//
+// The record now names the whole relationship, and `syncState` reads the queue of the ACTIVE scope
+// (whose files `adoptScope` swapped) together with a record that must match it. Nothing here needs a
+// network: what is asserted is which evidence each scope is allowed to see.
+void testRoundStateIsScoped() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    Settings a;
+    a.account = "alice";
+    a.serverUrl = "https://dav.example/dav";
+    a.directory = "one";
+    // Sync stays OFF so no worker and no ownership election runs: this case is about which evidence
+    // each relationship is allowed to read, and an owner's live round would be a different question.
+    a.enabled = false;
+    std::string error;
+    CHECK(saveSettings(box.path("sync.conf"), a, error));
+
+    // A has synced once: the queue is settled and the round is recorded as successful, which is what
+    // the reviewer's directory A looked like after its upload.
+    CHECK(seedProfile(box.profile(), "nihao", "你好"));
+    std::array<uint8_t, kDeviceBytes> device{};
+    {
+        Host setup(box.profile(), credentials);
+        CHECK(setup.load(error));
+        std::string clearError;
+        CHECK(setup.clearLearning(clearError).applied);
+        bool present = false;
+        CHECK(readDeviceFile(box.path("sync.device"), device, present, error));
+        CHECK(present);
+    }
+    // Publish the settled transaction a converged round commits: nothing owed, upload acknowledged.
+    {
+        auto store = std::make_shared<webdav::FileStore>(box.profile());
+        webdav::LocalState state;
+        CHECK(store->load(state, error));
+        state.pending.needsUpload = false;
+        state.pending.clearPending = false;
+        state.pending.hasUploadedDigest = true;
+        CHECK(store->commit(state, error));
+    }
+    webdav::Status ok;
+    ok.converged = true;
+    ok.uploaded = true;
+    ok.httpStatus = 207;
+    CHECK(webdav::writeRoundRecord(box.profile() + ".sync.round", device, scopeId(a), ok, error));
+
+    // Read from a separate host with no worker, which is exactly where `chengyin-sync state` stands.
+    Host client(box.profile(), credentials);
+    CHECK(client.load(error));
+    auto state = client.syncState();
+    CHECK(state.ran);
+    CHECK(state.synced);
+    CHECK(!state.pendingUpload);
+
+    // Switch sync OFF and move to directory B, which has never run anything for this account --
+    // exactly the reviewer's sequence. Sync stays off so no worker starts: a live round of B would
+    // be B's own answer, and this case is about B not inheriting A's.
+    Settings b = a;
+    b.directory = "two";
+    b.enabled = false;
+    CHECK(client.applySettings(b, error));
+    state = client.syncState();
+    CHECK(state.configured);
+    // The point of the review: B must NOT inherit A's successful round.
+    CHECK(!state.ran);
+    CHECK(!state.synced);
+    CHECK(state.round.error.empty());
+    // A's queue was parked with A rather than left in the active path, so B owes no *clear*. It does
+    // owe an upload, and that is the correct answer rather than a leak: B has never synced while the
+    // profile holds learning, so its own first round still has something to send.
+    CHECK(!state.pendingClear);
+    CHECK(state.pendingUpload);
+
+    // Switch the account as well. C has never run anything either.
+    Settings c = b;
+    c.account = "bob";
+    CHECK(client.applySettings(c, error));
+    state = client.syncState();
+    CHECK(!state.ran);
+    CHECK(!state.synced);
+    CHECK(state.round.error.empty());
+
+    // Coming back through B to A finds A's round again, because the record and the parked queue both
+    // belong to A's relationship. This is the "切回" half of the review.
+    CHECK(client.applySettings(b, error));
+    CHECK(client.applySettings(a, error));
+    state = client.syncState();
+    CHECK(state.ran);
+    CHECK(state.round.error == "ok");
+    CHECK(state.synced);
+}
+
+// A scope that has run gets its OWN round, distinct from the previous scope's. Without this the
+// isolation above could be satisfied by simply never reporting anything.
+void testScopeOwnRoundReplacesTheRecord() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    Settings a;
+    a.account = "alice";
+    a.serverUrl = "https://dav.example/dav";
+    a.directory = "one";
+    a.enabled = false;  // no worker, so the records below are the only rounds
+    std::string error;
+    CHECK(saveSettings(box.path("sync.conf"), a, error));
+
+    Host host(box.profile(), credentials);
+    CHECK(host.load(error));
+    std::array<uint8_t, kDeviceBytes> device{};
+    bool present = false;
+    CHECK(readDeviceFile(box.path("sync.device"), device, present, error));
+    CHECK(present);
+
+    // A converged round for A.
+    webdav::Status ok;
+    ok.converged = true;
+    ok.uploaded = true;
+    ok.httpStatus = 207;
+    CHECK(webdav::writeRoundRecord(box.profile() + ".sync.round", device, scopeId(a), ok, error));
+
+    // B fails offline. Its record belongs to B, and B reports its own failure -- not A's ok.
+    Settings b = a;
+    b.directory = "two";
+    CHECK(host.applySettings(b, error));
+    {
+        webdav::Status offline;
+        offline.error = webdav::ErrorKind::Transient;
+        offline.httpStatus = 0;
+        CHECK(webdav::writeRoundRecord(box.profile() + ".sync.round", device, scopeId(b), offline,
+                                       error));
+    }
+    auto state = host.syncState();
+    CHECK(state.ran);
+    CHECK(state.round.error == "transient");
+    CHECK(state.offline);
+    CHECK(!state.synced);
+
+    // Back on A: A's own record comes back with its scope, so A reports what A actually did -- not
+    // B's failure, and not "nothing ever ran".
+    CHECK(host.applySettings(a, error));
+    state = host.syncState();
+    CHECK(state.ran);
+    CHECK(state.round.error == "ok");
+    CHECK(state.synced);
+}
+
 void testSyncStateClassification() {
     Sandbox box;
     auto credentials = std::make_shared<FakeCredentials>();
@@ -1005,6 +1265,9 @@ int main() {
     testClearSurvivesRestart();
     testForeignIdentityStillRefused();
     testRoundStateSurvivesProcesses();
+    testUpgradeFromCandidateWithoutIdentityFile();
+    testRoundStateIsScoped();
+    testScopeOwnRoundReplacesTheRecord();
     testSyncStateClassification();
     if (failures != 0) {
         std::printf("%d/%d checks failed\n", failures, checks);

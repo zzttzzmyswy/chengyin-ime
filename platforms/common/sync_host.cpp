@@ -277,12 +277,16 @@ void Host::reconfigure() {
     // instead of "another process has it". The record carries counters and a fixed word only.
     service->setRoundObserverHook([this](const webdav::Status &status) {
         std::array<uint8_t, kDeviceBytes> device;
+        Settings scope;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             device = device_;
+            scope = settings_;
         }
         std::string error;
-        webdav::writeRoundRecord(roundRecordPath(), device, status, error);
+        // The record names the whole relationship, so a round of directory A is never reported for
+        // directory B under the same account.
+        webdav::writeRoundRecord(roundRecordPath(), device, scopeId(scope), status, error);
     });
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -357,6 +361,10 @@ CredentialState Host::credentialState() const {
 }
 
 webdav::RoundSummary Host::roundSummary() {
+    // The queue, the metadata and the parked copies are per relationship, and `adoptScope` is what
+    // makes the active files the ones this configuration owns. Without it a reader that changed
+    // directory would summarise whatever the previous scope left in the active path.
+    adoptScope();
     Settings current;
     std::array<uint8_t, kDeviceBytes> device;
     {
@@ -398,23 +406,32 @@ SyncState Host::syncState() {
     state.pendingClear = summary.clearPending;
     webdav::RoundRecord record;
     std::string error;
-    const bool read = webdav::readRoundRecord(roundRecordPath(), record, error) && record.present;
-    std::array<uint8_t, kDeviceBytes> device;
-    {
+    // The record has to match the whole relationship, not just the installation: directory A's
+    // successful round must not be reported while directory B has never run, and an account switch
+    // must not inherit the previous account's result.
+    //
+    // The identity compared is the one this scope's own transaction records, not the host's
+    // in-memory copy: this host may be a client that never loaded an identity (the sync settings
+    // were unconfigured when it started), and the transaction is written by the process that did.
+    const std::string scope = scopeId(current);
+    std::array<uint8_t, kDeviceBytes> device = summary.recorded ? summary.device : decltype(device){};
+    if (!usableDevice(device)) {
         std::lock_guard<std::mutex> lock(mutex_);
-        device = device_;
+        if (identityLoaded_ && usableDevice(device_)) { device = device_; }
     }
-    // A record written under another identity belongs to a previous installation or scope and says
-    // nothing about this one.
-    const bool ours = read && (!usableDevice(device) || record.device == device);
+    const bool read = webdav::readRoundRecord(roundRecordPath(), scope, record, error) &&
+                      record.present &&
+                      (!usableDevice(device) || record.device == device);
     // This process's own newest round wins when it has one: it is fresher than the file and it is
-    // the same shape, so a caller that happens to be the owner never reads a stale line.
+    // the same shape, so a caller that happens to be the owner never reads a stale line. It is the
+    // round of THIS configuration, because a settings change rebuilds the service.
     webdav::Status live;
     if (lastStatus(live) && live.error != webdav::ErrorKind::Busy &&
         live.error != webdav::ErrorKind::Disabled) {
         state.ran = true;
         state.round.present = true;
         state.round.device = device;
+        state.round.scope = scope;
         state.round.error = webdav::errorName(live.error);
         state.round.converged = live.converged;
         state.round.uploaded = live.uploaded;
@@ -423,7 +440,7 @@ SyncState Host::syncState() {
         state.round.peersListed = live.peersListed;
         state.round.peersMerged = live.peersMerged;
         state.round.rowsMerged = live.rowsMerged;
-    } else if (ours) {
+    } else if (read) {
         state.ran = true;
         state.round = record;
     }
@@ -460,13 +477,19 @@ void Host::adoptScope() {
     const fs::path root = filePath(directoryOf(profilePath_) + "sync.scopes/");
     const fs::path pendingPath = filePath(profilePath_ + ".sync.pending");
     const fs::path activeState = filePath(syncPath_);
+    // The round record belongs to the relationship too. Left in the active path it would be read as
+    // the answer for whatever scope came next -- the first review's "B reports A's success" -- so it
+    // travels with the metadata and the queue and comes back when that scope does.
+    const fs::path activeRound = filePath(roundRecordPath());
     std::string error;
     if (!previous.empty() && previous != scope) {
-        // The outgoing relationship's metadata and its to-do queue travel together: a queue
-        // without the metadata it was written against would be replayed elsewhere.
+        // The outgoing relationship's metadata, its to-do queue and its last round travel together:
+        // a queue without the metadata it was written against would be replayed elsewhere, and a
+        // round without its scope would be reported for another one.
         const fs::path parked = root / previous;
         moveFile(activeState, parked / "state", error);
         moveFile(pendingPath, parked / "pending", error);
+        moveFile(activeRound, parked / "round", error);
     }
     if (previous != scope) {
         const fs::path parked = root / scope;
@@ -480,6 +503,10 @@ void Host::adoptScope() {
         const fs::path queued = parked / "pending";
         if (fs::exists(queued, code) && !fs::exists(pendingPath, code)) {
             moveFile(queued, pendingPath, error);
+        }
+        const fs::path round = parked / "round";
+        if (fs::exists(round, code) && !fs::exists(activeRound, code)) {
+            moveFile(round, activeRound, error);
         }
     }
     std::lock_guard<std::mutex> inner(mutex_);
@@ -785,14 +812,41 @@ bool Host::commitIdentity(std::array<uint8_t, kDeviceBytes> &out, std::string &e
             return true;
         }
     }
-    // Not loaded yet: this host was built for an installation whose sync settings are absent or
-    // damaged, and a clear still has to work. `loadDeviceFile` reads the persisted identity when
-    // there is one and creates it when there is not, so the identity a clear commits under is the
-    // same one a later configure reads -- a fresh one here would make that configure reject the
-    // cleared file as another device's.
+    // A persisted identity is authoritative whenever it exists: it names this installation's remote
+    // files, and a transaction recorded under a different one belongs to another installation.
     std::array<uint8_t, kDeviceBytes> device{};
-    if (!loadDeviceFile(devicePath_, device, error)) {
-        error = "同步设备身份无法使用：" + error;
+    bool present = false;
+    std::string detail;
+    if (readDeviceFile(devicePath_, device, present, detail) && present) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        device_ = device;
+        identityLoaded_ = true;
+        out = device;
+        return true;
+    }
+    // No identity file. Candidates up to `fdf0ac14` cleared learning without ever configuring sync by
+    // minting a throwaway identity per call and recording it in the queue, and wrote no identity
+    // beside the profile. An upgraded installation therefore starts with a queue that names an
+    // identity nothing else knows; creating a *different* one here made `openLocal` refuse that queue
+    // as another device's, so the first clear after the upgrade failed with `config` and the new
+    // words stayed on disk.
+    //
+    // Adopting the recorded identity is safe precisely because no identity file exists: there is
+    // nothing for it to disagree with. The protection that matters -- refusing a transaction written
+    // by a different installation -- is unchanged and still keyed on the file, which every installed
+    // copy has from its first configuration onwards.
+    std::array<uint8_t, kDeviceBytes> recorded{};
+    bool recordedPresent = false;
+    if (readRecordedIdentity(recorded, recordedPresent, detail) && recordedPresent) {
+        device = recorded;
+    } else if (!loadDeviceFile(devicePath_, device, detail)) {
+        error = "同步设备身份无法使用：" + detail;
+        return false;
+    } else {
+        // `loadDeviceFile` created one; nothing was recorded, so a fresh identity is the only answer.
+    }
+    if (!saveDeviceFile(devicePath_, device, detail)) {
+        error = "同步设备身份无法使用：" + detail;
         return false;
     }
     {
@@ -801,6 +855,22 @@ bool Host::commitIdentity(std::array<uint8_t, kDeviceBytes> &out, std::string &e
         identityLoaded_ = true;
     }
     out = device;
+    return true;
+}
+
+bool Host::readRecordedIdentity(std::array<uint8_t, kDeviceBytes> &out, bool &present,
+                                std::string &error) {
+    out = {};
+    present = false;
+    error.clear();
+    // Read-only use of the store: the caller is about to commit through its own instance, and the
+    // file lock this takes is released when the store goes out of scope here.
+    auto store = std::make_shared<webdav::FileStore>(profilePath_);
+    webdav::LocalState state;
+    if (!store->load(state, error)) { return false; }
+    if (!state.hasDevice || !usableDevice(state.device)) { return true; }
+    out = state.device;
+    present = true;
     return true;
 }
 

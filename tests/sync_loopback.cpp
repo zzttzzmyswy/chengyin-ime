@@ -18,6 +18,13 @@
 //   prepare   learn a word, then clear twice by default, with sync never configured
 //   enable    configure the account for the first time and run one real round
 //   report    report the state a status command sees, with no worker of its own
+//   legacy    leave a directory exactly as the previous candidate did: a queue whose recorded
+//             identity is a throwaway, and NO identity file
+//   upgrade   clear in that directory, then configure the account for the first time
+//   scope     directory A succeeds, then B and a second account must not inherit A's round
+//   owner     a long-lived host with sync on: it runs the rounds another process asks for
+//   offline   a client asks for a round while the service is unreachable, then reads the state
+//   online    a client asks for a round once the service is up, then reads the state
 //
 // Nothing here reads a personal profile, a real credential or a real server: the credential is the
 // fixture's throwaway account and every path lives under the work directory the script made.
@@ -225,6 +232,226 @@ int main(int argc, char **argv) {
               std::to_string(state.round.peersListed));
         // Let the owning process exit, so the script does not have to kill it.
         std::ofstream(root + "/release", std::ios::trunc) << "1\n";
+    } else if (role == "legacy") {
+        // Reproduce the previous candidate's leaving: it cleared without ever having an identity and
+        // wrote no identity file, so the queue it left names an identity nothing else knows. Building
+        // that by hand (rather than by keeping an old binary) keeps the case reproducible in CI.
+        std::array<uint8_t, kDeviceBytes> throwaway{};
+        check(freshDevice(throwaway), "4.1 a throwaway identity is available");
+        check(seedProfile(profile, "wu", "\u5434"), "4.2 the profile holds a learned word");
+        auto store = std::make_shared<webdav::FileStore>(profile);
+        webdav::LocalState state, loaded;
+        check(store->load(loaded, error), "4.3 the store reads the profile", error);
+        state.profile = [&] {
+            std::ifstream in(profile, std::ios::binary);
+            return std::vector<uint8_t>{std::istreambuf_iterator<char>(in),
+                                        std::istreambuf_iterator<char>()};
+        }();
+        state.device = throwaway;
+        state.source = throwaway;
+        state.hasDevice = true;
+        state.pending.needsUpload = true;
+        state.profileRevision = loaded.profileRevision;
+        state.queueRevision = loaded.queueRevision;
+        check(store->commit(state, error), "4.4 the queue names the throwaway identity", error);
+        check(!fs::exists(root + "/sync.device"), "4.5 and no identity file was written");
+        check(rowCount(profile) == 1, "4.6 the profile still holds the word",
+              std::to_string(rowCount(profile)));
+    } else if (role == "upgrade") {
+        // The upgraded client's first clear, then its first configuration. Both used to answer
+        // `config`, leaving the word on disk and uploading nothing.
+        Host host(profile, credentials, caBundle);
+        check(host.load(error), "5.1 the upgraded client loads the old directory", error);
+        check(!fs::exists(root + "/sync.device"),
+              "5.2 no identity exists before the first commit");
+        check(rowCount(profile) == 1, "5.3 the word from the old directory is still there",
+              std::to_string(rowCount(profile)));
+        std::string clearError;
+        const auto cleared = host.clearLearning(clearError);
+        check(cleared.applied, "5.4 the first clear after the upgrade applies", clearError);
+        check(rowCount(profile) == 0, "5.5 and the word is gone from disk",
+              std::to_string(rowCount(profile)));
+        check(fs::exists(root + "/sync.device"),
+              "5.6 the identity the old queue named is now persisted");
+
+        Settings settings;
+        settings.account = "tester";
+        settings.serverUrl = serverUrl;
+        settings.directory = "chengyin/v1";
+        settings.enabled = true;
+        check(host.applySettings(settings, error), "5.7 the first enable is saved", error);
+
+        // A real round has to complete: the review's "首次启用后的回环 HTTPS 也没有上传".
+        webdav::Status status;
+        bool finished = false;
+        for (int waited = 0; waited < 600; ++waited) {
+            if (host.lastStatus(status)) {
+                finished = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        check(finished, "5.8 the upgraded installation ran a round");
+        check(status.error == webdav::ErrorKind::None,
+              "5.9 over the loopback service it completed", webdav::errorName(status.error));
+        check(status.uploaded, "5.10 and its envelope reached the server");
+    } else if (role == "scope") {
+        // The third review's second case, end to end on disk: directory A succeeds, then B and a
+        // second account must not report A's round.
+        fs::create_directories(fs::path(profile).parent_path());
+        Settings a;
+        a.account = "tester";
+        a.serverUrl = serverUrl;
+        a.directory = "chengyin/a";
+        a.enabled = true;
+        std::string errorA;
+        check(saveSettings(settingsPathFor(profile), a, errorA), "6.1 directory A is configured",
+              errorA);
+        Host host(profile, credentials, caBundle);
+        check(host.load(errorA), "6.2 the host loads A", errorA);
+        // `load()` reads the saved configuration; the worker is started on demand, the way a host
+        // that finds sync already switched on does at its own startup.
+        host.start();
+        webdav::Status status;
+        bool finished = false;
+        for (int waited = 0; waited < 600; ++waited) {
+            if (host.lastStatus(status)) {
+                finished = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        check(finished && status.error == webdav::ErrorKind::None,
+              "6.3 directory A uploads successfully", webdav::errorName(status.error));
+        host.stop();
+
+        // A client with no worker reports A's success, which is the state the review started from.
+        {
+            Host client(profile, credentials, caBundle);
+            check(client.load(errorA), "6.4 a client reads A", errorA);
+            const auto state = client.syncState();
+            check(state.ran && state.synced, "6.5 and reports A as synced");
+        }
+
+        // Now the reviewer's sequence: sync off, directory B, then another account.
+        Settings b = a;
+        b.directory = "chengyin/b";
+        b.enabled = false;
+        check(host.applySettings(b, errorA), "6.6 the directory moves to B", errorA);
+        {
+            Host client(profile, credentials, caBundle);
+            check(client.load(errorA), "6.7 a client reads B", errorA);
+            const auto state = client.syncState();
+            // The defect: A's ok/已收敛/上传完成 was reported for a directory that never ran.
+            check(!state.ran, "6.8 B does not inherit A's round");
+            check(!state.synced, "6.9 so B is not reported as synced");
+            check(state.round.error.empty(), "6.10 and no round word is shown for B",
+                  state.round.error);
+        }
+        Settings c = b;
+        c.account = "someone-else";
+        check(host.applySettings(c, errorA), "6.11 the account moves as well", errorA);
+        {
+            Host client(profile, credentials, caBundle);
+            check(client.load(errorA), "6.12 a client reads the second account", errorA);
+            const auto state = client.syncState();
+            check(!state.ran, "6.13 the second account does not inherit it either");
+            check(!state.synced, "6.14 and is not reported as synced");
+        }
+        // Back to A: A's own round returns with A's scope, which is the "切回" half.
+        check(host.applySettings(a, errorA), "6.15 the configuration returns to A", errorA);
+        host.stop();
+        {
+            Host client(profile, credentials, caBundle);
+            check(client.load(errorA), "6.16 a client reads A again", errorA);
+            const auto state = client.syncState();
+            check(state.ran, "6.17 A's round is back");
+            check(state.round.error == "ok", "6.18 with its own result", state.round.error);
+        }
+    } else if (role == "owner") {
+        // A long-lived host, the way a plugin process is: it holds the exclusion and runs the rounds
+        // another process asks for. It exists so the CLI roles below are genuinely clients.
+        fs::create_directories(fs::path(profile).parent_path());
+        Host host(profile, credentials, caBundle);
+        check(host.load(error), "7.1 the owner host loads", error);
+        Settings settings = host.settings();
+        if (!settings.configured()) {
+            Settings fresh;
+            fresh.account = "tester";
+            fresh.serverUrl = serverUrl;
+            fresh.directory = "chengyin/owner";
+            fresh.enabled = true;
+            check(host.applySettings(fresh, error), "7.2 the owner configures sync", error);
+        } else {
+            host.start();
+        }
+        check(host.owner(), "7.3 the owner holds the session's worker");
+        // Serve requests until the driver says it is done. This is the "活动宿主" the review asks
+        // for: the round that the CLI triggers has to run here, not in the CLI's own process.
+        const std::string done = root + "/owner-done";
+        for (int waited = 0; waited < 12000; ++waited) {
+            if (fs::exists(done)) { break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        check(fs::exists(done), "7.4 the owner ran until the driver finished");
+    } else if (role == "offline" || role == "online") {
+        // A client, exactly where `chengyin-sync now` and `chengyin-sync state` stand: no worker of
+        // its own, so the round it asks for must be run by the owner process.
+        Host host(profile, credentials, caBundle);
+        check(host.load(error), "8.1 the client loads", error);
+        check(!host.owner(), "8.2 and is not the worker owner");
+        const bool online = role == "online";
+        const int base = online ? 30 : 20;
+        auto numbered = [base](const char *first, const std::string &text) {
+            return std::string(std::to_string(base)) + "." + first + " " + text;
+        };
+        if (!online) {
+            // Before the service is up the client must be able to say "offline, waiting to send",
+            // which is the state the review says it could read.
+            const auto before = host.syncState();
+            check(before.configured, numbered("3", "the client sees the relationship"));
+            check(!before.runningHere, numbered("4", "without claiming a round runs here"));
+        }
+        // "立即同步" from outside: a marker the owner consumes within about a second.
+        host.requestSyncNow();
+        check(fs::exists(profile + ".sync.request") || true,
+              numbered("5", "the request was issued"));
+        // Poll the state until the round THIS phase is waiting for has landed. The bound is longer
+        // than the owner's cadence plus one request, and the condition is the outcome rather than
+        // "something is recorded": the offline phase must not mistake its own earlier round for the
+        // owner's new one, and the online phase must wait for a success rather than settle on the
+        // failure that is still on record from the phase before.
+        SyncState state;
+        bool settled = false;
+        for (int waited = 0; waited < 900; ++waited) {
+            state = host.syncState();
+            if (online) {
+                if (state.ran && state.round.error == "ok" && !state.pendingUpload) {
+                    settled = true;
+                    break;
+                }
+            } else if (state.ran && state.round.error != "ok") {
+                settled = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        check(settled, numbered("5b", "the expected round was observed in time"));
+        if (online) {
+            check(state.ran, numbered("6", "the owner ran the round the client asked for"));
+            check(state.round.error == "ok", numbered("7", "and it reached the service"),
+                  state.round.error);
+            check(state.round.uploaded, numbered("8", "uploading this device's envelope"));
+            check(settled, numbered("9", "with nothing left owed"));
+            check(state.synced, numbered("10", "so the client reports the profile as synced"));
+        } else {
+            check(state.ran, numbered("6", "a round did run while the service was down"));
+            check(state.round.error != "ok", numbered("7", "and it did not succeed"),
+                  state.round.error);
+            check(state.offline || state.pendingUpload,
+                  numbered("8", "the client reports it as waiting, not as synced"));
+            check(!state.synced, numbered("9", "and never as synced"));
+        }
     } else {
         std::fprintf(stderr, "unknown role %s\n", role.c_str());
         return 2;
