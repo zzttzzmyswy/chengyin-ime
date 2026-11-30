@@ -43,10 +43,32 @@ set(CHENGYIN_COMMON_DIR "${CHENGYIN_ROOT}/platforms/common")
 # The regression test copies this lexicon to a private path, so it can exercise
 # the full-vocabulary default without writing to an installed file.
 set(CHENGYIN_TEST_DICTIONARY "${CHENGYIN_ROOT}/data/daily.tsv")
-add_library(chengyin-engine STATIC engine.cpp profile_store.cpp "${CHENGYIN_COMMON_DIR}/dictionary_loader.cpp")
+# The Secret Service is where the WebDAV password lives (stage 2, MYS-3170). Without its
+# development files the sync options are still compiled in and the credential store reports
+# "this build cannot store a password", which is better than a module that fails to load.
+pkg_check_modules(CHENGYIN_LIBSECRET QUIET IMPORTED_TARGET libsecret-1)
+add_library(chengyin-engine STATIC engine.cpp profile_store.cpp secret_service_store.cpp
+  "${CHENGYIN_COMMON_DIR}/dictionary_loader.cpp"
+  "${CHENGYIN_COMMON_DIR}/sync_host.cpp"
+  "${CHENGYIN_COMMON_DIR}/sync_settings.cpp"
+  "${CHENGYIN_COMMON_DIR}/webdav_sync.cpp"
+  "${CHENGYIN_COMMON_DIR}/webdav_crypto.cpp"
+  "${CHENGYIN_COMMON_DIR}/webdav_curl.cpp")
 set_target_properties(chengyin-engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(chengyin-engine PUBLIC cxx_std_17)
 target_link_libraries(chengyin-engine PUBLIC PkgConfig::CHENGYIN_GLIB)
+if(TARGET PkgConfig::CHENGYIN_LIBSECRET)
+  target_compile_definitions(chengyin-engine PRIVATE CHENGYIN_HAVE_LIBSECRET)
+  target_link_libraries(chengyin-engine PUBLIC PkgConfig::CHENGYIN_LIBSECRET)
+else()
+  message(STATUS "libsecret not found; the Fcitx sync options cannot store a password")
+endif()
+# libcurl is the Linux HTTPS transport. A distribution without it keeps the sync options but
+# every round reports "no HTTPS transport in this build".
+pkg_check_modules(CHENGYIN_SYNC_CURL QUIET IMPORTED_TARGET libcurl)
+if(TARGET PkgConfig::CHENGYIN_SYNC_CURL)
+  target_link_libraries(chengyin-engine PUBLIC PkgConfig::CHENGYIN_SYNC_CURL)
+endif()
 target_include_directories(chengyin-engine PUBLIC "${CHENGYIN_ROOT}/include" "${CHENGYIN_COMMON_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(chengyin-engine PRIVATE CHENGYIN_FCITX_VERSION=${CHENGYIN_FCITX_VERSION})
 set(CHENGYIN_DICTIONARY_RELEASE "${CHENGYIN_ROOT}/data/dictionary-release.json")
@@ -88,6 +110,29 @@ target_compile_definitions(chengyin-engine PUBLIC
   "CHENGYIN_DEFAULT_DICTIONARY_PATH=\"${CHENGYIN_DEFAULT_DICTIONARY_PATH}\"")
 target_compile_options(chengyin-engine PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(chengyin-engine PUBLIC Fcitx5::Core Fcitx5::Config "${CHENGYIN_RUST_LIBRARY}" Threads::Threads ${CMAKE_DL_LIBS} m)
+
+# `chengyin-sync`: the non-GUI entry point for the sync password (stage 2, MYS-3170). The config
+# tool edits the sync options; the password goes straight into the Secret Service from here, so it
+# never appears in conf/chengyin.conf, on a command line or in a log.
+add_executable(chengyin-sync sync_tool.cpp secret_service_store.cpp
+  "${CHENGYIN_COMMON_DIR}/sync_host.cpp"
+  "${CHENGYIN_COMMON_DIR}/sync_settings.cpp"
+  "${CHENGYIN_COMMON_DIR}/webdav_sync.cpp"
+  "${CHENGYIN_COMMON_DIR}/webdav_crypto.cpp"
+  "${CHENGYIN_COMMON_DIR}/webdav_curl.cpp")
+target_include_directories(chengyin-sync PRIVATE "${CHENGYIN_ROOT}/include" "${CHENGYIN_COMMON_DIR}"
+  "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(chengyin-sync PRIVATE cxx_std_17)
+target_compile_options(chengyin-sync PRIVATE -Wall -Wextra -Werror)
+if(TARGET PkgConfig::CHENGYIN_LIBSECRET)
+  target_compile_definitions(chengyin-sync PRIVATE CHENGYIN_HAVE_LIBSECRET)
+  target_link_libraries(chengyin-sync PRIVATE PkgConfig::CHENGYIN_LIBSECRET)
+endif()
+if(TARGET PkgConfig::CHENGYIN_SYNC_CURL)
+  target_link_libraries(chengyin-sync PRIVATE PkgConfig::CHENGYIN_SYNC_CURL)
+endif()
+target_link_libraries(chengyin-sync PRIVATE "${CHENGYIN_RUST_LIBRARY}" Threads::Threads ${CMAKE_DL_LIBS} m)
+install(TARGETS chengyin-sync RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 
 add_library(chengyin MODULE factory.cpp)
 set_target_properties(chengyin PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
@@ -216,6 +261,16 @@ if(BUILD_TESTING)
   else()
     message(STATUS "libcurl not found; skipping the desktop WebDAV sync tests")
   endif()
+
+  # The sync integration suite (stage 2, MYS-3170). It drives the real Engine through
+  # setConfig() and the real key path, and owns its own lexicon, profile and configuration
+  # directory. The credential round trips run against whatever Secret Service the session's
+  # bus offers; the suite skips (77) when there is none rather than passing vacuously.
+  add_executable(chengyin-sync-test test_sync.cpp)
+  target_link_libraries(chengyin-sync-test PRIVATE chengyin-engine)
+  target_compile_options(chengyin-sync-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+  add_test(NAME fcitx5-sync COMMAND chengyin-sync-test)
+  set_tests_properties(fcitx5-sync PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 
   add_executable(chengyin-reload-test test_dictionary_reload.cpp)
   target_link_libraries(chengyin-reload-test PRIVATE chengyin-engine)

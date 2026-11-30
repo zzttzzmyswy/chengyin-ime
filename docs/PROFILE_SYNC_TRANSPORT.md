@@ -2,6 +2,19 @@
 
 Windows 和 Linux 宿主通过 `platforms/common/webdav_sync.h` 交换学习快照。Rust 核心经 C ABI 完成合并和清除，传输层处理 HTTPS、重试和本地提交。[快照格式与合并规则](PROFILE_SYNC.md)
 
+## 分层
+
+| 层 | 位置 | 职责 |
+| --- | --- | --- |
+| 合并语义 | `crates/ime-core/src/sync.rs` | 信封格式、按来源贡献记账、清除边界 |
+| 传输 | `platforms/common/webdav_sync.*` | HTTPS、认证、重试、按设备写入、单文件事务 |
+| 宿主 | `platforms/common/sync_host.*`、`sync_settings.*` | 设置与设备身份、会话内单 worker、账户/目录作用域、两种清除 |
+| 字面平台 | `platforms/windows/credential_manager.*`、`platforms/fcitx5/secret_service_store.*` | 系统凭据库 |
+| 入口 | `platforms/windows/settings_ui.cpp`（同步页）、`platforms/fcitx5`（配置分组 + `chengyin-sync`） | 开关、地址、账户、凭据、立即同步、清除 |
+
+`sync_host` 与 `sync_settings` 是平台无关的，两端由同一组用例验证（`tests/sync_host_unit.cpp`、
+`platforms/windows/test_sync.cpp`、`platforms/fcitx5/test_sync.cpp`），因此 Windows 与 Fcitx 的行为不会各走一套。
+
 ## 宿主入口
 
 ```cpp
@@ -26,6 +39,22 @@ if (service.poll(status) && status.converged) {
 凭据提供器在每轮开始时由后台线程调用。临时凭据只进入 HTTPS 请求。宿主也可通过 `setCredentials` 提供保存在内存中的凭据，再用 `clearCredentials` 清除。设置页、Credential Manager 和 Secret Service 由宿主接入。
 
 `request()` 合并重复请求。已有轮次正在运行时，它可以排入下一轮。临时网络错误或本地版本冲突会触发后台重试。跨轮退避从 200 ms 增长到 30 s，手动请求可以提前唤醒。认证失败等待凭据更新，本地存储失败需检查文件后重试。`stop()` 在卸载线程等待当前操作结束。按键、上屏与候选选择线程只需通知宿主的异步保存队列。
+
+## 设置、设备身份与单 worker
+
+非秘密的半边存在学习档案同目录的 `sync.conf`（`Version=1`、`Account`、`Server`、`Directory`、`Enabled`），
+不含任何密码字段；`sync.device` 是 16 字节安装身份，首次创建后只读回、不重铸——重铸会让这台设备已经上传的远端
+信封失去归属。两者损坏时整份拒绝并保留原文件，旧设置继续生效。
+
+同一用户会话里只允许一个进程跑 worker：Windows 用 `Local\ChengyinIME.SyncOwner.<摘要>` 命名互斥量，
+Linux 用档案旁的 `flock`。其余进程是客户端，仍通过各自已有的通道（Windows `LearningEpoch`、Fcitx
+`ProfileStore::reload`）读到合并后的档案，因此多个应用共享一份合并结果，而不会各自轮询服务器、各自折叠同一个对端。
+
+换账户、换服务器或换目录就是换一个远端关系：原作用域的同步元数据与待办一并停放到 `sync.scopes/<摘要>/`，
+切回时原样恢复。为此离线清除给账户 A 留下的待办不会被投递给 B。
+
+凭据只按账户存放在系统凭据库（Windows Credential Manager / Secret Service），密码不进 `sync.conf`、
+不进日志、不进命令行、不进截图；切换账户后旧账户的凭据不会被复用，页面在保存新凭据前报告"凭据不可用"。
 
 ## 网络与回执
 
@@ -69,6 +98,15 @@ Basic 和 Digest 都可以使用应用专用密码。Digest 支持 MD5、qop=aut
 ```sh
 bash tests/webdav_sync_e2e.sh
 CARGO_PROFILE_TEST_OPT_LEVEL=3 bash scripts/check.sh
+# 宿主层（无网络、无凭据库）
+c++ -std=c++17 -Wall -Wextra -Werror -Iinclude -Iplatforms/common \
+  tests/sync_host_unit.cpp platforms/common/{sync_host,sync_settings,webdav_sync,webdav_crypto,webdav_curl}.cpp \
+  -Ltarget/release -lchengyin_ime -lcurl -Wl,-rpath,"$PWD/target/release" -pthread -o target/sync-host-test
+target/sync-host-test
+# Fcitx 5 接入（真实 Secret Service 需要私有会话总线，见 CI 的 fcitx5-sync-credentials 作业）
+ctest --test-dir build/fcitx5 -R 'fcitx5-sync'
+# Windows 原生（Credential Manager 往返）
+build/windows-msvc/Release/windows_sync_test.exe
 ```
 
 第一条命令使用回环 HTTPS 服务、临时证书和两个合成档案，覆盖 Basic/Digest、1+2 收敛、重复重放、离线清除、恢复、拒绝认证、超时、5xx、超大快照、上传回执丢失和上传中的学习。第二条还执行无网络的逐提交点恢复与写入失败测试。

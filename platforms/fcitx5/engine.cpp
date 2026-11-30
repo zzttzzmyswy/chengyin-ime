@@ -48,6 +48,7 @@
 #include <fcitx/userinterfacemanager.h>
 
 #include "engine.h"
+#include "secret_service_store.h"
 
 namespace chengyin {
 // The file this feature owns, relative to the package's own Fcitx data
@@ -399,6 +400,20 @@ Engine::Engine(fcitx::InputContextManager &manager, fcitx::EventLoop &loop, std:
         FCITX_WARN() << "Chengyin IM: " << profileWarning_;
     }
     dispatcher_.attach(&loop);
+    // The sync host is built from the path the profile store writes to, so the settings file,
+    // the installation identity and the parked per-account queues all live beside the profile
+    // the user already has. With no path there is nowhere to publish a merged profile either,
+    // so no host is created and the sync options simply do nothing this run.
+    if (!store_->path().empty()) {
+        sync_ = std::make_unique<sync::Host>(store_->path(),
+                                             std::make_shared<sync::SecretServiceCredentialStore>());
+        std::string syncError;
+        if (!sync_->load(syncError)) {
+            // A damaged settings or identity file is reported once and the sync stays off; the
+            // profile itself keeps working, which is the part the user cannot afford to lose.
+            FCITX_WARN() << "Chengyin IM sync: " << syncError;
+        }
+    }
     loader_ = std::make_unique<DictionaryLoader>([this](uint64_t request, DictionaryPtr dictionary, std::string error) {
         dispatcher_.schedule([this, request, dictionary = std::move(dictionary), error = std::move(error)]() mutable {
             loaded(request, std::move(dictionary), std::move(error));
@@ -406,6 +421,20 @@ Engine::Engine(fcitx::InputContextManager &manager, fcitx::EventLoop &loop, std:
     }, [bundled = config_.dictionaryPath.defaultValue()](const std::string &path) {
         return officialBases(path, bundled);
     });
+    // One cheap timer that publishes a finished round. The worker runs on its own thread and
+    // writes through the same atomic transaction an ordinary save uses; this only notices the
+    // new bytes and hands them to the master on the event loop, so no key event ever waits for
+    // the network and no session is handed a snapshot mid-composition.
+    if (sync_) {
+        constexpr uint64_t syncInterval = 1000000;
+        syncTimer_ = loop.addTimeEvent(CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + syncInterval, 0,
+            [this](fcitx::EventSourceTime *source, uint64_t) {
+                pollSync();
+                source->setNextInterval(syncInterval);
+                source->setOneShot();
+                return true;
+            });
+    }
     if (!config_.dictionaryPath.defaultValue().empty()) {
         subscriptionMarker_ = subscriptionMarker(config_.dictionaryPath.defaultValue());
         constexpr uint64_t interval = 30 * 1000000;
@@ -430,8 +459,12 @@ void Engine::checkDictionarySubscription() {
 }
 
 Engine::~Engine() {
+    syncTimer_.reset();
     subscriptionTimer_.reset();
     loader_->stop(); // no more callbacks can be scheduled after the join
+    // The sync worker is joined before the dispatcher detaches, so a round that finishes during
+    // unload cannot schedule a poll into a dispatcher that is already gone.
+    if (sync_) { sync_->stop(); }
     dispatcher_.detach(); // queued callbacks are discarded when dispatcher is destroyed
 }
 
@@ -460,9 +493,11 @@ void Engine::initializeConfig(const std::string &packagedBinary) {
     // option carries none, which reads back as the empty list and is exactly the
     // "base lexicon only" behaviour this platform had before.
     config_.dictionaries.setValue(*config.dictionaries);
+    config_.sync.setValue(*config.sync);
     // fcitx5-remote -r also checks for a staged clear/import. With an unchanged
     // disk profile, ordinary configuration reload keeps pending learning.
     adoptReloadedProfile();
+    adoptSyncSettings();
     if (adoptSettings()) { synchronizeAll(); }
     const auto &path = *config.dictionaryPath;
     auto entries = config.dictionarySources();
@@ -502,6 +537,9 @@ void Engine::setConfig(const fcitx::RawConfig &config) {
         return;
     }
     config_.load(config, true);
+    // The sync options travel with every other option: the config tool's Apply is the only path
+    // by which a user's account reaches the host.
+    adoptSyncSettings();
     const bool settingsChanged = adoptSettings();
     // Whether the lexicon itself has to be rebuilt: a new base path, or a list that
     // differs from the one the lexicon in use was built from -- an entry added,
@@ -762,6 +800,11 @@ bool Engine::learn(fcitx::InputContext *ic, State &state) {
     // Queueing is best-effort: a full queue or an unusable store drops the event
     // rather than delaying the keystroke. The selection is already in memory.
     store_->enqueue(key, keyLength, committed, textLength, state.matching);
+    // The owning process is told there is work; it is a flag plus a condition variable, so the
+    // key event pays nothing for the network. A process that is not the elected owner records
+    // nothing here and relies on its own reload, which is how several applications share one
+    // merged profile without several workers.
+    requestSync();
     return true;
 }
 
@@ -770,6 +813,98 @@ std::string Engine::profileError() const { return store_ ? store_->lastError() :
 ProfileStoreStats Engine::profileStats() const { return store_ ? store_->stats() : ProfileStoreStats{}; }
 
 bool Engine::flushLearning(uint64_t timeoutMs) { return store_ ? store_->flush(timeoutMs) : true; }
+
+// ---------------------------------------------------------------- multi-device sync
+
+void Engine::adoptSyncSettings() {
+    if (!sync_) { return; }
+    const auto &options = *config_.sync;
+    sync::Settings next;
+    next.enabled = *options.enabled;
+    next.serverUrl = *options.server;
+    next.directory = *options.directory;
+    next.account = *options.account;
+    std::string error;
+    // Applying a failed save leaves the running sync exactly as it was: the host writes the file
+    // first and refuses when it cannot, so the page and the worker cannot drift apart.
+    if (!sync_->applySettings(next, error) && !error.empty()) {
+        FCITX_WARN() << "Chengyin IM sync: " << error;
+    }
+}
+
+void Engine::requestSync() {
+    if (sync_) { sync_->request(); }
+}
+
+void Engine::pollSync() {
+    if (!sync_) { return; }
+    webdav::Status status;
+    if (!sync_->lastStatus(status)) { return; }
+    // A merged profile is adopted exactly the way a reload or an import is: a new master plus a
+    // new revision, which every idle session picks up and every busy one is retried for. This
+    // runs on the event loop in response to a finished round, never on a key event, so the input
+    // path never waits for a network round trip.
+    //
+    // Every *successful* round is published, not only the ones that report merged rows: a clear
+    // another device issued removes rows rather than merging any, so a round can be the one that
+    // matters and still report zero. `reload()` short-circuits when the file's bytes are unchanged,
+    // so a converged round that changed nothing costs one bounded read and no revision bump; the
+    // round that did commit a file written by the sync worker (which may be this very process)
+    // is the one that reaches the master.
+    if (status.error == webdav::ErrorKind::None) {
+        std::vector<uint8_t> adopted;
+        bool changed = false;
+        // `reload()` reads what the sync worker committed through the same atomic transaction the
+        // ordinary save uses, so the merged rows reach this process's master without the worker
+        // and the input path ever sharing a lock.
+        store_->reload(adopted, changed);
+        if (changed) {
+            auto replacement = std::unique_ptr<ChengyinProfile, decltype(&chengyin_profile_free)>(
+                chengyin_profile_new(adopted.empty() ? nullptr : adopted.data(), adopted.size()),
+                chengyin_profile_free);
+            if (replacement) {
+                master_ = std::move(replacement);
+                ++profileRevision_;
+                profileWarning_ = store_->warning();
+            }
+        }
+    }
+}
+
+bool Engine::syncBusy() const { return sync_ && sync_->busy(); }
+
+webdav::ClearOutcome Engine::clearLearning(std::string &error) {
+    webdav::ClearOutcome outcome;
+    error.clear();
+    if (!sync_) {
+        // No host means no profile path, which already means learning is off; there is nothing
+        // to clear and nothing to propagate.
+        error = "没有可写入的学习档案位置，学习本已关闭";
+        return outcome;
+    }
+    outcome = sync_->clearLearning(error);
+    if (!outcome.applied) { return outcome; }
+    // The clear is published the way every other replacement is: the store adopts the new bytes,
+    // the master is rebuilt from them and a new revision makes every idle session pick it up.
+    // A session in the middle of a composition keeps its snapshot and is retried afterwards, so
+    // the user's in-progress input is never disturbed.
+    std::vector<uint8_t> adopted;
+    bool changed = false;
+    store_->reload(adopted, changed);
+    auto replacement = std::unique_ptr<ChengyinProfile, decltype(&chengyin_profile_free)>(
+        chengyin_profile_new(adopted.empty() ? nullptr : adopted.data(), adopted.size()),
+        chengyin_profile_free);
+    if (replacement) {
+        master_ = std::move(replacement);
+        ++profileRevision_;
+    }
+    synchronizeAll();
+    return outcome;
+}
+
+bool Engine::lastSyncStatus(webdav::Status &out) const {
+    return sync_ && sync_->lastStatus(out);
+}
 
 void Engine::registerActions() {
     // A click is the framework's, not a key event's: the signal carries the context

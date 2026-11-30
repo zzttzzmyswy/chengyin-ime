@@ -9,6 +9,8 @@
 #include "preferences.h"
 #include "learning_writer.h"
 #include "configuration.h"
+#include "credential_manager.h"
+#include "sync_host.h"
 #include "punctuation.h"
 #include "language_bar.h"
 #ifdef CHENGYIN_FIXED_TEST_VOCABULARY
@@ -350,6 +352,49 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
                     writer_.reset();
                 }
             }
+            // The sync host is built only for a real (non-secure, non-fixture) service that has a
+            // profile to sync. Exactly one process per logon session becomes its worker; every
+            // other application's copy is a client that keeps reading the merged profile through
+            // the ordinary learning revision channel, so several applications share one merged
+            // profile without several pollers or several folds of the same peer.
+            {
+                const auto path = userFile(L"learning.profile");
+                if (!path.empty()) {
+                    try {
+                        auto store = std::make_shared<chengyin::sync::CredentialManagerStore>();
+                        // `path` is a wide path; the host takes UTF-8, the same encoding the rest
+                        // of the shared sync module uses for its own file names.
+                        std::string utf8;
+                        const int needed = WideCharToMultiByte(CP_UTF8, 0, path.data(),
+                                                               static_cast<int>(path.size()), nullptr, 0,
+                                                               nullptr, nullptr);
+                        if (needed > 0) {
+                            utf8.resize(static_cast<size_t>(needed));
+                            WideCharToMultiByte(CP_UTF8, 0, path.data(), static_cast<int>(path.size()),
+                                                utf8.data(), needed, nullptr, nullptr);
+                        }
+                        sync_ = std::make_unique<chengyin::sync::Host>(utf8, store);
+                        std::string syncError;
+                        if (!sync_->load(syncError)) {
+                            sync_.reset();
+                        } else {
+                            // A round that folded in a peer's confirmations, or completed a clear
+                            // another device issued, has just replaced the learning file this
+                            // process reads. Advancing the destructive generation is what every
+                            // application's watcher polls, so each of them reloads the merged
+                            // profile the same way it reloads after a clear or an import.
+                            //
+                            // Installed for a client as well: a client can become the worker later,
+                            // when the process that held the exclusion exits.
+                            sync_->setMergeObserver([] { notifyConfiguration(); });
+                            // Only the owner runs a worker; `start()` is a no-op for a client.
+                            sync_->start();
+                        }
+                    } catch (...) {
+                        sync_.reset();
+                    }
+                }
+            }
 #endif
         }
         english_ = preferences_.defaultEnglish;
@@ -518,6 +563,16 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
         pendingConfiguration_.reset();
         unbind();
         unsubscribeMode();
+        // The sync worker is joined before the writer it competes with is destroyed: it commits
+        // through the same files, and a round that finished after the writer was gone would
+        // publish a snapshot nothing can adopt.
+        if (sync_) {
+            try {
+                sync_->stop();
+            } catch (...) {
+            }
+            sync_.reset();
+        }
         writer_.reset();
         if (profile_) {
             chengyin_profile_free(profile_);
@@ -899,6 +954,11 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
                         chengyin_profile_free(profile_);
                     profile_ = snapshot;
                 }
+                // The worker queues the save; the sync host is told there is something new. Both
+                // are flag-and-condition-variable operations, so the key path pays no network or
+                // credential-store cost. A process that is not the elected owner does nothing
+                // here and keeps adopting the merged profile through the revision channel.
+                if (sync_) { sync_->request(); }
             }
         }
         // Text was changed: even if a later caret/UI operation fails, do not replay this key.
@@ -1407,6 +1467,11 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
     ShiftSwitch shift_;
     ChengyinProfile *profile_ = nullptr;
     std::unique_ptr<LearningWriter> writer_;
+    // The desktop sync host (stage 2, MYS-3170). Only the process that won the session-wide
+    // exclusion runs a worker; every other application's copy is a client that keeps adopting the
+    // merged profile through the ordinary learning revision channel. Declared after `writer_` so
+    // it is destroyed first: the host's worker is joined before the writer it competes with.
+    std::unique_ptr<chengyin::sync::Host> sync_;
     Ptr<ITfCompartment> openMode_, conversionMode_;
     DWORD openCookie_ = TF_INVALID_COOKIE, conversionCookie_ = TF_INVALID_COOKIE;
     bool settingMode_ = false;

@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The host half of desktop learning sync (stage 2, MYS-3170).
+//
+// `webdav_sync.cpp` is the transport: HTTPS, retries, the device envelope, one atomic local
+// commit. `sync_settings.cpp` is the saved configuration and the installation identity. This
+// file is what a settings page and an input-method process actually talk to, and it owns the
+// decisions neither of those may make on its own:
+//
+//  1. **Which process runs the worker.** A TSF installation runs one process per application
+//     that loaded the DLL, and Fcitx runs one plugin process per session; letting each of them
+//     poll a WebDAV server would multiply the traffic and have several fold the same peer into
+//     one profile at once. One process per user session therefore holds a named exclusion and
+//     runs the only worker; the others keep reading the merged profile from disk through the
+//     channel their platform already has (`LearningEpoch` on Windows, `ProfileStore::reload`
+//     on Fcitx).
+//
+//  2. **Which account and directory a pending queue belongs to.** Changing either one starts a
+//     different remote relationship, so the local sync metadata and the to-do queue are parked
+//     under the scope they were written for and restored when that scope comes back. A
+//     half-finished upload to account A is never delivered to account B, and switching back to
+//     A resumes it.
+//
+//  3. **What "clear learning records" means.** With sync off it empties this copy only. With
+//     sync on it is one operation over this copy *and* the synced history of the same scope,
+//     exactly as the product decision on MYS-3145 states. Both are local commits; the network
+//     part is queued for the process that holds the worker, so a clear works while offline.
+//
+//  4. **When learning may be merged.** Never on the thread that handled a keystroke. The only
+//     entry points that touch the network are `request()` (non-blocking) and the worker.
+//
+// Every rule here is platform-neutral, so Windows and Fcitx 5 are verified by the same tests
+// (`tests/sync_host_unit.cpp`) and cannot drift apart. The only platform-specific piece is the
+// credential store, which is injected.
+#pragma once
+
+#include "sync_settings.h"
+#include "webdav_sync.h"
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace chengyin {
+namespace sync {
+
+// The platform credential store: Windows Credential Manager, or the Secret Service on Linux.
+// Only the secret is stored; the account is the store key, so two accounts never share an entry
+// and changing the account cannot overwrite the old one.
+//
+// Every implementation keeps the secret out of `error` and out of any log line, and reports a
+// locked or unreadable store as `Locked`/`Failed` rather than as "no password", so the settings
+// page can say "unlock the keyring" instead of "wrong password".
+class CredentialStore {
+  public:
+    virtual ~CredentialStore() = default;
+    enum class Result {
+        Stored,  // the secret is in `secret`
+        Missing, // nothing is stored for this account
+        Locked,  // the store exists but could not be read (locked, denied)
+        Failed,  // an unexpected storage error
+    };
+    virtual Result load(const std::string &account, std::string &secret, std::string &error) = 0;
+    virtual bool store(const std::string &account, const std::string &secret,
+                       std::string &error) = 0;
+    virtual bool erase(const std::string &account, std::string &error) = 0;
+};
+
+// The settings page's view of one account's stored secret. Never holds the secret itself.
+struct CredentialState {
+    CredentialStore::Result result = CredentialStore::Result::Missing;
+    bool ready() const { return result == CredentialStore::Result::Stored; }
+    // Fixed Chinese text; never the platform store's own error text, which could name a path,
+    // a collection or an attribute.
+    std::string headline() const;
+};
+
+// A digest of what a pending queue belongs to: server, directory and account. Short enough for
+// a directory name, long enough that two scopes do not collide by accident.
+std::string scopeId(const Settings &);
+
+// One host per process. The constructor performs no I/O; `load()` is what reads the files.
+class Host {
+  public:
+    // `profilePath` is the learning profile this host syncs (`learning.profile` on Windows,
+    // `profile.bin` on Fcitx); the settings, identity and parked scopes live beside it.
+    Host(std::string profilePath, std::shared_ptr<CredentialStore>);
+    ~Host();
+    Host(const Host &) = delete;
+    Host &operator=(const Host &) = delete;
+
+    // Reads the saved settings and identity, takes the session-wide worker exclusion and builds
+    // the transport. False when the settings or the identity file is damaged: the caller keeps
+    // everything as it was and reports `error`, which is fixed text.
+    bool load(std::string &error);
+
+    const Settings &settings() const { return settings_; }
+    // Drives the settings page. Reads only in-memory state: no network, no credential store.
+    Assessment assessment() const;
+    // The newest round's outcome; false when no round has finished in this process.
+    bool lastStatus(webdav::Status &out) const;
+    // The last credential store answer, refreshed by `refreshCredential()`.
+    CredentialState credentialState() const;
+
+    // Persists the settings, parks/restores the pending queue when the scope changed and
+    // reconfigures the worker. False when the file could not be written, in which case nothing
+    // changed. Never reads the credential store and never performs a request.
+    bool applySettings(const Settings &, std::string &error);
+    // Stores one account's secret; `secret` is wiped before returning either way. When the
+    // account is the configured one, the next round uses the new secret.
+    bool storeCredential(const std::string &account, std::string &secret, std::string &error);
+    // Removes the configured account's stored secret. The rest of the settings stay, so the page
+    // shows "no credential" rather than losing the server address the user typed.
+    bool forgetCredential(std::string &error);
+    // Reads the configured account's secret once and remembers only whether it was usable.
+    bool refreshCredential();
+
+    // Starts the worker when this process holds the exclusion, sync is on and an account is
+    // configured. Safe to call repeatedly; a client process simply never starts one.
+    void start();
+    // Stops and joins this host's worker. Bounded by one in-flight request.
+    void stop();
+    // Asks for a round. Non-blocking and coalescing; a no-op on a client process.
+    void request();
+    // True while a round is running or queued in this process.
+    bool busy() const;
+
+    // Empties this copy's learning and, with sync on, queues the same clear for the synced
+    // history of this scope. Bounded local work only: no request happens here.
+    webdav::ClearOutcome clearLearning(std::string &error);
+
+    // Called on the worker after a round that changed this device's learning — rows merged from a
+    // peer, or a clear another device propagated — so the host can publish the new snapshot to
+    // its own readers. It runs on the sync worker, never on a key event, and must not block: the
+    // Windows adapter advances the learning generation (which every process polls) and the Fcitx
+    // adapter leaves it unset because its engine already polls the file.
+    void setMergeObserver(std::function<void()> observer);
+
+    // True when this process holds the session-wide worker exclusion.
+    bool owner() const { return owner_; }
+    // Where the active sync state lives, for diagnostics and for tests.
+    const std::string &activeSyncPath() const { return syncPath_; }
+    const std::string &profilePath() const { return profilePath_; }
+
+  private:
+    // Builds the transport and service for the current settings. Stops any previous one.
+    void reconfigure();
+    // Parks the outgoing scope's files and restores the incoming one's.
+    void adoptScope();
+    // Reads one secret for the configured account. Never retained.
+    webdav::Credentials readCredential();
+    bool takeOwnership();
+    void releaseOwnership();
+
+    std::string profilePath_;
+    std::shared_ptr<CredentialStore> credentials_;
+    Settings settings_;
+    std::array<uint8_t, kDeviceBytes> device_{};
+    std::string settingsPath_;
+    std::string devicePath_;
+    std::string syncPath_;
+    // The scope the active files were written for, from `<profile>.sync.scope`.
+    std::string activeScope_;
+    std::shared_ptr<webdav::SyncService> service_;
+    bool owner_ = false;
+    std::atomic<bool> started_{false};
+    // Guards `settings_`, `credentialState_` and `activeScope_`.
+    mutable std::mutex mutex_;
+    CredentialState credentialState_;
+    // Park and restore run under their own lock so two settings saves cannot interleave them.
+    std::mutex scopeMutex_;
+    // Invoked on the worker when a round changed this device's learning.
+    std::function<void()> mergeObserver_;
+    std::thread cadence_;
+    std::mutex cadenceMutex_;
+    std::condition_variable cadenceWake_;
+    bool cadenceStop_ = false;
+    // The session-wide exclusion's handles; released in the destructor.
+#ifdef _WIN32
+    void *ownerHandle_ = nullptr;
+#else
+    int ownerFd_ = -1;
+#endif
+};
+
+} // namespace sync
+} // namespace chengyin

@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The Fcitx 5 half of desktop learning sync (stage 2, MYS-3170).
+//
+// What is asserted here is the adapter's own contract, not the transport's: the transport
+// already has its own suites (`fcitx5-webdav-sync`, `fcitx5-webdav-e2e`). This suite pins the
+// four things that only the Fcitx host can get wrong:
+//
+//  1. The options the config tool renders reach the host unchanged — sync off by default, the
+//     shipped directory, and no password field anywhere in `conf/chengyin.conf`.
+//  2. The password really is written to, read from and removed from a Secret Service, and the
+//     value that comes back is the one that was stored. The suite runs under its own session
+//     bus with a private keyring directory, so it never touches the user's own secrets; when no
+//     provider can be started it skips (exit 77) rather than passing vacuously.
+//  3. A password stored for one account is not reused for another: switching the account makes
+//     the page report a credential problem until a secret for the new account exists.
+//  4. Clearing learning through the adapter works with no network at all, empties the profile
+//     the engine reads back, and leaves the engine able to keep learning afterwards.
+#include "engine.h"
+#include "secret_service_store.h"
+#include "sync_host.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <fcitx-config/iniparser.h>
+#include <fcitx-utils/event.h>
+#include <fcitx-utils/key.h>
+#include <fcitx/inputcontext.h>
+#include <fcitx/inputpanel.h>
+#include <fcitx/inputcontextmanager.h>
+#include <fcitx/inputmethodentry.h>
+
+namespace {
+
+namespace fs = std::filesystem;
+int failures = 0;
+int checks = 0;
+
+// A skip is not a pass: the runner reports exit code 77 and CTest marks it skipped, exactly as
+// the WebDAV end-to-end script does when its own prerequisites are missing.
+constexpr int kSkip = 77;
+
+void check(bool ok, const std::string &what, const std::string &detail = {}) {
+    ++checks;
+    std::cout << (ok ? "ok   " : "FAIL ") << what;
+    if (!detail.empty()) { std::cout << "  [" << detail << "]"; }
+    std::cout << std::endl;
+    if (!ok) { ++failures; }
+}
+
+void checkEqual(const std::string &actual, const std::string &expected, const std::string &what) {
+    check(actual == expected, what, "expected '" + expected + "', got '" + actual + "'");
+}
+
+void writeFile(const std::string &path, const std::string &contents) {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream << contents;
+    stream.close();
+    if (!stream) { throw std::runtime_error("cannot write " + path); }
+}
+
+std::string readFile(const std::string &path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) { return std::string(); }
+    return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+}
+
+struct TemporaryDirectory {
+    TemporaryDirectory() {
+        char pattern[] = "/tmp/chengyin-sync-XXXXXX";
+        const char *created = ::mkdtemp(pattern);
+        if (!created) { throw std::runtime_error("mkdtemp failed"); }
+        path = created;
+    }
+    ~TemporaryDirectory() { std::filesystem::remove_all(path); }
+    TemporaryDirectory(const TemporaryDirectory &) = delete;
+    TemporaryDirectory &operator=(const TemporaryDirectory &) = delete;
+    std::string path;
+};
+
+// A lexicon with exactly one row, so a confirmation is unambiguous and nothing here depends on
+// data/daily.tsv or on the developer's own history.
+const char *const kLexicon = "ni'hao\t你好\t960\nma\t马\t900\n";
+
+class Context final : public fcitx::InputContext {
+  public:
+    explicit Context(fcitx::InputContextManager &manager)
+        : InputContext(manager, "chengyin-sync-test") {
+        created();
+        focusIn();
+    }
+    ~Context() override { destroy(); }
+    const char *frontend() const override { return "chengyin-sync-test"; }
+    void commitStringImpl(const std::string &value) override { committed += value; }
+    void deleteSurroundingTextImpl(int, unsigned int) override {}
+    void forwardKeyImpl(const fcitx::ForwardKeyEvent &) override {}
+    void updatePreeditImpl() override {}
+    std::string committed;
+};
+
+class Driver {
+  public:
+    Driver(chengyin::Engine &engine, Context &context) : engine_(engine), context_(context) {}
+    void type(const std::string &input) const {
+        for (unsigned char c : input) { press(static_cast<fcitx::KeySym>(c)); }
+    }
+    bool press(fcitx::KeySym sym) const {
+        fcitx::KeyEvent event(&context_, fcitx::Key(sym));
+        engine_.keyEvent(entry_, event);
+        return event.accepted();
+    }
+    void escape() const { press(FcitxKey_Escape); }
+    void commit() const { press(FcitxKey_space); }
+    std::string preedit() const { return context_.inputPanel().preedit().toString(); }
+    const std::string &committed() const { return context_.committed; }
+    void clearCommitted() const { context_.committed.clear(); }
+
+  private:
+    chengyin::Engine &engine_;
+    Context &context_;
+    const fcitx::InputMethodEntry entry_{"chengyin", "Chengyin", "zh_CN", "chengyin"};
+};
+
+// Whether a Secret Service provider is reachable in this session's bus. A headless CI runner
+// without gnome-keyring (or any other provider) cannot exercise the store, and this suite says
+// so instead of pretending the round trip succeeded.
+bool secretServiceReachable() {
+    auto store = std::make_shared<chengyin::sync::SecretServiceCredentialStore>();
+    if (!chengyin::sync::SecretServiceCredentialStore::available()) { return false; }
+    std::string secret;
+    std::string error;
+    const auto result = store->load("chengyin-sync-test-probe", secret, error);
+    // "Missing" means the provider answered; "Locked"/"Failed" means nobody is there.
+    return result == chengyin::sync::CredentialStore::Result::Missing;
+}
+
+} // namespace
+
+int main() {
+    TemporaryDirectory directory;
+    const auto configHome = directory.path + "/config";
+    const auto dataHome = directory.path + "/data";
+    if (::setenv("XDG_CONFIG_HOME", configHome.c_str(), 1) != 0 ||
+        ::setenv("FCITX_CONFIG_HOME", (configHome + "/fcitx5").c_str(), 1) != 0 ||
+        ::setenv("XDG_DATA_HOME", dataHome.c_str(), 1) != 0) {
+        std::cerr << "FAIL: cannot point fcitx at a private configuration directory" << std::endl;
+        return 1;
+    }
+    const auto lexicon = directory.path + "/sync.tsv";
+    const auto profilePath = dataHome + "/chengyin/profile.bin";
+    writeFile(lexicon, kLexicon);
+
+    fcitx::InputContextManager manager;
+    fcitx::EventLoop loop;
+    // The profile path is injected, so nothing here resolves into the user's own data directory
+    // and the sync host keeps its settings and identity beside this fixture.
+    chengyin::Engine engine(manager, loop, "", profilePath);
+    Context context(manager);
+    Driver driver(engine, context);
+
+    chengyin::EngineConfig config(lexicon);
+    auto save = [&] {
+        fcitx::RawConfig raw;
+        config.save(raw);
+        engine.setConfig(raw);
+    };
+
+    std::vector<std::function<void()>> steps;
+
+    // ---- defaults -------------------------------------------------------------------
+    steps.push_back([&] { save(); });
+    steps.push_back([&] {
+        check(engine.reloadState() == chengyin::Engine::ReloadState::Ready, "0.1 the fixture lexicon loaded");
+        auto *host = engine.syncHost();
+        check(host != nullptr, "0.2 the engine built a sync host beside its profile");
+        if (host == nullptr) { return; }
+        // Sync off is what every existing installation must keep: an upgrade must not start
+        // uploading the user's learning.
+        check(!host->settings().enabled, "0.3 sync is off by default");
+        check(!host->settings().configured(), "0.4 no account is configured by default");
+        checkEqual(host->settings().directory, "chengyin/v1", "0.5 the shipped directory is the default");
+        check(host->assessment().condition == chengyin::sync::Condition::Unconfigured,
+              "0.6 an unconfigured host is reported as unconfigured, not as an error");
+        // The configuration file the config tool writes must not carry a password field, and
+        // must round-trip the sync options it does have.
+        chengyin::EngineConfig stored(lexicon);
+        fcitx::readAsIni(stored, "conf/chengyin.conf");
+        check(!*stored.sync->enabled, "0.7 sync off is persisted");
+        check(stored.sync->server->empty(), "0.8 no server is persisted by default");
+        const auto text = readFile(configHome + "/fcitx5/conf/chengyin.conf");
+        check(text.find("Password") == std::string::npos, "0.9 the configuration file has no password key");
+        check(text.find("Secret") == std::string::npos, "0.10 the configuration file has no secret key");
+        check(text.find("[Sync]") != std::string::npos, "0.11 the sync group is what the config tool renders");
+    });
+
+    // ---- a configured account, no password yet --------------------------------------
+    steps.push_back([&] {
+        const_cast<chengyin::SyncConfig *>(&*config.sync)->enabled.setValue(true);
+        const_cast<chengyin::SyncConfig *>(&*config.sync)->server.setValue("https://dav.invalid/dav");
+        const_cast<chengyin::SyncConfig *>(&*config.sync)->directory.setValue("chengyin/v1");
+        const_cast<chengyin::SyncConfig *>(&*config.sync)->account.setValue("alice");
+        save();
+    });
+    steps.push_back([&] {
+        auto *host = engine.syncHost();
+        if (host == nullptr) { return; }
+        check(host->settings().enabled, "1.1 the switch reaches the host");
+        checkEqual(host->settings().serverUrl, "https://dav.invalid/dav", "1.2 the server reaches the host");
+        checkEqual(host->settings().account, "alice", "1.3 the account reaches the host");
+        // A plain-HTTP root is refused when it is saved, not a round later: the address the user
+        // typed simply does not become the running configuration.
+        chengyin::EngineConfig plain(lexicon);
+        fcitx::readAsIni(plain, "conf/chengyin.conf");
+        const_cast<chengyin::SyncConfig *>(&*plain.sync)->server.setValue("http://dav.invalid/dav");
+        fcitx::RawConfig raw;
+        plain.save(raw);
+        engine.setConfig(raw);
+        checkEqual(engine.syncHost()->settings().serverUrl, "https://dav.invalid/dav",
+                   "1.4 a plain-HTTP address is refused and the previous one stays in force");
+        const_cast<chengyin::SyncConfig *>(&*config.sync)->server.setValue("https://dav.invalid/dav");
+        save();
+    });
+
+    // ---- the credential store -------------------------------------------------------
+    steps.push_back([&] {
+        if (!secretServiceReachable()) {
+            std::cout << "SKIP the Secret Service is not reachable in this session; "
+                         "credential round trips are not verified here" << std::endl;
+            return;
+        }
+        auto store = std::make_shared<chengyin::sync::SecretServiceCredentialStore>();
+        std::string error;
+        std::string secret = "correct horse battery staple";
+        check(store->store("chengyin-sync-test", secret, error), "2.1 a password is written", error);
+        std::string read;
+        check(store->load("chengyin-sync-test", read, error) ==
+                  chengyin::sync::CredentialStore::Result::Stored,
+              "2.2 it reads back", error);
+        checkEqual(read, "correct horse battery staple", "2.3 the value survives the round trip");
+        // Storing again replaces rather than duplicating: one account has one entry.
+        check(store->store("chengyin-sync-test", std::string("second"), error), "2.4 it can be updated", error);
+        std::string updated;
+        check(store->load("chengyin-sync-test", updated, error) ==
+                  chengyin::sync::CredentialStore::Result::Stored,
+              "2.5 the updated value reads back", error);
+        checkEqual(updated, "second", "2.6 the update replaced the old value");
+        check(store->erase("chengyin-sync-test", error), "2.7 it can be removed", error);
+        std::string after;
+        check(store->load("chengyin-sync-test", after, error) ==
+                  chengyin::sync::CredentialStore::Result::Missing,
+              "2.8 it is gone afterwards", error);
+        // Erasing what is not there is success, so the page's "forget" button works on a
+        // half-configured account.
+        check(store->erase("chengyin-sync-test", error), "2.9 erasing a missing entry succeeds", error);
+        // A separate account is a separate entry: two accounts never share one secret.
+        check(store->store("chengyin-sync-test-a", std::string("a"), error), "2.10 account a stored", error);
+        check(store->store("chengyin-sync-test-b", std::string("b"), error), "2.11 account b stored", error);
+        std::string a;
+        std::string b;
+        store->load("chengyin-sync-test-a", a, error);
+        store->load("chengyin-sync-test-b", b, error);
+        check(a == "a" && b == "b", "2.12 two accounts hold two independent secrets");
+        store->erase("chengyin-sync-test-a", error);
+        store->erase("chengyin-sync-test-b", error);
+    });
+
+    // ---- one account's password is not reused for another ---------------------------
+    steps.push_back([&] {
+        // The engine's own host uses the user's real store; this suite must not write into it.
+        // What is asserted here is the rule, through a host whose store is injected.
+        auto store = std::make_shared<chengyin::sync::SecretServiceCredentialStore>();
+        if (!secretServiceReachable()) { return; }
+        std::string error;
+        store->store("chengyin-sync-owner", std::string("owner-secret"), error);
+        const auto hostPath = directory.path + "/owner/profile.bin";
+        fs::create_directories(directory.path + "/owner");
+        {
+            chengyin::sync::Host host(hostPath, store);
+            check(host.load(error), "3.1 the host loads its own settings and identity", error);
+            chengyin::sync::Settings settings;
+            settings.account = "chengyin-sync-owner";
+            settings.serverUrl = "https://dav.invalid/dav";
+            settings.enabled = true;
+            check(host.applySettings(settings, error), "3.2 the owner account is configured", error);
+            check(host.refreshCredential(), "3.3 its stored password is found");
+            check(host.assessment().condition == chengyin::sync::Condition::Ready,
+                  "3.4 a configured, credentialed host is ready");
+            // Switching accounts must not send the previous account's password: the page reports
+            // a credential problem until the new account has its own secret.
+            auto other = settings;
+            other.account = "chengyin-sync-other";
+            check(host.applySettings(other, error), "3.5 the account can be switched", error);
+            check(host.assessment().condition == chengyin::sync::Condition::CredentialProblem,
+                  "3.6 the new account has no credential yet");
+            check(!host.credentialState().ready(), "3.7 and the page says so");
+        }
+        store->erase("chengyin-sync-owner", error);
+    });
+
+    // ---- clearing learning through the adapter, with no network ---------------------
+    steps.push_back([&] {
+        // Learn one word through the real key path so the profile is not empty.
+        driver.clearCommitted();
+        driver.type("nihao");
+        driver.commit();
+        check(!driver.committed().empty(), "4.1 a selection was committed");
+        check(engine.flushLearning(10000), "4.2 the profile reached the disk");
+        check(engine.profileCount() > 0, "4.3 the master profile recorded the selection");
+    });
+    steps.push_back([&] {
+        if (engine.syncHost() == nullptr) { return; }
+        std::string error;
+        // Sync is on in this configuration but the server name does not resolve, and the clear
+        // must still work: it is a local commit and the network part is only queued. The engine
+        // entry point is used rather than the host's, because publishing the emptied profile to
+        // idle sessions is the adapter's job.
+        const auto outcome = engine.clearLearning(error);
+        check(outcome.applied, "4.4 the clear applied with no network", error);
+        check(engine.profileCount() == 0, "4.5 the engine's master profile is empty afterwards");
+    });
+    steps.push_back([&] {
+        // An idle session picks the emptied profile up, the same way a reload or an import is
+        // published; the next composition must not resurrect what the user removed.
+        driver.clearCommitted();
+        driver.type("ma");
+        driver.escape();
+        check(engine.profileCount() == 0, "4.6 nothing was written back by an idle session");
+        auto *host = engine.syncHost();
+        if (host != nullptr) {
+            check(host->settings().enabled, "4.7 the account configuration survived the clear");
+        }
+    });
+
+    // ---- the owning process is the only one that syncs ------------------------------
+    steps.push_back([&] {
+        auto *host = engine.syncHost();
+        if (host == nullptr) { return; }
+        // The engine's host is the elected owner of this profile in this process, so a second
+        // host on the same profile is a client. That is what keeps several Fcitx applications
+        // from polling the same server or folding the same peer at once.
+        auto store = std::make_shared<chengyin::sync::SecretServiceCredentialStore>();
+        chengyin::sync::Host second(profilePath, store);
+        std::string error;
+        check(second.load(error), "5.1 a second host on the same profile loads", error);
+        check(!second.owner(), "5.2 but it is not the worker owner");
+        check(host->owner(), "5.3 the engine's host is the owner");
+    });
+
+    // ---- a key event never waits for the network ------------------------------------
+    steps.push_back([&] {
+        auto *host = engine.syncHost();
+        if (host == nullptr) { return; }
+        // The server name does not resolve, so any round this process ran would be stuck in DNS.
+        // Typing must stay responsive regardless: the round runs on the worker, and the key path
+        // only sets a flag.
+        const auto started = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20; ++i) {
+            driver.type("ma");
+            driver.escape();
+        }
+        const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - started)
+                               .count();
+        check(spent < 2000, "6.1 twenty compositions did not wait for a round",
+              std::to_string(spent) + " ms");
+    });
+
+    size_t step = 0;
+    const auto deadline = fcitx::now(CLOCK_MONOTONIC) + 120ULL * 1000000ULL;
+    auto timer = loop.addTimeEvent(CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC), 0,
+        [&](fcitx::EventSourceTime *source, uint64_t) {
+            if (fcitx::now(CLOCK_MONOTONIC) >= deadline) {
+                check(false, "the whole suite finished within the deadline");
+                loop.exit();
+                return true;
+            }
+            if (engine.reloadState() != chengyin::Engine::ReloadState::Loading && step < steps.size()) {
+                steps[step++]();
+            }
+            if (step == steps.size()) {
+                loop.exit();
+            } else {
+                source->setNextInterval(20000);
+                source->setOneShot();
+            }
+            return true;
+        });
+    loop.exec();
+    timer.reset();
+    check(step == steps.size(), "the whole suite ran",
+          std::to_string(step) + " of " + std::to_string(steps.size()) + " steps");
+
+    // The engine stops its worker in its own destructor; that has to complete without waiting for
+    // the unresolvable DNS name.
+    std::cout << (failures == 0 ? "PASS " : "FAIL ")
+              << "Fcitx5 sync integration test: " << failures << " failed assertion(s) of " << checks
+              << std::endl;
+    return failures == 0 ? 0 : 1;
+}

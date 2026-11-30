@@ -98,6 +98,24 @@ FCITX_CONFIGURATION(CorrectionConfig,
                                 {&repeat, CHENGYIN_CORRECT_REPEAT, "repeat"}}};
                     })
 
+// The WebDAV learning-sync options (stage 2, MYS-3170). A sub-configuration so the config tool
+// groups them under one heading; the password is deliberately NOT an option — it belongs in the
+// system credential store (Secret Service), written through the addon and never through
+// `conf/chengyin.conf`, a command line or a log.
+//
+// Every field defaults to the value an existing installation already has: sync off, the shipped
+// directory, no account. An upgraded profile therefore keeps learning locally and touches no
+// network until the user fills this in.
+FCITX_CONFIGURATION(SyncConfig,
+                    fcitx::Option<bool> enabled{this, "Enabled",
+                        "通过 WebDAV 在多设备之间同步学习记录（默认关闭）", false};
+                    fcitx::Option<std::string> server{this, "Server",
+                        "WebDAV 服务根（必须以 https:// 开头，例如 https://dav.example/remote.php/dav/files/me）", ""};
+                    fcitx::Option<std::string> directory{this, "Directory",
+                        "同步目录（位于服务根之下，每台设备各写一个文件）", "chengyin/v1"};
+                    fcitx::Option<std::string> account{this, "Account",
+                        "账户名；密码用 chengyin-sync 工具保存到系统凭据库，不要写入配置文件", ""};)
+
 // One entry of the attached-lexicon list. This is a sub-configuration rather than
 // a plain string so the framework's own list editor renders it as a list of
 // entries it can add to and remove from; `Enabled` defaults to true, which is what
@@ -158,7 +176,8 @@ public:
           correction{this, "Correction", "常见键盘失误", CorrectionConfig{}},
           dictionaries{this, "Dictionaries",
               "附加词库：每项一个文件，可单独启用或停用；与基础词库（DictionaryPath）合并使用",
-              {}} {}
+              {}},
+          sync{this, "Sync", "多设备同步（WebDAV）", SyncConfig{}} {}
     const char *typeName() const override { return "ChengyinConfig"; }
 
     // The attached list in the form the loader takes. An entry whose Path is blank
@@ -238,6 +257,10 @@ public:
     // free-text field; a profile written before this option existed simply reads
     // back empty.
     fcitx::Option<std::vector<DictionaryEntryConfig>> dictionaries;
+    // The WebDAV learning-sync options. Part of EngineConfig rather than a separate addon so one
+    // configuration file describes one installation; a profile written before sync existed reads
+    // back the defaults, which is sync off.
+    fcitx::Option<SyncConfig> sync;
 };
 
 // Everything the adapter pushes into a session, in a form that is cheap to

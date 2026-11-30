@@ -28,6 +28,19 @@ if pkg-config --exists libcurl; then
         -Ltarget/release -lchengyin_ime -lcurl -Wl,-rpath,"$PWD/target/release" \
         -pthread -o target/webdav-sync-test
     target/webdav-sync-test
+    # The host layer both desktops share (stage 2, MYS-3170): saved settings, the installation
+    # identity, the session-wide worker election, parked per-account queues and the two clear
+    # scopes. No network, no credential store, no personal data.
+    c++ -std=c++17 -Wall -Wextra -Werror -UNDEBUG -Iinclude -Iplatforms/common \
+        tests/sync_host_unit.cpp \
+        platforms/common/sync_host.cpp \
+        platforms/common/sync_settings.cpp \
+        platforms/common/webdav_sync.cpp \
+        platforms/common/webdav_crypto.cpp \
+        platforms/common/webdav_curl.cpp \
+        -Ltarget/release -lchengyin_ime -lcurl -Wl,-rpath,"$PWD/target/release" \
+        -pthread -o target/sync-host-test
+    target/sync-host-test
     bash tests/webdav_sync_e2e.sh
 else
     echo "libcurl development files are absent; skipping the desktop WebDAV sync tests" >&2

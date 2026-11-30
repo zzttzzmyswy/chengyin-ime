@@ -5,6 +5,8 @@
 #include "update.h"
 #include "official_dictionary.h"
 #include "theme_art.h"
+#include "sync_host.h"
+#include "credential_manager.h"
 #include <commdlg.h>
 #include <commctrl.h>
 #include <shellapi.h>
@@ -14,6 +16,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cwchar>
+#include <functional>
+#include <memory>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -25,11 +29,24 @@ constexpr UINT kDictionaryUpdated = WM_APP + 56;
 constexpr UINT kDictionaryInspected = WM_APP + 57;
 constexpr UINT_PTR kInspectDictionaryTimer = 1;
 constexpr int kSave = 100, kDefaults = 101;
-const wchar_t *kNames[] {L"输入", L"候选", L"主题", L"词库", L"学习", L"输入测试", L"关于", L"模糊音"};
+const wchar_t *kNames[] {L"输入", L"候选", L"主题", L"词库", L"学习", L"输入测试", L"关于", L"模糊音", L"同步"};
 struct Control {
     HWND window;
     int x, y, width, height;
 };
+// The page-building helpers `buildPage` defines as lambdas. The sync page is a member method so
+// its state lives with the rest of the settings, but its controls have to be laid out by those
+// same helpers; passing them in is what keeps one geometry and one scrolling model.
+struct PageHelpers {
+    std::function<void(const wchar_t *)> begin;
+    std::function<void()> end;
+    std::function<void(const wchar_t *)> paragraph;
+    std::function<void(int, const wchar_t *, bool)> checkbox;
+    // A plain label at a given position, so the sync page can put its field captions where it
+    // wants them rather than at the fixed indent `paragraph` uses.
+    std::function<void(const wchar_t *, int, int, int, int)> label;
+};
+
 class Settings {
   public:
     Settings(HINSTANCE instance, int page): instance_(instance),
@@ -105,6 +122,28 @@ class Settings {
     bool updating_ = false;
     std::vector<DictionaryEntry> dictionaries_;
     std::atomic<bool> importing_{false};
+    // ---- multi-device sync (stage 2, MYS-3170) ----
+    // The host owns the settings file, the installation identity and the session-wide worker
+    // election; this page only edits a draft and hands it over on Apply. It is created on first
+    // use, so opening the settings window never touches the network or the credential store.
+    std::unique_ptr<sync::Host> syncHost_;
+    sync::Settings syncDraft_{};
+    // The three non-secret field values, kept so a page rebuild (a tab switch, a DPI change) does
+    // not lose what was typed. The password is deliberately absent: it lives only in its own
+    // control, is handed to the credential store once, and is never kept here.
+    std::wstring syncServer_, syncDirectory_, syncAccount_;
+    std::wstring syncMessage_;
+    bool syncMessageError_ = false;
+    void ensureSyncHost();
+    // Reads the three non-secret fields from their controls into the draft. Called before any
+    // action that acts on what the user typed, so a value typed but not applied is not lost.
+    void readSyncFields();
+    void buildSyncPage(int &y, const PageHelpers &);
+    bool applySyncSettings();
+    void saveSyncCredential();
+    void forgetSyncCredential();
+    void syncNow();
+    void setSyncMessage(const std::wstring &, bool error = false);
 };
 void Settings::releaseFonts() {
     if (body_)
@@ -219,6 +258,227 @@ void Settings::testFields(int &y) {
         }
     }
 }
+// ---------------------------------------------------------------- multi-device sync
+
+namespace {
+// The page's own fixed strings. Anything derived from a round is built from counters and
+// `webdav::errorName` only, so no URL, account, spelling or text ever reaches a control.
+std::wstring widenUtf8(const std::string &text) {
+    if (text.empty()) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), needed);
+    return out;
+}
+std::string narrowUtf8(const std::wstring &text) {
+    if (text.empty()) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0,
+                                           nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+// The condition word the page shows for a finished round.
+const wchar_t *conditionText(sync::Condition condition) {
+    switch (condition) {
+    case sync::Condition::Unconfigured: return L"未启用";
+    case sync::Condition::Ready: return L"已配置，等待同步";
+    case sync::Condition::Syncing: return L"正在同步…";
+    case sync::Condition::Synced: return L"已同步";
+    case sync::Condition::Pending: return L"离线，待续传（本机学习照常）";
+    case sync::Condition::CredentialProblem: return L"凭据不可用";
+    case sync::Condition::ConfigurationProblem: return L"同步配置有误";
+    case sync::Condition::StorageProblem: return L"本地学习文件无法读写";
+    }
+    return L"未知状态";
+}
+} // namespace
+
+void Settings::ensureSyncHost() {
+    if (syncHost_) return;
+    // Beside the wall-clock profile the rest of this page already reads, so one directory
+    // describes one installation. Construction performs no I/O; `load` is what reads the files.
+    syncHost_ = std::make_unique<sync::Host>(narrowUtf8(userFile(L"learning.profile")),
+                                             std::make_shared<sync::CredentialManagerStore>());
+    std::string error;
+    if (!syncHost_->load(error)) {
+        setSyncMessage(widenUtf8(error), true);
+    }
+    // The settings window can be the process that runs the worker, so it publishes a merged
+    // profile the same way the input method does: advancing the configuration generation is what
+    // every running application's watcher polls, so a sync started from here reaches them too.
+    syncHost_->setMergeObserver([] { notifyConfiguration(); });
+    syncHost_->start();
+    const auto &settings = syncHost_->settings();
+    syncDraft_ = settings;
+    syncServer_ = widenUtf8(settings.serverUrl);
+    syncDirectory_ = widenUtf8(settings.directory);
+    syncAccount_ = widenUtf8(settings.account);
+}
+
+void Settings::setSyncMessage(const std::wstring &text, bool error) {
+    syncMessage_ = text;
+    syncMessageError_ = error;
+}
+
+void Settings::buildSyncPage(int &y, const PageHelpers &page) {
+    ensureSyncHost();
+    auto *host = syncHost_.get();
+    const auto assessment = host->assessment();
+    page.begin(L"多设备同步（WebDAV）");
+    page.paragraph(L"开启后，本机学习记录会与其他设备通过你的 WebDAV 服务双向合并：各设备的确认计数相加，"
+              L"清除操作同步生效，断网期间照常在本机学习，恢复后自动续传。默认关闭，关闭时学习只保存在本机。");
+    page.checkbox(901, L"通过 WebDAV 在多设备之间同步学习记录", host->settings().enabled);
+    page.paragraph(L"密码保存在 Windows 凭据管理器，不写入配置文件、日志或命令行；服务地址只接受 HTTPS。");
+    page.label(L"服务根：", 20, y, 100, 24);
+    control(L"EDIT", syncServer_.c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 902, 130, y, paneWidth_ - 158, 28);
+    y += 36;
+    page.label(L"目录：", 20, y, 100, 24);
+    control(L"EDIT", syncDirectory_.c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 903, 130, y, paneWidth_ - 158, 28);
+    y += 36;
+    page.label(L"账户：", 20, y, 100, 24);
+    control(L"EDIT", syncAccount_.c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 904, 130, y, paneWidth_ - 158, 28);
+    y += 36;
+    page.label(L"密码：", 20, y, 100, 24);
+    control(L"EDIT", L"", WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, 905, 130, y, paneWidth_ - 158, 28);
+    y += 36;
+    page.paragraph(L"账户名与密码可用应用专用密码。保存后凭据立即写入系统凭据库；密码框不会回显或保留已保存的值，"
+              L"留空并点“保存凭据”不会清除已保存的密码。");
+    int width = (paneWidth_ - 68) / 3;
+    control(L"BUTTON", L"保存凭据", WS_TABSTOP | BS_PUSHBUTTON, 906, 20, y, width, 30);
+    control(L"BUTTON", L"删除凭据", WS_TABSTOP | BS_PUSHBUTTON, 907, 30 + width, y, width, 30);
+    control(L"BUTTON", L"立即同步", WS_TABSTOP | BS_PUSHBUTTON, 908, 40 + 2 * width, y, width, 30);
+    y += 40;
+    const auto credentials = host->credentialState();
+    page.paragraph(widenUtf8(credentials.headline()).c_str());
+    page.paragraph((std::wstring(L"当前状态：") + conditionText(assessment.condition) +
+               (assessment.headline.empty() ? L"" : L"。") + widenUtf8(assessment.headline)).c_str());
+    webdav::Status status;
+    if (host->lastStatus(status)) {
+        std::wstring line = L"上一轮：";
+        line += widenUtf8(webdav::errorName(status.error));
+        line += status.converged ? L"，已收敛" : L"，未收敛";
+        line += L"；上传" + std::wstring(status.uploaded ? L"完成" : L"未完成");
+        line += L"；对端 " + std::to_wstring(status.peersMerged) + L"/" + std::to_wstring(status.peersListed);
+        line += L" 合并，变更 " + std::to_wstring(status.rowsMerged) + L" 行";
+        if (status.completedClear) line += L"；同步清除已补齐";
+        page.paragraph(line.c_str());
+    }
+    if (!syncMessage_.empty()) page.paragraph(syncMessage_.c_str());
+    page.end();
+    page.begin(L"清除学习记录");
+    page.paragraph(L"与“学习”页的“清除学习数据”是同一个操作：同步关闭时只清本机；同步开启时同一次操作也会清除"
+              L"该同步档案中已同步的学习记录，其他设备收到后同样生效。断网时本机立即清除，重连后补传；"
+              L"清除后可以重新学习。");
+    control(L"BUTTON", L"清除学习记录", WS_TABSTOP | BS_PUSHBUTTON, 909, 20, y, 160, 30);
+    y += 40;
+    page.paragraph(L"词库、设置与备份文件不受影响。建议先到“学习”页备份。");
+    page.end();
+}
+
+void Settings::readSyncFields() {
+    auto read = [this](int id, std::wstring &target) {
+        HWND field = GetDlgItem(pane_, id);
+        if (!field) return;
+        const int length = GetWindowTextLengthW(field);
+        target.resize(static_cast<size_t>(std::max(0, length)));
+        if (length > 0) GetWindowTextW(field, target.data(), length + 1);
+    };
+    read(902, syncServer_);
+    read(903, syncDirectory_);
+    read(904, syncAccount_);
+}
+
+bool Settings::applySyncSettings() {
+    ensureSyncHost();
+    sync::Settings next = syncDraft_;
+    next.serverUrl = narrowUtf8(syncServer_);
+    next.directory = narrowUtf8(syncDirectory_);
+    next.account = narrowUtf8(syncAccount_);
+    std::string error;
+    if (!syncHost_->applySettings(next, error)) {
+        setSyncMessage(L"无法保存同步设置：" + widenUtf8(error), true);
+        return false;
+    }
+    syncDraft_ = next;
+    setSyncMessage(L"同步设置已保存。");
+    return true;
+}
+
+void Settings::saveSyncCredential() {
+    ensureSyncHost();
+    auto account = narrowUtf8(syncAccount_);
+    if (account.empty()) {
+        setSyncMessage(L"请先填写账户名再保存凭据。", true);
+        return;
+    }
+    // Nothing is read from the password field until the account is known: an empty box with no
+    // account is a missing account, not a request to keep or erase anything. Once it is known the
+    // field is read once, handed over and wiped here and inside the host, so nothing keeps it --
+    // not this object, not the settings file, not a log line.
+    std::wstring password;
+    if (HWND field = GetDlgItem(pane_, 905)) {
+        const int length = GetWindowTextLengthW(field);
+        password.resize(static_cast<size_t>(std::max(0, length)));
+        if (length > 0) GetWindowTextW(field, password.data(), length + 1);
+        SetWindowTextW(field, L"");
+    }
+    if (password.empty()) {
+        setSyncMessage(L"密码为空：已保存的凭据保持不变。");
+        std::fill(password.begin(), password.end(), L'\0');
+        return;
+    }
+    // The password is also handed over when it was typed before the account was saved: the user
+    // should not have to retype it because they filled the fields in a different order.
+    std::string secret = narrowUtf8(password);
+    std::fill(password.begin(), password.end(), L'\0');
+    std::string error;
+    const bool ok = syncHost_->storeCredential(account, secret, error);
+    // `secret` is wiped by the host; clear anything the conversion left behind too.
+    std::fill(secret.begin(), secret.end(), '\0');
+    if (!ok) {
+        setSyncMessage(L"凭据保存失败：" + widenUtf8(error), true);
+        return;
+    }
+    // Storing a password is also an account change when the field was edited without Apply.
+    if (account != syncHost_->settings().account) {
+        sync::Settings next = syncDraft_;
+        next.account = account;
+        next.serverUrl = narrowUtf8(syncServer_);
+        next.directory = narrowUtf8(syncDirectory_);
+        std::string applyError;
+        if (!syncHost_->applySettings(next, applyError)) {
+            setSyncMessage(L"凭据已保存，但账户设置无法保存：" + widenUtf8(applyError), true);
+            return;
+        }
+        syncDraft_ = next;
+    }
+    setSyncMessage(L"凭据已保存到 Windows 凭据管理器。");
+}
+
+void Settings::forgetSyncCredential() {
+    ensureSyncHost();
+    std::string error;
+    if (!syncHost_->forgetCredential(error)) {
+        setSyncMessage(L"删除凭据失败：" + widenUtf8(error), true);
+        return;
+    }
+    setSyncMessage(L"已删除保存的凭据；服务地址与账户保留。");
+}
+
+void Settings::syncNow() {
+    ensureSyncHost();
+    // Applying the fields first is what makes "立即同步" mean "sync what I just typed". A refused
+    // configuration is reported and no round is asked for: syncing with the previous settings after
+    // the user just changed the address would be the wrong thing to do silently.
+    if (!applySyncSettings()) { return; }
+    syncHost_->request();
+    setSyncMessage(syncHost_->owner() ? L"已请求同步；进度见下方状态。"
+                                      : L"另一个应用正在作为同步主进程运行；本机学习已保存，稍后自动同步。");
+}
+
 void Settings::buildPage() {
     SendMessageW(pane_, WM_SETREDRAW, FALSE, 0);
     for (auto &c : controls_)
@@ -256,7 +516,15 @@ void Settings::buildPage() {
         control(L"BUTTON", tc, WS_TABSTOP | BS_PUSHBUTTON, c, 40 + 2 * width, y, width, 30);
         y += 40;
     };
+    const PageHelpers helpers{begin, end, paragraph, checkbox,
+                              [this](const wchar_t *text, int x, int y, int width, int height) {
+                                  label(text, x, y, width, height);
+                              }};
     switch (page_) {
+    case 8: {
+        buildSyncPage(y, helpers);
+        break;
+    }
     case 7: {
         begin(L"模糊音（双向匹配）");
         paragraph(L"整词和单字分别匹配、排序。各自优先显示准确历史（最多两项）、准确候选，再显示模糊历史（最多两项）、模糊候选。整词不混入前缀单字。各项默认关闭。");
@@ -853,11 +1121,36 @@ void Settings::command(int id, int event) {
         if(id==320) skin.ornament=std::min(3,selected);
         stageSkin(skin);return;
     }
-    if (id >= 11 && id < 18) {
+    if (id >= 11 && id < 19) {
         page_ = id - 10;
         scroll_ = 0;
         buildPage();
         SendMessageW(GetDlgItem(window_, 10), TCM_SETCURSEL, page_, 0);
+        return;
+    }
+    // The sync page's checkbox is a draft field like the rest; its edits do not take effect until
+    // Apply, so a half-typed server address is never handed to a running worker.
+    if (event == BN_CLICKED && id == 901) {
+        syncDraft_.enabled = SendMessageW(GetDlgItem(pane_, id), BM_GETCHECK, 0, 0) == BST_CHECKED;
+        dirty_ = true;
+        buildPage();
+        notify(L"有未保存的更改。点击“应用”后生效。");
+        return;
+    }
+    if (event == BN_CLICKED && (id == 906 || id == 907 || id == 908)) {
+        // The fields are read from the controls, so a value typed but not applied is what the
+        // button acts on. Saving a credential or requesting a round persists the non-secret half
+        // first, so "立即同步" means "sync what I just typed".
+        readSyncFields();
+        if (id == 906) saveSyncCredential();
+        else if (id == 907) forgetSyncCredential();
+        else syncNow();
+        // The three fields are the page's only editable state, so they are re-read from the draft
+        // after an action that changed them (the checkbox above all).
+        syncServer_ = widenUtf8(syncDraft_.serverUrl);
+        syncDirectory_ = widenUtf8(syncDraft_.directory);
+        syncAccount_ = widenUtf8(syncDraft_.account);
+        buildPage();
         return;
     }
     if ((event == CBN_SELCHANGE && (id == 200 || id == 201 || (id >= 302 && id <= 305))) || (event == BN_CLICKED
@@ -929,6 +1222,12 @@ void Settings::command(int id, int event) {
         }
         if (savePreferences(userFile(L"preferences.ini", true), draft_)) {
             dirty_ = false;
+            // The sync page's fields are part of "设置已应用" as well: they live in their own file
+            // because they are not UI preferences, but one Apply has to persist both.
+            if (syncHost_) {
+                readSyncFields();
+                applySyncSettings();
+            }
             notify(L"设置已应用；候选外观立即同步，词库与纠错从下一段输入生效。");
         } else
             notify(L"无法保存设置，磁盘上的原配置保留。", true);
@@ -1040,13 +1339,33 @@ void Settings::command(int id, int event) {
         }
         return;
     }
-    if (id == 504) {
-        if (MessageBoxW(window_,
-                        L"清除已保存的选词偏好？建议先使用“备份学习”。此操作不会删除词库。",
-                        L"清除学习数据", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
-            bool ok = clearProfile(userFile(L"learning.profile"));
-            notify(ok ? L"学习数据已清除，已打开的应用会自动更新。" :
-                   L"无法清除学习数据，请稍后重试。", !ok);
+    if (id == 504 || id == 909) {
+        // One operation for both pages, as the product decision on MYS-3145 states: with sync off
+        // it clears this copy, with sync on the same action also clears the synced history of
+        // that account. The wording says which, so the user knows what will happen elsewhere.
+        //
+        // The learning page's button has to decide the scope from the SAVED configuration, so the
+        // host is created before the prompt; the sync page's own fields are read first, so a
+        // checkbox the user just ticked is honoured instead of being silently ignored.
+        if (id == 909) readSyncFields();
+        if (id == 909) applySyncSettings();
+        ensureSyncHost();
+        const bool synchronized = syncHost_ && syncHost_->settings().enabled;
+        const wchar_t *prompt = synchronized
+            ? L"清除已保存的选词偏好？同步已开启，这次清除也会作用到该同步档案中已同步的学习记录"
+              L"（其他设备收到后同样生效），断网时先清本机、重连后补传。建议先使用“备份学习”。"
+              L"此操作不会删除词库。"
+            : L"清除已保存的选词偏好？建议先使用“备份学习”。此操作不会删除词库。";
+        if (MessageBoxW(window_, prompt, L"清除学习记录",
+                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+            std::string error;
+            const auto outcome = syncHost_ ? syncHost_->clearLearning(error)
+                                           : webdav::ClearOutcome{};
+            const bool ok = syncHost_ ? outcome.applied : clearProfile(userFile(L"learning.profile"));
+            if (ok) notifyConfiguration();
+            notify(ok ? (synchronized ? L"学习数据已清除，并已排入同步清除；重连后补齐其他设备。"
+                                      : L"学习数据已清除，已打开的应用会自动更新。")
+                      : L"无法清除学习数据，请稍后重试。", !ok);
             buildPage();
         }
         return;

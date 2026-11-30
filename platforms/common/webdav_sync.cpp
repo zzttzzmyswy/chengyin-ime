@@ -38,6 +38,34 @@ namespace chengyin {
 namespace webdav {
 namespace {
 
+#ifdef _WIN32
+// Every path this module touches comes from the host as UTF-8 (`userFile` produces UTF-8 bytes
+// from a wide path), so on Windows it must be widened explicitly: constructing a
+// `std::filesystem::path` or an `ifstream` from a narrow string there reads it in the ANSI code
+// page, which silently mangles a profile directory that has a non-ASCII character in it — a
+// Chinese user name under C:\Users, for instance — and makes the transport read and write a
+// different file from the one the input method uses.
+std::wstring widePath(const std::string &path) {
+    if (path.empty()) { return std::wstring(); }
+    const int needed =
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), static_cast<int>(path.size()),
+                           nullptr, 0);
+    if (needed <= 0) { return std::wstring(); }
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), static_cast<int>(path.size()),
+                            out.data(), needed) != needed) {
+        return std::wstring();
+    }
+    return out;
+}
+std::filesystem::path filePath(const std::string &path) {
+    const auto wide = widePath(path);
+    return wide.empty() ? std::filesystem::path(path) : std::filesystem::path(wide);
+}
+#else
+std::filesystem::path filePath(const std::string &path) { return std::filesystem::path(path); }
+#endif
+
 // The to-do queue file's own magic, so a profile or a sync file can never be mistaken for it.
 constexpr char kPendingMagic[8] = {'M', 'S', 'W', 'Y', 'Q', 'U', 'E', '0'};
 constexpr uint16_t kPendingVersion = 1;
@@ -96,7 +124,7 @@ uint32_t read32(const std::vector<uint8_t> &in, size_t at) {
 bool replaceFile(const std::string &path, const uint8_t *data, size_t size, std::string &error) {
     namespace fs = std::filesystem;
     std::error_code code;
-    const fs::path target(path);
+    const fs::path target = filePath(path);
     if (target.has_parent_path()) {
         fs::create_directories(target.parent_path(), code);
         if (code) {
@@ -106,7 +134,7 @@ bool replaceFile(const std::string &path, const uint8_t *data, size_t size, std:
     }
     const std::string temporary = path + ".tmp";
     {
-        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        std::ofstream out(filePath(temporary), std::ios::binary | std::ios::trunc);
         if (!out) {
             error = "cannot open the temporary file";
             return false;
@@ -152,14 +180,14 @@ bool readFile(const std::string &path, std::vector<uint8_t> &out, std::string &e
     namespace fs = std::filesystem;
     std::error_code code;
     out.clear();
-    const bool exists = fs::exists(path, code);
+    const bool exists = fs::exists(filePath(path), code);
     if (code) { error = "cannot inspect the local file"; return false; }
     if (!exists) { return true; }
-    if (!fs::is_regular_file(path, code) || code) {
+    if (!fs::is_regular_file(filePath(path), code) || code) {
         error = "the local file is not a regular file";
         return false;
     }
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(filePath(path), std::ios::binary);
     if (!in) {
         error = "cannot read the local file";
         return false;
@@ -185,11 +213,11 @@ class StoreLock {
   public:
     bool acquire(const std::string &path, std::string &error) {
         std::error_code ec;
-        const auto parent = std::filesystem::path(path).parent_path();
+        const auto parent = filePath(path).parent_path();
         if (!parent.empty()) { std::filesystem::create_directories(parent, ec); }
         if (ec) { error = "cannot create profile directory"; return false; }
 #ifdef _WIN32
-        handle_ = CreateFileW(std::filesystem::path(path).wstring().c_str(),
+        handle_ = CreateFileW(filePath(path).wstring().c_str(),
                               GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         OVERLAPPED offset{};
@@ -1081,6 +1109,11 @@ void SyncService::setCredentials(Credentials credentials) {
     if (enabled_ && worker_.joinable()) { requested_ = true; wake_.notify_one(); }
 }
 
+void SyncService::setMergeObserverHook(std::function<void()> hook) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    mergeObserverHook_ = std::move(hook);
+}
+
 void SyncService::setCredentialProvider(std::function<Credentials()> provider) {
     std::lock_guard<std::mutex> lock(mutex_);
     credentials_.wipe();
@@ -1349,6 +1382,22 @@ Status SyncService::round() {
     status.completedClear = completedClear;
     status.converged = true;
     status.summary = "sync ok";
+    // A committed round whose content actually moved tells the host that readers it owns are now
+    // holding a stale snapshot: rows folded in from a peer, or a clear another device issued and
+    // this round just completed. `rowsMerged` counts only the folds, so the clear has to be named
+    // separately — a clear removes rows and merges none, which is exactly a round that matters and
+    // would otherwise be silent. A completely unchanged round reports neither and stays silent, so
+    // an idle installation does not churn its readers every cadence tick.
+    if (status.rowsMerged != 0 || completedClear) {
+        std::function<void()> hook;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            hook = mergeObserverHook_;
+        }
+        // Outside every lock the transport holds: the observer is the host's, and it may take its
+        // own.
+        if (hook) { hook(); }
+    }
     return status;
 }
 

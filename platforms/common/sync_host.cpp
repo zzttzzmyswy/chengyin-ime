@@ -1,0 +1,628 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "sync_host.h"
+
+#include "chengyin_ime.h"
+
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <system_error>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
+namespace chengyin {
+namespace sync {
+namespace {
+
+// How often the owning process looks for work nobody announced in this process: a save another
+// application made, a clear the settings page queued, or a queue left over from a previous run.
+// The transport never polls the network by itself, so this timer is the only periodic work.
+constexpr unsigned kCadenceSeconds = 20;
+
+namespace fs = std::filesystem;
+
+#ifdef _WIN32
+// The host hands paths over as UTF-8 (Windows' `userFile` widens a wide path into UTF-8 bytes).
+// On Windows a `std::filesystem::path` built from a narrow string is read in the ANSI code page,
+// so the conversion has to be explicit or a profile directory containing a non-ASCII character is
+// silently addressed as a different directory.
+fs::path filePath(const std::string &path) {
+    if (path.empty()) { return fs::path(); }
+    const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                                           static_cast<int>(path.size()), nullptr, 0);
+    if (needed <= 0) { return fs::path(path); }
+    std::wstring wide(static_cast<size_t>(needed), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                            static_cast<int>(path.size()), wide.data(), needed) != needed) {
+        return fs::path(path);
+    }
+    return fs::path(wide);
+}
+#else
+fs::path filePath(const std::string &path) { return fs::path(path); }
+#endif
+
+std::string directoryOf(const std::string &path) {
+    const auto slash = path.find_last_of("/\\");
+    return slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
+}
+
+// A scope's parked directory name. A digest rather than the account or the address, so a
+// directory listing never shows what the user syncs with.
+std::string digestOf(const std::string &text) {
+    const auto digest = webdav::sha256(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+    std::string out = webdav::hex(digest);
+    return out.substr(0, 32);
+}
+
+// Moves one file, treating "there is nothing there" as success and refusing anything else, so a
+// park or a restore can never leave two scopes half-swapped.
+bool moveFile(const fs::path &from, const fs::path &to, std::string &error) {
+    std::error_code code;
+    if (!fs::exists(from, code)) { return true; }
+    if (to.has_parent_path()) {
+        fs::create_directories(to.parent_path(), code);
+        if (code) {
+            error = "cannot create the parked-sync directory";
+            return false;
+        }
+    }
+    fs::rename(from, to, code);
+    if (code) {
+        error = "cannot move the sync state between scopes";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+std::string scopeId(const Settings &settings) {
+    // A scope is the remote relationship as a whole: the same account on another server, or the
+    // same server with another directory, is a different set of remote files.
+    return digestOf(settings.serverUrl + "\n" + settings.directory + "\n" + settings.account);
+}
+
+std::string CredentialState::headline() const {
+    switch (result) {
+    case CredentialStore::Result::Stored: return "凭据已保存在系统凭据库。";
+    case CredentialStore::Result::Missing: return "尚未保存凭据。";
+    case CredentialStore::Result::Locked:
+        return "系统凭据库当前无法读取（可能已锁定）。解锁后重试，或重新保存密码。";
+    case CredentialStore::Result::Failed: return "系统凭据库读取出错，请重新保存密码。";
+    }
+    return "系统凭据库状态未知。";
+}
+
+// ---------------------------------------------------------------- Host
+
+Host::Host(std::string profilePath, std::shared_ptr<CredentialStore> credentials)
+    : profilePath_(std::move(profilePath)), credentials_(std::move(credentials)),
+      settingsPath_(settingsPathFor(profilePath_)), devicePath_(devicePathFor(profilePath_)),
+      syncPath_(profilePath_ + ".sync") {
+    // The identity file is loaded here rather than in load() so every path that needs the
+    // device bytes -- including a clear issued before a successful load -- has them. A damaged
+    // file leaves `device_` zeroed, which the transport refuses rather than silently minting a
+    // second identity for the same installation.
+    std::string error;
+    std::array<uint8_t, kDeviceBytes> device{};
+    if (loadDeviceFile(devicePath_, device, error)) { device_ = device; }
+    // Elected here as well as in `start()`, so a caller that only reads the saved settings still
+    // reports the right owner state.
+    takeOwnership();
+}
+
+Host::~Host() {
+    stop();
+#ifdef _WIN32
+    if (ownerHandle_ != nullptr) {
+        CloseHandle(static_cast<HANDLE>(ownerHandle_));
+        ownerHandle_ = nullptr;
+    }
+#else
+    if (ownerFd_ >= 0) {
+        ::close(ownerFd_);
+        ownerFd_ = -1;
+    }
+#endif
+}
+
+bool Host::takeOwnership() {
+    // One worker per user session, won by an advisory lock on a file beside the profile.
+    //
+    // A lock file rather than a named mutex, for two reasons that both matter here. Windows'
+    // `CreateMutexW` only reports "already exists" on the call that creates the handle, so a
+    // retry after the previous owner exited could not tell whether it had actually won; and a
+    // mutex that is *owned* is owned by a thread, while this host starts its worker on one thread
+    // and stops it on another. An advisory lock has neither restriction: it belongs to the open
+    // file description, so any thread may take it, and asking again is a real question.
+    //
+    // Ownership is therefore retried rather than decided once. The process that held it last may
+    // have exited at any time -- the settings program, or the first application that loaded the
+    // input method -- and without a retry, closing that one window would stop syncing for every
+    // application still running.
+    if (owner_) { return true; }
+    const std::string lockPath = profilePath_ + ".sync.owner";
+    std::error_code code;
+    if (fs::path(lockPath).has_parent_path()) {
+        fs::create_directories(filePath(lockPath).parent_path(), code);
+    }
+#ifdef _WIN32
+    if (ownerHandle_ == nullptr) {
+        ownerHandle_ = CreateFileW(filePath(lockPath).wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (ownerHandle_ == INVALID_HANDLE_VALUE) {
+            ownerHandle_ = nullptr;
+            return false;
+        }
+    }
+    OVERLAPPED offset{};
+    // LOCKFILE_FAIL_IMMEDIATELY is the try-lock: a held file answers ERROR_LOCK_VIOLATION, and a
+    // released one lets the caller in.
+    if (!LockFileEx(static_cast<HANDLE>(ownerHandle_), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0, 1, 0, &offset)) {
+        return false;
+    }
+    return owner_ = true;
+#else
+    if (ownerFd_ < 0) {
+        ownerFd_ = ::open(lockPath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (ownerFd_ < 0) { return false; }
+    }
+    return owner_ = ::flock(ownerFd_, LOCK_EX | LOCK_NB) == 0;
+#endif
+}
+
+void Host::releaseOwnership() {
+    if (!owner_) { return; }
+#ifdef _WIN32
+    if (ownerHandle_ != nullptr) {
+        OVERLAPPED offset{};
+        UnlockFileEx(static_cast<HANDLE>(ownerHandle_), 0, 1, 0, &offset);
+    }
+#else
+    if (ownerFd_ >= 0) { ::flock(ownerFd_, LOCK_UN); }
+#endif
+    owner_ = false;
+}
+
+bool Host::load(std::string &error) {
+    error.clear();
+    // Ownership is decided before anything is read: a client must never start a worker.
+    takeOwnership();
+    Settings loaded;
+    if (!loadSettings(settingsPath_, loaded, error)) {
+        error = "同步设置无法读取：" + error;
+        return false;
+    }
+    std::array<uint8_t, kDeviceBytes> device{};
+    if (!loadDeviceFile(devicePath_, device, error)) {
+        error = "同步设备身份无法读取：" + error;
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        settings_ = std::move(loaded);
+        device_ = device;
+    }
+    // The active scope is established before the service is built, because the files the worker
+    // will read are the ones the current scope owns: a settings file that was edited by hand while
+    // the process was not running must still find the queue that belongs to it.
+    adoptScope();
+    refreshCredential();
+    reconfigure();
+    return true;
+}
+
+void Host::reconfigure() {
+    std::shared_ptr<webdav::SyncService> previous;
+    Settings current;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        current = settings_;
+        previous = std::move(service_);
+        service_.reset();
+    }
+    if (previous) {
+        previous->stop();
+        previous->clearCredentials();
+    }
+    started_ = false;
+    if (!current.configured()) { return; }
+    webdav::SyncConfig config;
+    config.serverUrl = current.serverUrl;
+    config.directory = current.directory;
+    config.device = device_;
+    auto store = std::make_shared<webdav::FileStore>(profilePath_);
+    auto service = std::make_shared<webdav::SyncService>(config, store);
+    // The worker asks for the secret at the start of every round, never the settings thread and
+    // never a key event. A locked keyring therefore reports Auth instead of blocking input.
+    service->setCredentialProvider([this] { return readCredential(); });
+    service->setEnabled(current.enabled);
+    // A round whose content changed -- rows folded in from a peer, or a clear another device
+    // issued and this device just completed -- means the learning file its running applications
+    // hold is stale. The observer turns that into a reload; it runs on the worker, so nothing here
+    // may block on input.
+    //
+    // The hook is installed unconditionally rather than latching; the transport decides whether a
+    // round changed anything and only calls it then.
+    service->setMergeObserverHook([this] {
+        std::function<void()> observer;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            observer = mergeObserver_;
+        }
+        if (observer) { observer(); }
+    });
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        service_ = std::move(service);
+    }
+}
+
+webdav::Credentials Host::readCredential() {
+    webdav::Credentials credentials;
+    std::string account;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        account = settings_.account;
+    }
+    if (!credentials_ || account.empty()) { return credentials; }
+    std::string secret;
+    std::string detail;
+    CredentialStore::Result result = CredentialStore::Result::Failed;
+    try {
+        result = credentials_->load(account, secret, detail);
+    } catch (...) {
+        result = CredentialStore::Result::Failed;
+    }
+    if (result != CredentialStore::Result::Stored || secret.empty()) {
+        std::fill(secret.begin(), secret.end(), '\0');
+        return credentials;
+    }
+    // The Basic/Digest user is the account name the user typed; a separate login name is not
+    // part of this version's scope, so the two cannot disagree.
+    credentials.user = account;
+    credentials.secret = secret;
+    std::fill(secret.begin(), secret.end(), '\0');
+    return credentials;
+}
+
+Assessment Host::assessment() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return assess(settings_, credentialState_.ready());
+}
+
+bool Host::lastStatus(webdav::Status &out) const {
+    std::shared_ptr<webdav::SyncService> service;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        service = service_;
+    }
+    if (!service) { return false; }
+    webdav::Status status;
+    if (!service->poll(status)) {
+        status = service->peek();
+        if (status.error == webdav::ErrorKind::None && !status.converged && !status.uploaded) {
+            return false;
+        }
+    }
+    out = status;
+    return true;
+}
+
+CredentialState Host::credentialState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return credentialState_;
+}
+
+bool Host::refreshCredential() {
+    webdav::Credentials credentials = readCredential();
+    const bool ready = credentials.usable();
+    credentials.wipe();
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool wasReady = credentialState_.ready();
+    credentialState_.result = ready ? CredentialStore::Result::Stored
+                                    : (settings_.account.empty() ? CredentialStore::Result::Missing
+                                                                 : CredentialStore::Result::Failed);
+    return wasReady != ready ? ready : ready;
+}
+
+void Host::adoptScope() {
+    std::lock_guard<std::mutex> lock(scopeMutex_);
+    std::string scope;
+    std::string previous;
+    {
+        std::lock_guard<std::mutex> inner(mutex_);
+        scope = scopeId(settings_);
+        previous = activeScope_;
+    }
+    const fs::path root = filePath(directoryOf(profilePath_) + "sync.scopes/");
+    const fs::path pendingPath = filePath(profilePath_ + ".sync.pending");
+    const fs::path activeState = filePath(syncPath_);
+    std::string error;
+    if (!previous.empty() && previous != scope) {
+        // The outgoing relationship's metadata and its to-do queue travel together: a queue
+        // without the metadata it was written against would be replayed elsewhere.
+        const fs::path parked = root / previous;
+        moveFile(activeState, parked / "state", error);
+        moveFile(pendingPath, parked / "pending", error);
+    }
+    if (previous != scope) {
+        const fs::path parked = root / scope;
+        std::error_code code;
+        // A scope's parked files are restored only when the active ones are absent, so a clear
+        // or a save this process already published is never overwritten by an older copy.
+        const fs::path state = parked / "state";
+        if (fs::exists(state, code) && !fs::exists(activeState, code)) {
+            moveFile(state, activeState, error);
+        }
+        const fs::path queued = parked / "pending";
+        if (fs::exists(queued, code) && !fs::exists(pendingPath, code)) {
+            moveFile(queued, pendingPath, error);
+        }
+    }
+    std::lock_guard<std::mutex> inner(mutex_);
+    activeScope_ = scope;
+}
+
+bool Host::applySettings(const Settings &next, std::string &error) {
+    error.clear();
+    Settings previous;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        previous = settings_;
+    }
+    if (next == previous) { return true; }
+    // The file is written first: a save that cannot be persisted must not change what this
+    // process is doing, or the page and the worker would disagree after a restart.
+    if (!saveSettings(settingsPath_, next, error)) { return false; }
+    const bool scopeChanged = scopeId(previous) != scopeId(next) && next.configured();
+    const bool switchChanged = previous.enabled != next.enabled;
+    if (scopeChanged) {
+        // The previous worker has to be joined before its files move: it may be mid-round
+        // against the old directory, and its cadence thread must not outlive the settings that
+        // started it. `stop()` is bounded by one in-flight request.
+        stop();
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        settings_ = next;
+    }
+    if (scopeChanged) {
+        adoptScope();
+        reconfigure();
+        // The previous account's secret belongs to it; the new account reports Auth until the
+        // page stores one, which is what stops a password from being sent to another server.
+        refreshCredential();
+    } else if (switchChanged) {
+        std::shared_ptr<webdav::SyncService> service;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            service = service_;
+        }
+        if (service) { service->setEnabled(next.enabled); }
+    }
+    if (next.enabled) {
+        start();
+    } else if (switchChanged) {
+        stop();
+    }
+    return true;
+}
+
+bool Host::storeCredential(const std::string &account, std::string &secret, std::string &error) {
+    error.clear();
+    // The secret is wiped before this returns, whatever happened: no copy survives in this
+    // object, so a later save, status or crash dump cannot reproduce it.
+    struct Wipe {
+        std::string &value;
+        ~Wipe() {
+            std::fill(value.begin(), value.end(), '\0');
+            value.clear();
+        }
+    } wipe{secret};
+    if (!credentials_) {
+        error = "此版本没有可用的系统凭据库";
+        return false;
+    }
+    if (account.empty() || secret.empty()) {
+        error = "账户与密码都不能为空";
+        return false;
+    }
+    bool ok = false;
+    try {
+        ok = credentials_->store(account, secret, error);
+    } catch (...) {
+        error = "系统凭据库写入失败";
+        ok = false;
+    }
+    if (!ok) { return false; }
+    bool configured = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        configured = account == settings_.account;
+        if (configured) { credentialState_.result = CredentialStore::Result::Stored; }
+    }
+    if (configured && settings_.enabled) { start(); }
+    return true;
+}
+
+bool Host::forgetCredential(std::string &error) {
+    error.clear();
+    std::string account;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        account = settings_.account;
+    }
+    if (!credentials_ || account.empty()) {
+        error = "尚未配置账户";
+        return false;
+    }
+    bool ok = false;
+    try {
+        ok = credentials_->erase(account, error);
+    } catch (...) {
+        error = "系统凭据库删除失败";
+        ok = false;
+    }
+    if (ok) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        credentialState_.result = CredentialStore::Result::Missing;
+    }
+    return ok;
+}
+
+void Host::start() {
+    // See `takeOwnership`: the previous owner may have exited since this host was built.
+    if (!owner_) { takeOwnership(); }
+    if (started_ || !owner_) { return; }
+    // A joinable cadence thread here would mean a previous stop() never ran; joining it is the
+    // only safe move, because reassigning a joinable std::thread terminates the process.
+    if (cadence_.joinable()) { return; }
+    Settings current;
+    std::shared_ptr<webdav::SyncService> service;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        current = settings_;
+        service = service_;
+    }
+    if (!service || !current.enabled || !current.configured()) { return; }
+    adoptScope();
+    service->start();
+    started_ = true;
+    {
+        std::lock_guard<std::mutex> lock(cadenceMutex_);
+        cadenceStop_ = false;
+    }
+    try {
+        cadence_ = std::thread([this] {
+            std::unique_lock<std::mutex> lock(cadenceMutex_);
+            while (!cadenceStop_) {
+                cadenceWake_.wait_for(lock, std::chrono::seconds(kCadenceSeconds),
+                                      [this] { return cadenceStop_; });
+                if (cadenceStop_) { return; }
+                lock.unlock();
+                std::shared_ptr<webdav::SyncService> service;
+                {
+                    std::lock_guard<std::mutex> inner(mutex_);
+                    service = service_;
+                }
+                // Only announces work; the transport decides whether a round is needed and a
+                // converged, unchanged profile turns it into a no-op commit.
+                if (service && !service->busy()) { service->request(); }
+                lock.lock();
+            }
+        });
+    } catch (...) {
+        // A process that cannot start the timer still syncs whenever its own learning asks for
+        // a round; only the cross-process wakeup is missing.
+        cadence_ = std::thread();
+    }
+}
+
+void Host::stop() {
+    {
+        std::lock_guard<std::mutex> lock(cadenceMutex_);
+        cadenceStop_ = true;
+    }
+    cadenceWake_.notify_all();
+    if (cadence_.joinable()) { cadence_.join(); }
+    std::shared_ptr<webdav::SyncService> service;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        service = service_;
+    }
+    if (service) {
+        service->stop();
+        service->clearCredentials();
+    }
+    started_ = false;
+    // The exclusion goes with the worker. Releasing it here -- rather than only when the process
+    // ends -- is what lets another application that is already running take over: a host whose
+    // window closes must not leave the whole session un-synced.
+    releaseOwnership();
+}
+
+void Host::request() {
+    // A client whose owner has exited takes the election over here, so the first save after that
+    // resumes syncing instead of waiting for the next cadence tick.
+    if (!started_) { start(); }
+    if (!started_ || !owner_) { return; }
+    std::shared_ptr<webdav::SyncService> service;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        service = service_;
+    }
+    if (service) { service->request(); }
+}
+
+void Host::setMergeObserver(std::function<void()> observer) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    mergeObserver_ = std::move(observer);
+}
+
+bool Host::busy() const {
+    std::shared_ptr<webdav::SyncService> service;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        service = service_;
+    }
+    return started_ && service && service->busy();
+}
+
+webdav::ClearOutcome Host::clearLearning(std::string &error) {
+    error.clear();
+    adoptScope();
+    Settings current;
+    std::array<uint8_t, kDeviceBytes> device{};
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        current = settings_;
+        device = device_;
+    }
+    // The clear is a local commit through the same store an ordinary save uses, so it works
+    // with no network and no worker. `synchronized` decides the scope: with sync on, the same
+    // operation is queued to reach the synced history of this account; with it off, only this
+    // copy goes and the published history stays available for a later re-enable.
+    webdav::SyncConfig config;
+    // The transport is never asked to make a request here; a placeholder root keeps the
+    // configuration valid for a host that has never had a server.
+    config.serverUrl = current.serverUrl.empty() ? "https://localhost/" : current.serverUrl;
+    config.directory = current.directory;
+    config.device = device;
+    auto store = std::make_shared<webdav::FileStore>(profilePath_);
+    webdav::SyncService local(config, store);
+    local.setEnabled(false);
+    webdav::ClearOutcome outcome;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        // With sync enabled the synced history is covered too; disabled, only this copy is
+        // retired. A concurrent save from another process is an ordinary conflict, retried a
+        // bounded number of times so one keystroke cannot defeat a user's clear.
+        outcome = current.enabled ? local.clearLocalLearning() : local.clearThisDeviceOnly();
+        if (outcome.applied) { break; }
+    }
+    if (!outcome.applied) {
+        error = "清除学习数据失败，请稍后重试";
+        return outcome;
+    }
+    if (current.enabled) { request(); }
+    return outcome;
+}
+
+} // namespace sync
+} // namespace chengyin

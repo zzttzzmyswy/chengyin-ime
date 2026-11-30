@@ -62,6 +62,9 @@ public:
     // False when there is nowhere to persist to. That is not the same as the file
     // being damaged; `warning()` says which.
     bool available() const { return !path_.empty(); }
+    // The file this store owns. The sync host keeps its settings, installation identity and
+    // parked per-account queues beside it, so one directory describes one installation.
+    const std::string &path() const { return path_; }
     // The file's own bytes when they were usable, empty when it was absent or
     // unusable. Hand this to chengyin_profile_new.
     const std::vector<uint8_t> &initialBytes() const { return adopted_; }

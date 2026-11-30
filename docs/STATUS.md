@@ -1,5 +1,24 @@
 # 项目状态
 
+## 桌面同步：Windows 与 Fcitx 5 设置入口（preview42 候选）
+
+两端接入同一个宿主层（`platforms/common/sync_host.*`、`sync_settings.*`）：设置与 16 字节安装身份、
+同一用户会话内只跑一个 worker（Windows 命名互斥量、Linux `flock`）、账户/服务器/目录各自的作用域，
+以及 MYSWY 确认为单一操作的「清除学习记录」。凭据分别存在 Windows Credential Manager 与 Secret Service，
+密码不进配置文件、日志、命令行或截图。[宿主导入契约](PROFILE_SYNC_TRANSPORT.md)
+
+- **Windows**：设置新增「同步」页，提供开关、HTTPS 服务根、目录、账户、保存/删除凭据、立即同步、状态与清除；
+  密码框为只写，留空表示保持已保存凭据。同步只在设置页与凭据库读写时不阻塞按键：学习保存后仅通知后台。
+  合并结果通过既有 `LearningEpoch` 通道发布，其他应用按原规则重载。
+- **Fcitx 5**：`conf/chengyin.conf` 新增 `[Sync]` 分组（`Enabled`/`Server`/`Directory`/`Account`），
+  密码用 `chengyin-sync` 存进 Secret Service；引擎构造宿主、学习后请求一轮，事件循环定时把完成的一轮
+  通过 `ProfileStore::reload` 发布给空闲会话。
+- **验证**：共享宿主层 119 项断言；Windows 原生 68 项（含 Credential Manager 真实写入/更新/删除/双账户隔离）；
+  Fcitx 集成 27 项，在私有 D-Bus 会话加真实 gnome-keyring 时 46 项（含 Secret Service 往返与账户隔离）；
+  Fcitx CTest 14/14；Wine 下 Windows 原生测试按上列通过。学习路径首页与基线逐字节一致（本卡未改排序或学习格式）。
+
+待真机确认：Windows 11 实机设置页外观与凭据管理器条目、Fcitx 真实桌面（X11/Wayland）下关闭再启用同步的续传表现。
+
 ## 桌面 WebDAV 传输（宿主接入前）
 
 preview41 发布的 Rust 核心和 C ABI 可交换设备快照，合并离线确认并传播清除。已覆盖首次空同步、三端转发、重启、重放和容量拒绝。[格式与持久化契约](PROFILE_SYNC.md)

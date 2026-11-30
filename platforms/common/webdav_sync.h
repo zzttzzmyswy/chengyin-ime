@@ -369,6 +369,11 @@ class SyncService {
     void clearCredentials();
     // Called on the worker for each round, outside service locks.
     void setCredentialProvider(std::function<Credentials()> provider);
+    // Called on the worker right after a round that committed rows this device did not already
+    // have — a peer's confirmations folded in, or a clear another device propagated. The host
+    // uses it to make its own readers reload; it must not block, because the worker is the only
+    // thread that performs rounds.
+    void setMergeObserverHook(std::function<void()> hook);
 
     // Commit the local clear first. When enabled, queue remote coverage on the worker.
     ClearOutcome clearLocalLearning();
@@ -419,6 +424,7 @@ class SyncService {
     bool statusConsumed_ = true;
     Status status_;
     std::function<Credentials()> credentialProvider_;
+    std::function<void()> mergeObserverHook_;
     Credentials credentials_;
     bool credentialsAvailable_ = false;
     Counters counters_{};

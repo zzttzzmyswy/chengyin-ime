@@ -72,6 +72,18 @@ jobs:
             -Ltarget/release -lchengyin_ime -lcurl -Wl,-rpath,"$PWD/target/release" \
             -pthread -o target/webdav-sync-test
           target/webdav-sync-test
+      - name: The host layer both desktops share
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror -Iinclude -Iplatforms/common \
+            tests/sync_host_unit.cpp \
+            platforms/common/sync_host.cpp \
+            platforms/common/sync_settings.cpp \
+            platforms/common/webdav_sync.cpp \
+            platforms/common/webdav_crypto.cpp \
+            platforms/common/webdav_curl.cpp \
+            -Ltarget/release -lchengyin_ime -lcurl -Wl,-rpath,"$PWD/target/release" \
+            -pthread -o target/sync-host-test
+          target/sync-host-test
       - name: Two devices through an isolated HTTPS WebDAV server
         run: bash tests/webdav_sync_e2e.sh
       - uses: actions/upload-artifact@v4
@@ -91,6 +103,41 @@ jobs:
       # These are compile checks; they are not NDK builds or device tests.
       - run: cargo check -p chengyin-core -p chengyin-ffi --target aarch64-linux-android --locked
       - run: cargo check -p chengyin-core -p chengyin-ffi --target aarch64-unknown-linux-gnu --locked
+  # The Fcitx sync integration suite (stage 2, MYS-3170) against a real Secret Service. The
+  # default ctest run above has no keyring, so its snapshot round trips are reported as skipped
+  # there; this job starts its own provider on a private session bus and requires them to run.
+  fcitx5-sync-credentials:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: >-
+          sudo apt-get update && sudo apt-get install -y
+          fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev libcurl4-openssl-dev
+          libsecret-1-dev gnome-keyring dbus dbus-x11 extra-cmake-modules cmake ninja-build
+      - run: cargo build --release -p chengyin-ffi --locked
+      - run: cmake -S platforms/fcitx5 -B build/fcitx5 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+      - run: cmake --build build/fcitx5 --target chengyin-sync-test
+      - name: Credential round trips on a private session bus
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          CHENGYIN_SYNC_TEST=build/fcitx5/chengyin-sync-test
+          dbus-run-session -- bash -euo pipefail -c '
+            export XDG_DATA_HOME="'"$work"'/data" XDG_RUNTIME_DIR="'"$work"'/run"
+            mkdir -p "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
+            printf "test\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            eval "$(gnome-keyring-daemon --start --components=secrets)"
+            "$CHENGYIN_SYNC_TEST"
+          ' | tee "$work/log"
+          # The credential section must have run, not been skipped.
+          if grep -q "SKIP the Secret Service" "$work/log"; then
+            echo "the Secret Service was not reachable; credential round trips did not run" >&2
+            exit 1
+          fi
+          grep -q "2.12 two accounts hold two independent secrets" "$work/log"
+
   windows-tsf:
     runs-on: windows-2022
     steps:
@@ -109,6 +156,8 @@ jobs:
         run: ./platforms/windows/Build.ps1
       - name: Verify WinHTTP system trust on loopback
         run: python tests/webdav_winhttp_tls.py build/windows-msvc/Release/windows_webdav_sync_test.exe
+      - name: Windows sync host and Credential Manager round trips
+        run: build/windows-msvc/Release/windows_sync_test.exe
       - name: Install, upgrade, rollback and uninstall in this isolated runner
         if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
         shell: powershell
@@ -139,7 +188,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: >-
           sudo apt-get update && sudo apt-get install -y
-          fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev libcurl4-openssl-dev dbus
+          fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev libcurl4-openssl-dev
+          libsecret-1-dev gnome-keyring dbus
           extra-cmake-modules cmake ninja-build dpkg-dev fakeroot python3
           xvfb xauth openbox xdotool python3-gi gir1.2-gtk-3.0 python3-pyqt5
           fcitx5-frontend-gtk3 fcitx5-frontend-qt5 weston qtwayland5
