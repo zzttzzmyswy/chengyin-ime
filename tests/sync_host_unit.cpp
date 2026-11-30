@@ -447,6 +447,60 @@ void testCredentialScoping() {
 // account name. Two WebDAV providers routinely use the same login, and the same user may point one
 // installation at a personal server and a work server under one name, so keying on the account
 // would offer the first server's password to the second.
+// The reviewer's cross-process requirement: the settings program and the input method are
+// different processes, so an edit in the first has to reach the second's worker -- both the
+// settings themselves and an explicit "立即同步".
+void testCrossProcessSettingsAndRequest() {
+    Sandbox box;
+    auto credentials = std::make_shared<FakeCredentials>();
+    Settings first;
+    first.account = "alice";
+    first.serverUrl = "https://first.invalid/dav";
+    first.directory = "one";
+    first.enabled = true;
+    std::string error;
+    CHECK(saveSettings(box.path("sync.conf"), first, error));
+
+    // The input-method process.
+    Host host(box.profile(), credentials);
+    CHECK(host.load(error));
+    CHECK(host.owner());
+    CHECK(host.settings() == first);
+
+    // The settings program, a second process: it owns no worker, so it only writes the file.
+    {
+        Host settingsProcess(box.profile(), credentials);
+        CHECK(settingsProcess.load(error));
+        CHECK(!settingsProcess.owner());
+        Settings edited = first;
+        edited.directory = "two";
+        edited.account = "bob";
+        CHECK(settingsProcess.applySettings(edited, error));
+    }
+
+    // The input method's host has not seen it yet, exactly as in production; its existing
+    // configuration-change notification calls this.
+    CHECK(host.settings() == first);
+    CHECK(host.reloadFromDisk(error));
+    CHECK(host.settings().account == "bob");
+    CHECK(host.settings().directory == "two");
+
+    // "立即同步" from the settings process is a marker file the owner consumes; a client that asks
+    // must not be required to hold the worker itself.
+    CHECK(!fs::exists(box.profile() + ".sync.request"));
+    {
+        Host settingsProcess(box.profile(), credentials);
+        CHECK(settingsProcess.load(error));
+        settingsProcess.requestSyncNow();
+    }
+    CHECK(fs::exists(box.profile() + ".sync.request"));
+
+    // The owner's cadence loop consumes it; `busy()`/status are what a UI polls afterwards.
+    host.start();
+    host.stop();
+    CHECK(host.settings().account == "bob");
+}
+
 void testCredentialScopingByRelationship() {
     Sandbox box;
     auto credentials = std::make_shared<FakeCredentials>();
@@ -638,6 +692,7 @@ int main() {
     testSingleOwner();
     testScopeParking();
     testCredentialScoping();
+    testCrossProcessSettingsAndRequest();
     testCredentialScopingByRelationship();
     testLockedStore();
     testClearSemantics();

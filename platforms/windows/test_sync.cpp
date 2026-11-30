@@ -319,6 +319,41 @@ void testScopeParkingOnWindows() {
     CHECK(readAll(pending) == queueA);
 }
 
+// The settings program and an already-running input method are different processes. The review
+// asked for that path specifically: a save in the first has to reach the second's worker, and its
+// "立即同步" has to be honoured by the process that actually owns the worker.
+void testCrossProcessSettingsOnWindows() {
+    Sandbox box;
+    auto credentials = std::make_shared<CredentialManagerStore>();
+    Settings first;
+    first.account = "alice";
+    first.serverUrl = "https://dav.invalid/dav";
+    first.directory = "chengyin/v1";
+    first.enabled = true;
+    std::string error;
+    CHECK(saveSettings(box.path("sync.conf"), first, error));
+
+    // The input-method process holds the worker.
+    Host inputMethod(box.profile(), credentials);
+    CHECK(inputMethod.load(error));
+    CHECK(inputMethod.owner());
+
+    // A second host on the same profile is the settings program: a client with no worker.
+    Host settingsProgram(box.profile(), credentials);
+    CHECK(settingsProgram.load(error));
+    CHECK(!settingsProgram.owner());
+    Settings edited = first;
+    edited.directory = "chengyin/v2";
+    CHECK(settingsProgram.applySettings(edited, error));
+    settingsProgram.requestSyncNow();
+
+    // The input method re-reads the file from its configuration-change notification.
+    CHECK(inputMethod.reloadFromDisk(error));
+    CHECK(inputMethod.settings().directory == "chengyin/v2");
+    // And the request marker the settings program wrote is there for the owner's cadence loop.
+    CHECK(fs::exists(box.profile() + ".sync.request"));
+}
+
 void testLockedCredentialReporting() {
     Sandbox box;
     auto credentials = std::make_shared<CredentialManagerStore>();
@@ -355,6 +390,7 @@ int main() {
     testHostFiles();
     testClearOnWindows();
     testScopeParkingOnWindows();
+    testCrossProcessSettingsOnWindows();
     testLockedCredentialReporting();
     // Leave nothing behind in the user's vault, even on failure.
     std::string cleanup;
