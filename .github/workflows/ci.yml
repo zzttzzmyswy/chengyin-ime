@@ -122,7 +122,7 @@ jobs:
           libsecret-1-dev gnome-keyring dbus dbus-x11 extra-cmake-modules cmake ninja-build
       - run: cargo build --release -p chengyin-ffi --locked
       - run: cmake -S platforms/fcitx5 -B build/fcitx5 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
-      - run: cmake --build build/fcitx5 --target chengyin-sync-test
+      - run: cmake --build build/fcitx5 --target chengyin-sync-test chengyin-sync
       - name: Credential round trips on a private session bus
         # The script starts its own keyring, then requires the credential section to run instead of
         # skipping; see the comment at its head.
