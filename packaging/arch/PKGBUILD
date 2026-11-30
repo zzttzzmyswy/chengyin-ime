@@ -29,14 +29,14 @@ depends=('fcitx5' 'gcc-libs' 'glibc' 'glib2' 'python' 'ca-certificates')
 optdepends=('systemd: daily user timer for opt-in dictionary subscriptions')
 # The updater uses Python and the addon uses GLib to verify cached data.
 makedepends=('cargo' 'cmake')
-checkdepends=('dbus')
+checkdepends=('dbus' 'curl' 'openssl')
 options=('!debug')
 # Pin the reviewed preview42 candidate even before its release tag exists, at the
 # commit that carries this cycle's final implementation.
 # README.arch is part of this outer recipe and is shipped with the PKGBUILD.
-_commit=444589d60e08df7284ec31e2cd280a1cc8a9eba0
+_commit=d44fe0d903d79227734ea5f67fd7f4ed738c257d
 source=("$pkgname-$_commit.tar.gz::$url/archive/$_commit.tar.gz" 'README.arch')
-sha256sums=('78514d4c72184098046b49815700047239a69a4c98baa1593e53da12b74c45c3'
+sha256sums=('e944a9188cee670614cfcf3e919411c7a9a52c026a22304f2c2b42dc4eec7042'
             'c5fa816da5b4fa349a78cfe311934577529811e34fc42ab5387ef7c1d562ed66')
 
 prepare() {
