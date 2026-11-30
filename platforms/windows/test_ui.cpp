@@ -16,11 +16,17 @@
 #include <vector>
 namespace chengyin {
 HINSTANCE module = nullptr;
+// Defined by settings_ui.cpp: the number of settings pages this build offers.
+extern const size_t kSettingsPageCount;
+
 LONG objects = 0;
 }
 namespace {
 std::wstring captureDirectory;
 int stage = 0;
+// The page sweep is sized from the count the window itself uses, so adding a page cannot leave this
+// fixture silently testing one fewer than the UI offers.
+const int kPages = static_cast<int>(chengyin::kSettingsPageCount);
 void require(bool ok, const char *why) {
     if (!ok) {
         std::fprintf(stderr, "UI FAIL: %s\n", why);
@@ -179,7 +185,7 @@ void CALLBACK inspect(HWND, UINT, UINT_PTR timer, DWORD) {
     ScreenToClient(window, &point);
     require(ChildWindowFromPointEx(window, point, CWP_SKIPINVISIBLE) == pane,
             "content pane stays above tab background");
-    if (stage < 9) {
+    if (stage < kPages) {
         if (stage == 6) {
             const auto index = chengyin::userFile(L"official-index", true);
             const auto missing = std::to_string(CHENGYIN_DATA_REVISION + 2);
@@ -318,13 +324,16 @@ void CALLBACK inspect(HWND, UINT, UINT_PTR timer, DWORD) {
             HWND combo = GetDlgItem(pane,303); SendMessageW(combo,CB_SETCURSEL,original,0);
             SendMessageW(pane,WM_COMMAND,MAKEWPARAM(303,CBN_SELCHANGE),reinterpret_cast<LPARAM>(combo));
         }
-    } else if (stage < 40) {
-        // All pages at 125/150/200/300%, narrow work areas and both scroll axes.
+    } else if (stage < kPages * (1 + 4)) {
+        // All pages at 125/150/200/300%, narrow work areas and both scroll axes. The upper bound
+        // and the index arithmetic come from the page count, so adding a page cannot leave the
+        // sweep silently testing one fewer than it claims.
         const UINT dpis[]{120,144,192,288};
-        const UINT dpi = dpis[(stage - 9) / 9];
+        const int index = stage - kPages;
+        const UINT dpi = dpis[index / kPages];
         RECT next{10, 10, 1090, 850};
         SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&next));
-        const int page = (stage - 9) % 9;
+        const int page = index % kPages;
         choosePage(window, page);
         if (page==7) for (int id : {801,811,820,823})
             require(SendMessageW(GetDlgItem(pane,id),BM_GETCHECK,0,0)==BST_CHECKED,"fuzzy draft survives tab and DPI recreation");
@@ -346,7 +355,7 @@ void CALLBACK inspect(HWND, UINT, UINT_PTR timer, DWORD) {
     } else
         DestroyWindow(window);
     ++stage;
-    if (stage < 46)
+    if (stage < kPages * (1 + 4) + 1)
         require(SetTimer(nullptr, timer, 100, inspect) != 0, "next UI inspection");
 }
 void inspectTestpad() {
@@ -479,7 +488,13 @@ int wmain(int argc, wchar_t **argv) {
     HMODULE richEdit = LoadLibraryW(L"Msftedit.dll");
     require(SetTimer(nullptr, 0, 100, inspect) != 0, "UI inspection timer");
     const int settingsResult = chengyin::runSettings(chengyin::module, SW_SHOW, nullptr, nullptr, 0, false);
-    require(settingsResult == 0 && stage == 46, "all settings pages painted");
+    if (settingsResult != 0 || stage != kPages * (1 + 4) + 1) {
+        // Name the stage that did not finish, so a failure on a machine this project cannot inspect
+        // says which page and which DPI it stopped at instead of only "pages painted".
+        std::fprintf(stderr, "UI stages: %d of %d completed (result %d)\n", stage,
+                     kPages * (1 + 4) + 1, settingsResult);
+    }
+    require(settingsResult == 0 && stage == kPages * (1 + 4) + 1, "all settings pages painted");
     HWND owner = CreateWindowW(L"STATIC", L"澄音 visual regression", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                10, 10, 400, 200, nullptr, nullptr, chengyin::module, nullptr);
     ChengyinSession *session = chengyin_session_new();

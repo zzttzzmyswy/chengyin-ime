@@ -22,6 +22,10 @@
 #include <thread>
 #include <vector>
 namespace chengyin {
+// How many settings pages this build has. The UI regression sizes its page sweep from this rather
+// than from a literal, so adding a page cannot leave it silently testing one fewer than the window
+// offers.
+extern const size_t kSettingsPageCount = 9;
 namespace {
 constexpr UINT kImported = WM_APP + 31;
 constexpr UINT kUpdateReady = WM_APP + 32, kUpdateDownloaded = WM_APP + 33;
@@ -297,6 +301,13 @@ const wchar_t *conditionText(sync::Condition condition) {
 } // namespace
 
 void Settings::ensureSyncHost() {
+#ifdef CHENGYIN_ISOLATED_UI_TEST
+    // The UI regression drives every page of this window in a fixture whose only job is geometry:
+    // it never saves, never stores a credential and never syncs. Building the sync host there would
+    // put a file lock, a settings file and a worker election into a process that must not have any,
+    // so the page is laid out from defaults instead.
+    return;
+#endif
     if (syncHost_) return;
     // Beside the wall-clock profile the rest of this page already reads, so one directory
     // describes one installation. Construction performs no I/O; `load` is what reads the files.
@@ -326,6 +337,46 @@ void Settings::setSyncMessage(const std::wstring &text, bool error) {
 void Settings::buildSyncPage(int &y, const PageHelpers &page) {
     ensureSyncHost();
     auto *host = syncHost_.get();
+#ifdef CHENGYIN_ISOLATED_UI_TEST
+    // Geometry only: the same controls from the saved defaults, with no host behind them. Every
+    // action below is a no-op here, which is what keeps this fixture from touching any real file.
+    page.begin(L"多设备同步（WebDAV）");
+    page.paragraph(L"开启后，本机学习记录会与其他设备通过你的 WebDAV 服务双向合并：各设备的确认计数相加，"
+              L"清除操作同步生效，断网期间照常在本机学习，恢复后自动续传。默认关闭，关闭时学习只保存在本机。");
+    page.checkbox(901, L"通过 WebDAV 在多设备之间同步学习记录", false);
+    page.paragraph(L"密码保存在 Windows 凭据管理器，不写入配置文件、日志或命令行；服务地址只接受 HTTPS。");
+    page.label(L"服务根：", 20, y, 100, 24);
+    control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 902, 130, y, paneWidth_ - 158, 28);
+    y += 36;
+    page.label(L"目录：", 20, y, 100, 24);
+    control(L"EDIT", L"chengyin/v1", WS_TABSTOP | ES_AUTOHSCROLL, 903, 130, y, paneWidth_ - 158, 28);
+    y += 36;
+    page.label(L"账户：", 20, y, 100, 24);
+    control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 904, 130, y, paneWidth_ - 158, 28);
+    y += 36;
+    page.label(L"密码：", 20, y, 100, 24);
+    control(L"EDIT", L"", WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, 905, 130, y, paneWidth_ - 158, 28);
+    y += 36;
+    page.paragraph(L"账户名与密码可用应用专用密码。保存后凭据立即写入系统凭据库；密码框不会回显或保留已保存的值，"
+              L"留空并点“保存凭据”不会清除已保存的密码。");
+    const int actions = (paneWidth_ - 68) / 3;
+    control(L"BUTTON", L"保存凭据", WS_TABSTOP | BS_PUSHBUTTON, 906, 20, y, actions, 30);
+    control(L"BUTTON", L"删除凭据", WS_TABSTOP | BS_PUSHBUTTON, 907, 30 + actions, y, actions, 30);
+    control(L"BUTTON", L"立即同步", WS_TABSTOP | BS_PUSHBUTTON, 908, 40 + 2 * actions, y, actions, 30);
+    y += 40;
+    page.paragraph(L"尚未保存凭据。");
+    page.paragraph(L"当前状态：未启用。未启用同步。学习只保存在本机。");
+    page.end();
+    page.begin(L"清除学习记录");
+    page.paragraph(L"与“学习”页的“清除学习数据”是同一个操作：同步关闭时只清本机；同步开启时同一次操作也会清除"
+              L"该同步档案中已同步的学习记录，其他设备收到后同样生效。断网时本机立即清除，重连后补传；"
+              L"清除后可以重新学习。");
+    control(L"BUTTON", L"清除学习记录", WS_TABSTOP | BS_PUSHBUTTON, 909, 20, y, 160, 30);
+    y += 40;
+    page.paragraph(L"词库、设置与备份文件不受影响。建议先到“学习”页备份。");
+    page.end();
+    return;
+#endif
     const auto assessment = host->assessment();
     page.begin(L"多设备同步（WebDAV）");
     page.paragraph(L"开启后，本机学习记录会与其他设备通过你的 WebDAV 服务双向合并：各设备的确认计数相加，"
@@ -393,6 +444,7 @@ void Settings::readSyncFields() {
 
 bool Settings::applySyncSettings() {
     ensureSyncHost();
+    if (!syncHost_) return false;
     sync::Settings next = syncDraft_;
     next.serverUrl = narrowUtf8(syncServer_);
     next.directory = narrowUtf8(syncDirectory_);
@@ -409,6 +461,7 @@ bool Settings::applySyncSettings() {
 
 void Settings::saveSyncCredential() {
     ensureSyncHost();
+    if (!syncHost_) return;
     auto account = narrowUtf8(syncAccount_);
     if (account.empty()) {
         setSyncMessage(L"请先填写账户名再保存凭据。", true);
@@ -460,6 +513,7 @@ void Settings::saveSyncCredential() {
 
 void Settings::forgetSyncCredential() {
     ensureSyncHost();
+    if (!syncHost_) return;
     std::string error;
     if (!syncHost_->forgetCredential(error)) {
         setSyncMessage(L"删除凭据失败：" + widenUtf8(error), true);
@@ -470,6 +524,7 @@ void Settings::forgetSyncCredential() {
 
 void Settings::syncNow() {
     ensureSyncHost();
+    if (!syncHost_) return;
     // Applying the fields first is what makes "立即同步" mean "sync what I just typed". A refused
     // configuration is reported and no round is asked for: syncing with the previous settings after
     // the user just changed the address would be the wrong thing to do silently.
@@ -1350,7 +1405,8 @@ void Settings::command(int id, int event) {
         if (id == 909) readSyncFields();
         if (id == 909) applySyncSettings();
         ensureSyncHost();
-        const bool synchronized = syncHost_ && syncHost_->settings().enabled;
+        if (!syncHost_) return;
+        const bool synchronized = syncHost_->settings().enabled;
         const wchar_t *prompt = synchronized
             ? L"清除已保存的选词偏好？同步已开启，这次清除也会作用到该同步档案中已同步的学习记录"
               L"（其他设备收到后同样生效），断网时先清本机、重连后补传。建议先使用“备份学习”。"
