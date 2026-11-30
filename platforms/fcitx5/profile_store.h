@@ -146,6 +146,10 @@ private:
     // when something other than this store published it (the sync worker's
     // `FileStore`). A no-op for an unchanged file.
     void refreshFromDisk();
+    // Publish the transaction record's profile when it provably did not reach the file, so the
+    // batch about to be applied starts from the history the clear actually committed instead of
+    // the one it removed. Called before any baseline is read; writes nothing in the ordinary case.
+    void settleRecordedTransaction();
     // Publishes one serialized profile as a temporary file plus fsync plus rename
     // plus directory fsync. `generation` is the value the batch was collected
     // under; a mismatch means reload() replaced the file meanwhile, so the batch is

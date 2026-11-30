@@ -9,6 +9,7 @@
 #include "webdav_sync.h"
 
 #include "chengyin_ime.h"
+#include "sync_record.h"
 #include "webdav_crypto.h"
 
 #include <algorithm>
@@ -68,21 +69,21 @@ std::filesystem::path filePath(const std::string &path) {
 std::filesystem::path filePath(const std::string &path) { return std::filesystem::path(path); }
 #endif
 
-// The to-do queue file's own magic, so a profile or a sync file can never be mistaken for it.
-constexpr char kPendingMagic[8] = {'M', 'S', 'W', 'Y', 'Q', 'U', 'E', '0'};
-constexpr uint16_t kPendingVersion = 1;
-constexpr size_t kPendingHeader = 8 + 2 + 2 + 4;
-// device(16) flags(1) reserved(1) reserved(2) digest(32) profile size(4) profile prefix(16)
-constexpr size_t kPendingBody = kDeviceBytes + 1 + 1 + 2 + 32 + 4 + 16;
-constexpr size_t kPendingBytes = kPendingHeader + kPendingBody;
-constexpr size_t kDigestAt = kPendingHeader + kDeviceBytes + 4;
-constexpr size_t kProfileSizeAt = kDigestAt + 32;
-constexpr size_t kProfilePrefixAt = kProfileSizeAt + 4;
+// The record format lives in `sync_record.h`, because the host's writer reads the same file and
+// cannot link this transport (a keystroke must not require libcurl). These names keep the code below
+// readable in its own terms while there stays exactly one definition of every offset.
+using record::kDigestAt;
+using record::kPayloadAt;
+using record::kPendingBody;
+using record::kPendingBytes;
+using record::kPendingHeader;
+using record::kPendingMagic;
+using record::kPendingVersion;
+using record::kPreviousAt;
+using record::kProfilePrefixAt;
+using record::kProfileSizeAt;
+using record::kSyncSizeAt;
 
-// v2 stores the complete transaction after the v1 receipt fields.
-constexpr size_t kPreviousAt = kPendingBytes + kDeviceBytes;
-constexpr size_t kSyncSizeAt = kPreviousAt + 32;
-constexpr size_t kPayloadAt = kSyncSizeAt + 4;
 constexpr size_t kTransactionLimit = kPayloadAt + 2 * kMaxSnapshotBytes;
 
 // The two bytes reserved after the flags read zero. They are written as zero on purpose: the
@@ -130,13 +131,6 @@ void append16(std::vector<uint8_t> &out, uint16_t value) {
 void append32(std::vector<uint8_t> &out, uint32_t value) {
     for (int i = 0; i < 4; ++i) { out.push_back(static_cast<uint8_t>(value >> (8 * i))); }
 }
-uint16_t read16(const std::vector<uint8_t> &in, size_t at) {
-    return static_cast<uint16_t>(in[at] | (in[at + 1] << 8));
-}
-uint32_t read32(const std::vector<uint8_t> &in, size_t at) {
-    return static_cast<uint32_t>(in[at]) | (static_cast<uint32_t>(in[at + 1]) << 8) |
-           (static_cast<uint32_t>(in[at + 2]) << 16) | (static_cast<uint32_t>(in[at + 3]) << 24);
-}
 // Recomputes the header CRC after an in-place edit of a transaction this store just read.
 void sealQueue(std::vector<uint8_t> &pending) {
     const uint32_t crc = crc32Of(pending.data() + kPendingHeader, pending.size() - kPendingHeader);
@@ -145,34 +139,12 @@ void sealQueue(std::vector<uint8_t> &pending) {
     }
 }
 
-// This device's event clock as the profile file itself records it, or 0 when there is no profile or
-// it cannot be read. Only the header is touched: the clock is one uint32 at a fixed offset in both
-// the v1 and v2 layouts, and the answer is used to test a format invariant, never to publish.
-//
-// Kept here rather than behind the core handles because `load` runs before any handle is opened,
-// and the question ("has this profile's clock fallen behind the clear mark its record describes?")
-// is about the *file*, not about a parsed profile a caller could still reject.
-uint32_t profileClock(const std::vector<uint8_t> &profile) {
-    constexpr size_t kClockAt = 12;
-    constexpr size_t kMinimum = 20;
-    if (profile.size() < kMinimum) { return 0; }
-    if (std::memcmp(profile.data(), "MSWYUSR1", 8) != 0 &&
-        std::memcmp(profile.data(), "MSWYUSR2", 8) != 0) {
-        return 0;
-    }
-    return read32(profile, kClockAt);
-}
-
-// The metadata's clear mark (`SyncState::cleared_at`), or 0 when it carries none. The mark is a
-// fixed header field, so this needs no parse: an absent or malformed file simply has no mark, and
-// the invariant below then never fires.
-uint32_t clearMark(const std::vector<uint8_t> &metadata) {
-    constexpr size_t kClearMarkAt = 32;
-    constexpr size_t kStateHeader = 52;
-    if (metadata.size() < kStateHeader) { return 0; }
-    if (std::memcmp(metadata.data(), "MSWYSYN0", 8) != 0) { return 0; }
-    return read32(metadata, kClearMarkAt);
-}
+// The profile/metadata questions a recovery decision needs live in `sync_record.h`, next to the
+// format they read, because the host's writer asks the same ones without linking this transport.
+using record::clearMark;
+using record::profileClock;
+using record::read16;
+using record::read32;
 
 // A profile cannot be published under this metadata: an envelope must satisfy
 // `cleared_at <= clock`, and this pair violates it. Only a profile that predates the clear its own

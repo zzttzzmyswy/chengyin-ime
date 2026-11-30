@@ -19,6 +19,7 @@
 #include "engine.h"
 #include "secret_service_store.h"
 #include "sync_host.h"
+#include "webdav_sync.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -506,6 +507,177 @@ int main() {
                   std::to_string(chengyin_profile_count(stored)));
             chengyin_profile_free(stored);
         }
+    });
+
+    // ---- a selection made before the interrupted clear is settled -----------------
+    //
+    // MYS-3190's fourth review. The sync layer records a clear -- the transaction record lands,
+    // carrying the empty post-clear profile -- and then the process dies before the profile rename.
+    // The user keeps typing, so this store's own `enqueue`/`flush` writes the next selection before
+    // anything reads the record: no status command, no round, no `reload`.
+    //
+    // The baseline it starts from is then the *pre-clear* profile, and the confirmation is recorded
+    // on top of the rows the clear removed. Every later reader sees a profile whose clock has moved
+    // past the clear mark with the cleared rows still in it, which is indistinguishable from an
+    // ordinary post-clear confirmation -- so the clear's boundary and this confirmation describe
+    // different histories, and the pair converges on the pre-clear total plus one.
+    //
+    // The store therefore settles a recorded-but-unpublished transaction before it reads a
+    // baseline. What must hold: the confirmation survives *and* the cleared rows do not, which is
+    // one row holding exactly the new selection.
+    steps.push_back([&] {
+        const auto separate = directory.path + "/settle";
+        std::filesystem::create_directories(separate);
+        const auto settledProfile = separate + "/profile.bin";
+        const auto recordPath = settledProfile + ".sync.pending";
+        const auto metadataPath = settledProfile + ".sync";
+
+        // A device with one confirmed row and its identity, then a clear recorded against it. The
+        // record is written by the transport's own `commit`, so the bytes under test are the ones
+        // production writes rather than a hand-built fixture.
+        auto buildTransaction = [&](const std::array<uint8_t, 16> &device,
+                                    std::vector<uint8_t> &preClear) {
+            auto *profile = chengyin_profile_new(nullptr, 0);
+            if (profile == nullptr) { return false; }
+            chengyin_profile_record_selection(profile, reinterpret_cast<const uint8_t *>("wu"), 2,
+                                             reinterpret_cast<const uint8_t *>("吴"), 3, 0);
+            const int size = chengyin_profile_binary(profile, nullptr, 0);
+            std::vector<uint8_t> bytes(static_cast<size_t>(std::max(0, size)));
+            if (size > 0) { chengyin_profile_binary(profile, bytes.data(), bytes.size()); }
+            chengyin_profile_free(profile);
+            preClear = bytes;
+            writeFile(settledProfile, std::string(bytes.begin(), bytes.end()));
+            writeFile(metadataPath, std::string());
+            std::filesystem::remove(recordPath);
+
+            chengyin::webdav::FileStore store(settledProfile);
+            chengyin::webdav::LocalState state;
+            std::string error;
+            if (!store.load(state, error)) { return false; }
+            state.device = device;
+            state.hasDevice = true;
+            state.source = device;
+            // The clear has to run on the same profile the file holds, or the record's metadata
+            // describes a row this device never confirmed and the mark lands somewhere an ordinary
+            // transaction could not produce. `chengyin_profile_clear_sync` empties it and records
+            // the boundary over what it named, exactly as `clearLocalLearning` does.
+            auto *cleared = chengyin_profile_new(bytes.empty() ? nullptr : bytes.data(), bytes.size());
+            auto *sync = chengyin_sync_new(device.data());
+            if (cleared == nullptr || sync == nullptr) {
+                if (cleared) { chengyin_profile_free(cleared); }
+                if (sync) { chengyin_sync_free(sync); }
+                return false;
+            }
+            if (chengyin_profile_clear_sync(cleared, sync) < 0) {
+                chengyin_profile_free(cleared);
+                chengyin_sync_free(sync);
+                return false;
+            }
+            auto serialize = [](ChengyinProfile *handle) {
+                const int n = chengyin_profile_binary(handle, nullptr, 0);
+                std::vector<uint8_t> out(static_cast<size_t>(std::max(0, n)));
+                if (n > 0) { chengyin_profile_binary(handle, out.data(), out.size()); }
+                return out;
+            };
+            const int syncSize = chengyin_sync_binary(sync, nullptr, 0);
+            std::vector<uint8_t> syncBytes(static_cast<size_t>(std::max(0, syncSize)));
+            if (syncSize > 0) { chengyin_sync_binary(sync, syncBytes.data(), syncBytes.size()); }
+            state.profile = serialize(cleared);
+            state.sync = syncBytes;
+            state.pending.needsUpload = true;
+            state.pending.clearPending = true;
+            chengyin_sync_free(sync);
+            chengyin_profile_free(cleared);
+            // The commit writes record, metadata, profile. Leave the record in place and put the
+            // pre-clear profile back: exactly the window a crash on the profile rename leaves.
+            if (!store.commit(state, error)) { return false; }
+            writeFile(settledProfile, std::string(preClear.begin(), preClear.end()));
+            return true;
+        };
+
+        std::array<uint8_t, 16> device{};
+        for (size_t i = 0; i < device.size(); ++i) {
+            device[i] = static_cast<uint8_t>(0x40 + i);
+        }
+        std::vector<uint8_t> preClear;
+        check(buildTransaction(device, preClear), "11.1 the interrupted clear is recorded");
+
+        // What the record and the file say before the store runs: the record carries the clear, the
+        // file still holds what the clear removed.
+        check(!readFile(recordPath).empty(), "11.2 the transaction record is on disk");
+        check(readFile(settledProfile) == std::string(preClear.begin(), preClear.end()),
+              "11.3 and the profile is still the pre-clear one");
+
+        // The user's next selection, through the real queue, before anything reads the record.
+        {
+            chengyin::ProfileStore store(settledProfile);
+            check(store.available(), "11.4 the store opens");
+            check(store.enqueue(reinterpret_cast<const uint8_t *>("wu"), 2,
+                                reinterpret_cast<const uint8_t *>("吴"), 3, 0),
+                  "11.5 the post-clear confirmation is queued");
+            check(store.flush(10000), "11.6 and drains");
+            check(store.lastError().empty(), "11.7 the writer did not refuse", store.lastError());
+        }
+
+        // The count, not the row count: the cleared history and the new confirmation occupy the
+        // same single row, so only the count distinguishes "one confirmation survives the clear"
+        // from "the cleared total plus one". Read straight out of the profile bytes, which is the
+        // `MSWYUSR2` layout: header(8+4+4+4), then per row length(2+2) count(4) ...
+        auto rowCount = [](const std::string &raw) -> long {
+            if (raw.size() < 20) { return -1; }
+            const auto word = [&](size_t at) {
+                return static_cast<uint32_t>(static_cast<uint8_t>(raw[at])) |
+                       (static_cast<uint32_t>(static_cast<uint8_t>(raw[at + 1])) << 8) |
+                       (static_cast<uint32_t>(static_cast<uint8_t>(raw[at + 2])) << 16) |
+                       (static_cast<uint32_t>(static_cast<uint8_t>(raw[at + 3])) << 24);
+            };
+            const bool v2 = raw.compare(0, 8, "MSWYUSR2") == 0;
+            const bool v1 = raw.compare(0, 8, "MSWYUSR1") == 0;
+            if (!v1 && !v2) { return -1; }
+            const size_t rowHeader = v2 ? 20 : 12;
+            size_t at = 20;
+            for (uint32_t i = 0; i < word(8); ++i) {
+                if (at + rowHeader > raw.size()) { return -1; }
+                const size_t keyLength = static_cast<uint8_t>(raw[at]) |
+                                         (static_cast<size_t>(static_cast<uint8_t>(raw[at + 1])) << 8);
+                const size_t textLength = static_cast<uint8_t>(raw[at + 2]) |
+                                          (static_cast<size_t>(static_cast<uint8_t>(raw[at + 3])) << 8);
+                const uint32_t count = word(at + 4);
+                at += rowHeader;
+                if (at + keyLength + textLength > raw.size()) { return -1; }
+                const std::string key = raw.substr(at, keyLength);
+                at += keyLength + textLength;
+                if (key == "wu") { return static_cast<long>(count); }
+            }
+            return 0; // no such row
+        };
+        const auto settled = readFile(settledProfile);
+        check(rowCount(settled) == 1,
+              "11.9 one confirmation survives the clear, not the cleared total plus one",
+              std::to_string(rowCount(settled)));
+
+        // Settling is idempotent, and a second process must reach the same answer: no later open
+        // may undo the confirmation or resurrect the cleared row.
+        {
+            chengyin::ProfileStore again(settledProfile);
+            check(again.available(), "11.10 a second store on the settled directory opens");
+            check(again.enqueue(reinterpret_cast<const uint8_t *>("wu"), 2,
+                                reinterpret_cast<const uint8_t *>("吴"), 3, 0),
+                  "11.11 another confirmation is accepted");
+            check(again.flush(10000), "11.12 and drains");
+        }
+        const auto after = readFile(settledProfile);
+        auto *final_ = chengyin_profile_new(
+            after.empty() ? nullptr : reinterpret_cast<const uint8_t *>(after.data()), after.size());
+        check(final_ != nullptr, "11.13 the profile still parses");
+        if (final_ != nullptr) {
+            check(chengyin_profile_count(final_) == 1,
+                  "11.14 still exactly one row",
+                  std::to_string(chengyin_profile_count(final_)));
+            chengyin_profile_free(final_);
+        }
+        check(rowCount(after) == 2, "11.15 and the second confirmation counts on top of the first",
+              std::to_string(rowCount(after)));
     });
 
     // ---- repeated default clears, and the first enable after them ------------------
