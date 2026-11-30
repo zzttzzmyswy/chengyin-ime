@@ -55,9 +55,13 @@ std::vector<uint8_t> readAll(const std::string &path) {
     return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
-// The exact queue bytes a commit writes before its last step: the header CRC covers everything after
-// it, so clearing the completion marker has to recompute that CRC the way the store does.
-std::vector<uint8_t> unpublishedQueue(std::vector<uint8_t> queue) {
+// The byte after the flags records the commit order: header(16)+device(16)+flags(1).
+constexpr size_t kFormatByte = 8 + 2 + 2 + 4 + 16 + 1;
+
+// Rebuilds a queue as a build that committed *record-first* would have left it: the order byte is
+// clear, so a reader falls back to the content test. This is the only shape that can describe an
+// unfinished publish now, and it is what the boundaries below restore.
+std::vector<uint8_t> recordFirstQueue(std::vector<uint8_t> queue) {
     static const auto table = [] {
         std::array<uint32_t, 256> entries{};
         for (uint32_t i = 0; i < 256; ++i) {
@@ -69,8 +73,7 @@ std::vector<uint8_t> unpublishedQueue(std::vector<uint8_t> queue) {
         }
         return entries;
     }();
-    // header(16) device(16) flags(1) published(1)
-    queue[8 + 2 + 2 + 4 + 16 + 1] = 0;
+    queue[kFormatByte] = 0;
     uint32_t crc = 0xffffffffu;
     for (size_t i = 16; i < queue.size(); ++i) { crc = table[(crc ^ queue[i]) & 0xff] ^ (crc >> 8); }
     crc ^= 0xffffffffu;
@@ -526,12 +529,10 @@ int main(int argc, char **argv) {
         after.pending.uploadedDigest = sha256(after.profile);
         CHECK(store.commit(after, error));
         const auto newQueue = readAll(store.pendingPath());
-        // `commit` renames queue, metadata, profile and only then marks the queue published. A
-        // process that stopped anywhere inside that sequence left the queue *unmarked*, so that is
-        // the queue every boundary below restores. Writing the marked one while also staging the
-        // pre-commit metadata and profile would describe an artifact no crash can produce, and the
-        // marker would rightly make the reader skip a recovery it has to perform.
-        const auto openQueue = unpublishedQueue(newQueue);
+        // `commit` writes profile, metadata, then record, so the *record* is the commit point. A
+        // boundary is therefore described by a record-first queue -- the shape an older build could
+        // leave mid-publish -- with the payload files at whatever stage the crash reached.
+        const auto openQueue = recordFirstQueue(newQueue);
         for (unsigned stage = 0; stage <= 3; ++stage) {
             const auto cut = directory / std::to_string(stage);
             fs::create_directories(cut);
@@ -546,12 +547,15 @@ int main(int argc, char **argv) {
             CHECK(result.sync == expected.sync);
             CHECK(result.pending == expected.pending);
             CHECK(readAll(restarted.profilePath()) == expected.profile);
-            // Once a reader has handled it, the queue describes a finished publish.
-            CHECK(readAll(restarted.pendingPath())[8 + 2 + 2 + 4 + 16 + 1] == 1u);
+            // A committing open stamps the order it commits in, so the next read is judged by it.
+            CHECK(readAll(restarted.pendingPath())[kFormatByte] == 1u);
         }
 
-        // Force each real temporary write to fail, then reopen without the obstruction.
-        for (unsigned stage = 0; stage < 3; ++stage) {
+        // Force each real temporary write to fail, then reopen without the obstruction. `commit`
+        // writes profile, metadata, record, so a failure on either payload file is reported and
+        // leaves the previous record -- the previous committed state -- in place. The profile may
+        // already hold the new bytes; that is read as "something to upload", never as a lost clear.
+        for (unsigned stage = 0; stage < 2; ++stage) {
             const auto cut = directory / ("failure-" + std::to_string(stage));
             fs::create_directories(cut);
             FileStore writer((cut / "profile").string());
@@ -563,7 +567,7 @@ int main(int argc, char **argv) {
             next.profile = after.profile;
             next.sync = after.sync;
             next.pending = after.pending;
-            const std::string paths[] = {writer.pendingPath(), writer.syncPath(), writer.profilePath()};
+            const std::string paths[] = {writer.profilePath(), writer.syncPath()};
             const auto obstruction = paths[stage] + ".tmp";
             CHECK(fs::create_directory(obstruction));
             CHECK(!writer.commit(next, error));
@@ -571,10 +575,40 @@ int main(int argc, char **argv) {
             FileStore reopened(writer.profilePath());
             LocalState recovered;
             CHECK(reopened.load(recovered, error));
-            const auto &expected = stage == 0 ? before : after;
-            CHECK(recovered.profile == expected.profile);
-            CHECK(recovered.sync == expected.sync);
-            CHECK(recovered.pending == expected.pending);
+            // Whichever payload file landed, the record is still the previous one, so nothing is
+            // treated as committed: the state read back is the previous one, marked for upload.
+            CHECK(recovered.profile == (stage == 0 ? before.profile : after.profile));
+            CHECK(recovered.pending.needsUpload);
+            CHECK(recovered.profileRevision == sha256(recovered.profile));
+        }
+
+        // A failure on the record itself is the one step that is not reported: both payload files
+        // are published and only the bookkeeping is behind, so the caller is told the save happened
+        // and the next commit publishes the record.
+        {
+            const auto cut = directory / "failure-record";
+            fs::create_directories(cut);
+            FileStore writer((cut / "profile").string());
+            CHECK(writeAll(writer.pendingPath(), oldQueue));
+            CHECK(writeAll(writer.syncPath(), before.sync));
+            CHECK(writeAll(writer.profilePath(), before.profile));
+            LocalState next;
+            CHECK(writer.load(next, error));
+            next.profile = after.profile;
+            next.sync = after.sync;
+            next.pending = after.pending;
+            const auto obstruction = writer.pendingPath() + ".tmp";
+            CHECK(fs::create_directory(obstruction));
+            CHECK(writer.commit(next, error)); // the payload is published; only the record lags
+            CHECK(fs::remove(obstruction));
+            CHECK(readAll(writer.profilePath()) == after.profile);
+            CHECK(readAll(writer.syncPath()) == after.sync);
+            CHECK(readAll(writer.pendingPath()) == oldQueue);
+            FileStore reopened(writer.profilePath());
+            LocalState recovered;
+            CHECK(reopened.load(recovered, error));
+            CHECK(recovered.profile == after.profile);
+            CHECK(recovered.pending.needsUpload); // the record does not describe it yet
         }
 
         fs::remove_all(directory);

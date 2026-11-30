@@ -85,19 +85,34 @@ constexpr size_t kSyncSizeAt = kPreviousAt + 32;
 constexpr size_t kPayloadAt = kSyncSizeAt + 4;
 constexpr size_t kTransactionLimit = kPayloadAt + 2 * kMaxSnapshotBytes;
 
-// The first of the two reserved bytes after the flags. A commit sets it only once the metadata and
-// the profile have both been replaced, so it answers the one question recovery cannot: "did this
-// transaction's publish finish?".
+// The first byte reserved after the flags records the commit order this write used.
 //
-// Without it a reader had to infer that from the profile's contents, and the contents cannot say:
-// a default clear commits an empty profile, and re-learning the word that clear removed produces
-// the captured pre-clear profile again -- same length, and once the word's score is back where it
-// started, the same bytes. The reader then "recovered" the cleared profile over the learning and
-// the next round uploaded the empty history. A v2 transaction was written by a build that never
-// set this byte, so 0 also means "written by an older build"; that case keeps the previous
-// behaviour (see `FileStore::load`).
-constexpr size_t kPublishedAt = kPendingHeader + kDeviceBytes + 1;
-constexpr uint8_t kPublishedMarker = 1;
+// `commit` writes the profile, then the metadata, then this record. That order is what makes the
+// record the commit point: a record that landed is proof that both files before it landed, so a
+// reader that finds one never has to finish anything. The reverse order -- record first -- cannot
+// work, and the second review proved it twice:
+//
+//   * A reader that finds the record newer than the profile has to decide whether to finish the
+//     publish, and the files cannot answer. A clear commits an empty profile; re-learning the word
+//     that clear removed reproduces the captured pre-clear bytes exactly. "Interrupted publish" and
+//     "learning made after a finished one" are the same bytes, so any rule picks one and loses the
+//     other -- one way it wipes learning, the other way it drops an applied clear.
+//   * A flag that says "a publish is in flight" makes it worse, not better: a single failed write on
+//     the step that clears the flag is indistinguishable from a crash before the first write, so a
+//     failed acknowledgement recovers a cleared profile over learning made after it. That is exactly
+//     the ENOSPC case the second review recorded (disk 1 -> 0, server export 0 rows).
+//
+// Writing the record last removes the question instead of answering it. A crash before that write
+// leaves the *previous* record, which describes the previous committed state; the profile may be
+// newer, which the "profile the queue does not describe" rule already reads as "there is something
+// new to upload". Nothing is ever finished on a reader's guess.
+//
+// A record with `kFormatAt == 0` predates this order (the previous build wrote the record first).
+// Such a record keeps the previous content-based recovery -- it is the only signal those bytes offer
+// -- and is upgraded on the next committing open. That is the compatibility boundary.
+constexpr size_t kFormatAt = kPendingHeader + kDeviceBytes + 1;
+constexpr uint8_t kFormatMarker = 1;
+constexpr uint8_t kInProgressMarker = 0;
 
 constexpr uint8_t kFlagNeedsUpload = 1;
 constexpr uint8_t kFlagClearPending = 2;
@@ -620,19 +635,25 @@ size_t FileStore::conflicts() const {
     return conflicts_;
 }
 
-bool FileStore::load(LocalState &state, std::string &error) {
+bool FileStore::load(LocalState &state, std::string &error, Opening opening) {
     std::lock_guard<std::mutex> lock(mutex_);
     StoreLock transaction;
     if (!transaction.acquire(profilePath_ + ".sync.lock", error)) { return false; }
+    // The identity an `Identity` caller asserts. It is read before anything else so the gate below
+    // can run before the first write.
+    const std::array<uint8_t, kDeviceBytes> asserted = state.device;
     state = LocalState{};
+    state.device = asserted;
     std::vector<uint8_t> pending;
-    // Set when this load recovered a transaction but could not record that it did. The revision it
-    // reports then has to describe the queue still on disk rather than the one it meant to write.
-    bool markerWriteFailed = false;
     if (!readFile(profilePath_, state.profile, error) ||
         !readFile(syncPath_, state.sync, error) ||
         !readFile(pendingPath_, pending, error, kTransactionLimit)) { return false; }
     state.queueRevision = sha256(pending);
+    // Finishing an interrupted publish and settling the in-progress flag are both writes, so they
+    // are reserved for a caller that is going to write. A status command (`chengyin-sync state`, the
+    // settings page) passes `Read` and leaves all three files exactly as it found them.
+    const bool mayWrite = opening != Opening::Read;
+    bool queueRewriteFailed = false;
     if (!pending.empty()) {
         if (pending.size() < kPendingBytes ||
             std::memcmp(pending.data(), kPendingMagic, sizeof(kPendingMagic)) != 0 ||
@@ -641,66 +662,95 @@ bool FileStore::load(LocalState &state, std::string &error) {
             error = "invalid local sync transaction";
             return false;
         }
+        // The identity gate runs before any write, for every opening that carries an identity. A
+        // caller may not finish, settle, or rewrite a transaction another installation wrote: such a
+        // directory is what a restored backup or a copied profile looks like, and the caller was
+        // refused precisely so that copy could be inspected untouched.
+        std::memcpy(state.device.data(), pending.data() + kPendingHeader, kDeviceBytes);
+        state.hasDevice = true;
+        if (opening == Opening::Identity && state.device != asserted) {
+            error = "sync metadata belongs to another device identity";
+            return false;
+        }
         const auto version = read16(pending, 8);
+        size_t payloadAt = 0;
         if (version == 2 && pending.size() >= kPayloadAt) {
-            const size_t profileSize = read32(pending, kProfileSizeAt);
-            const size_t syncSize = read32(pending, kSyncSizeAt);
-            if (profileSize > kMaxSnapshotBytes || syncSize > kMaxSnapshotBytes ||
-                profileSize + syncSize != pending.size() - kPayloadAt) {
-                error = "invalid local sync transaction size";
-                return false;
-            }
-            std::copy_n(pending.data() + kPendingBytes, kDeviceBytes, state.source.begin());
-            const auto split = pending.begin() + kPayloadAt + profileSize;
-            const std::vector<uint8_t> metadata(split, pending.end());
-            if (state.sync != metadata) {
-                if (!replaceFile(syncPath_, metadata.data(), metadata.size(), error)) { return false; }
-                state.sync = metadata;
-            }
-            // Recovery of the profile half, and the data-loss defect this rule fixes.
-            //
-            // `commit` publishes queue, metadata, profile, and only then marks the queue published.
-            // The marker therefore answers the one question contents cannot: whether this
-            // transaction finished publishing. When it did, the profile on disk is whatever the user
-            // has now, including learning made after the commit, and a reader must not touch it.
-            // When it did not, the bytes captured in the queue are what the publish would have
-            // written, and finishing it is the only way an interrupted clear is not lost.
-            //
-            // Contents still decide the interrupted case, exactly as they always did: a profile that
-            // no longer matches the pre-transaction digest is a host save that landed after the
-            // transaction, and recovering over that would delete learning. Repairing that would need
-            // a merge the store cannot do, so it is left to the next commit.
-            //
-            // A queue written by a build that predates the marker reads 0 for a reason unrelated to
-            // publishing. It keeps the content-based decision -- which is what the previous build
-            // made for every queue -- and is marked once that decision has been taken, so the answer
-            // cannot change on a later read after the user learns something. That is the
-            // compatibility boundary, and it cuts both ways: an old build reads a new queue as it
-            // always read one, because the marker sits in a reserved byte it ignores.
-            const bool published = pending[kPublishedAt] == kPublishedMarker;
-            if (!published) {
-                const std::vector<uint8_t> profile(pending.begin() + kPayloadAt, split);
-                const auto current = sha256(state.profile);
-                const bool interrupted =
-                    std::equal(current.begin(), current.end(), pending.begin() + kPreviousAt);
-                if (interrupted && state.profile != profile) {
-                    if (!replaceFile(profilePath_, profile.data(), profile.size(), error)) { return false; }
-                    state.profile = profile;
-                }
-                // The publish is complete now, whether this process finished it or found it already
-                // finished. Recording that is what stops the next process from asking the same
-                // question against a file the user has since changed -- which is exactly how the
-                // cleared profile used to come back over a re-learned word.
-                pending[kPublishedAt] = kPublishedMarker;
-                std::string ignored;
-                markerWriteFailed = !rewriteQueue(pendingPath_, pending, ignored);
-            }
+            payloadAt = kPayloadAt;
         } else if (version != kPendingVersion || pending.size() != kPendingBytes) {
             error = "unknown local sync transaction version";
             return false;
         }
-        std::memcpy(state.device.data(), pending.data() + kPendingHeader, kDeviceBytes);
-        state.hasDevice = true;
+        // The source identity belongs to the generation this transaction describes; a device-only
+        // clear draws a new one, so recovering it from the queue is what lets the core open the
+        // metadata at all.
+        std::copy_n(pending.data() + kPendingBytes, kDeviceBytes, state.source.begin());
+        const size_t profileSize = read32(pending, kProfileSizeAt);
+        const size_t syncSize = read32(pending, kSyncSizeAt);
+        if (payloadAt != 0 &&
+            (profileSize > kMaxSnapshotBytes || syncSize > kMaxSnapshotBytes ||
+             profileSize + syncSize != pending.size() - payloadAt)) {
+            error = "invalid local sync transaction size";
+            return false;
+        }
+        const auto split = pending.begin() + static_cast<std::ptrdiff_t>(payloadAt + profileSize);
+        // What this transaction says the files should hold, taken from the queue rather than from
+        // the mirrors -- a read-only or refused caller never materializes them.
+        std::vector<uint8_t> committedProfile;
+        std::vector<uint8_t> committedSync;
+        bool unfinished = false;
+        if (payloadAt != 0) {
+            committedProfile.assign(pending.begin() + static_cast<std::ptrdiff_t>(payloadAt), split);
+            committedSync.assign(split, pending.end());
+            // Only a record written before the commit order changed can describe an unfinished
+            // publish. This build writes the record last, so a record it wrote is proof that the
+            // metadata and the profile were already there -- there is nothing to finish, and the
+            // profile on disk is whatever the user has now, including learning made after the
+            // commit. That is what closes both review cases at once.
+            //
+            // An older record was written first, so it can be newer than the profile. Its bytes offer
+            // exactly one signal, the captured pre-transaction digest, and that signal is ambiguous
+            // in the one case that matters (a clear followed by re-learning the same word). The
+            // previous behaviour is kept for those bytes, and the recovery upgrades the record so the
+            // same directory is judged by the new order from then on.
+            const bool commitOrderRecorded = pending[kFormatAt] == kFormatMarker;
+            const auto current = sha256(state.profile);
+            const bool atPrevious =
+                std::equal(current.begin(), current.end(), pending.begin() + kPreviousAt);
+            unfinished = !commitOrderRecorded && atPrevious;
+        }
+        if (mayWrite) {
+            if (payloadAt != 0 && state.sync != committedSync) {
+                if (!replaceFile(syncPath_, committedSync.data(), committedSync.size(), error)) {
+                    return false;
+                }
+                state.sync = committedSync;
+            }
+            if (unfinished && state.profile != committedProfile) {
+                if (!replaceFile(profilePath_, committedProfile.data(), committedProfile.size(),
+                                 error)) {
+                    return false;
+                }
+                state.profile = committedProfile;
+            }
+            // The publish is settled now: either this open finished it or it was already finished.
+            // Clearing the flag -- and stamping the format this build understands -- is a write like
+            // any other, so it sits behind the same gate. Doing it here is what keeps a record from
+            // being re-judged on later reads against a profile the user has since changed.
+            // Stamping the order this build commits in is a write like any other, so it sits behind
+            // the same gate. It is what stops an upgraded directory from being judged by the old
+            // record-first rule on later reads.
+            if (pending[kFormatAt] != kFormatMarker) {
+                pending[kFormatAt] = kFormatMarker;
+                std::string ignored;
+                queueRewriteFailed = !rewriteQueue(pendingPath_, pending, ignored);
+            }
+        } else {
+            // Read-only: answer as a committing open would have left the files, and write nothing.
+            if (payloadAt != 0) {
+                state.sync = committedSync;
+                if (unfinished) { state.profile = committedProfile; }
+            }
+        }
         const uint8_t flags = pending[kPendingHeader + kDeviceBytes];
         state.pending.needsUpload = (flags & kFlagNeedsUpload) != 0;
         state.pending.clearPending = (flags & kFlagClearPending) != 0;
@@ -708,7 +758,6 @@ bool FileStore::load(LocalState &state, std::string &error) {
         if (state.pending.hasUploadedDigest) {
             std::memcpy(state.pending.uploadedDigest.data(), pending.data() + kDigestAt, 32);
         }
-        const uint32_t profileSize = read32(pending, kProfileSizeAt);
         // A profile the queue does not describe means a local save landed after the queue was
         // written (a crash between the two renames, or a host save this store did not perform).
         // The safe reading is "there is something new to upload": one redundant write, never a
@@ -719,16 +768,16 @@ bool FileStore::load(LocalState &state, std::string &error) {
             state.pending.needsUpload = true;
         }
     } else {
+        // No transaction at all: there is nothing to recover and nothing that could disagree with
+        // the caller's identity, so this is an ordinary first commit -- or a profile that never
+        // synced. `hasDevice` stays false: this store has not read an identity from disk, and a
+        // caller that wants one either mints it or is told by `readRecordedIdentity`.
+        state.hasDevice = false;
         state.pending.needsUpload = !state.profile.empty();
     }
-    // Both revisions describe the files as they are on disk *now*, after any recovery above. A
-    // commit handed the pre-recovery revision would see its own store's rewrite as a concurrent
-    // edit and refuse a save that is perfectly valid.
-    //
-    // When the marker could not be written, the queue on disk is still the one that was read, so the
-    // revision has to describe that instead: it is compared against the file `commit` re-reads. The
-    // content-based branch then runs again next time, which is the same answer this load reached.
-    if (!markerWriteFailed) { state.queueRevision = sha256(pending); }
+    // Both revisions describe the files as they are on disk now. A commit handed a stale revision
+    // would see its own store's rewrite as a concurrent edit and refuse a save that is valid.
+    if (!queueRewriteFailed) { state.queueRevision = sha256(pending); }
     state.profileRevision = sha256(state.profile);
     return true;
 }
@@ -762,8 +811,15 @@ bool FileStore::commit(const LocalState &state, std::string &error) {
     if (state.pending.clearPending) { flags |= kFlagClearPending; }
     if (state.pending.hasUploadedDigest) { flags |= kFlagHasDigest; }
     pending.push_back(flags);
+    // The publish protocol this record is written under: "this build tracks publishing" and "a
+    // publish is in flight". Both are in the record *before* the first rename, so every position a
+    // crash can leave behind is a complete, valid record that says which question to ask.
+    // Three bytes follow the flags -- one reserved byte and the reserved uint16 -- and the payload
+    // digest lands immediately after them. The protocol therefore lives in the first two, and the
+    // third stays zero for the layout older builds parse.
+    pending.push_back(kFormatMarker);
+    pending.push_back(kInProgressMarker);
     pending.push_back(0);
-    append16(pending, 0);
     const auto digest = state.pending.hasUploadedDigest ? state.pending.uploadedDigest
                                                        : std::array<uint8_t, 32>{};
     pending.insert(pending.end(), digest.begin(), digest.end());
@@ -777,21 +833,27 @@ bool FileStore::commit(const LocalState &state, std::string &error) {
     pending.insert(pending.end(), state.sync.begin(), state.sync.end());
     sealQueue(pending);
 
-    // Publish the metadata and the profile, and only then say the publish is complete. A crash
-    // before the last step leaves a queue whose marker is clear, which is what tells a reader to
-    // finish the publish instead of assuming the file it finds is the committed one. See
-    // `FileStore::load` for how the marker and the captured digest divide that work.
-    if (!replaceFile(pendingPath_, pending.data(), pending.size(), error) ||
-        !replaceFile(syncPath_, state.sync.data(), state.sync.size(), error) ||
-        !replaceFile(profilePath_, state.profile.data(), state.profile.size(), error)) {
+    // Write the profile, then the metadata, then the record. The record is the commit point: its
+    // presence is proof that both files before it were published, which is why a reader never has to
+    // finish a publish and never has to guess from content. See the block at `kFormatAt`.
+    //
+    // A failure on any step leaves the previous record, which describes the previous committed
+    // state. The profile may already hold the new bytes; the "profile the queue does not describe"
+    // rule reads that as "there is something new to upload", so nothing is lost -- the next round
+    // simply publishes it again.
+    //
+    // The caller is told the truth except for the last step: replacing the record can still fail
+    // after both payload files landed, and reporting that as a failed save would be wrong about the
+    // profile. It costs one redundant unlock round trip, never data.
+    if (!replaceFile(profilePath_, state.profile.data(), state.profile.size(), error) ||
+        !replaceFile(syncPath_, state.sync.data(), state.sync.size(), error)) {
         return false;
     }
-    pending[kPublishedAt] = kPublishedMarker;
-    sealQueue(pending);
-    // A queue that cannot be marked is not a failed commit -- all three files are published -- so
-    // this is best effort. The next reader simply takes the content-based branch once more.
-    std::string ignored;
-    rewriteQueue(pendingPath_, pending, ignored);
+    if (!replaceFile(pendingPath_, pending.data(), pending.size(), error)) {
+        error.clear();
+        ++commits_; // the payload files are published; the record catches up next round
+        return true;
+    }
     ++commits_;
     return true;
 }
@@ -1168,14 +1230,18 @@ bool usableIdentity(const std::array<uint8_t, kDeviceBytes> &device) {
 
 // Reads the local triple, checks the identity, and opens the two core handles.
 //
-// The identity check is unconditional, whichever entry point got here. A caller whose identity
-// disagrees with the one the transaction records is looking at another installation's profile --
-// the shape a shared or restored profile directory produces -- and adopting it would attribute
-// this device's confirmations to a stranger. Refusing, with a fixed word, is the only safe answer;
-// the caller then reports it and changes nothing.
+// The identity check is unconditional, whichever entry point got here, and it runs inside `load`
+// *before* that function writes anything. A caller whose identity disagrees with the one the
+// transaction records is looking at another installation's profile -- the shape a shared or
+// restored profile directory produces -- and adopting it would attribute this device's
+// confirmations to a stranger. Refusing, with a fixed word, is the only safe answer, and the store
+// guarantees the refusal changes not one byte of the snapshot it was pointed at.
+//
+// `callerWrites` is what separates the two kinds of caller: a round or a clear publishes its result
+// and so may finish an interrupted publish on the way in; a status summary only reads and must not.
 bool openLocal(const std::shared_ptr<LocalStore> &store,
                const std::array<uint8_t, kDeviceBytes> &device, LocalState &state, Core &core,
-               ErrorKind &error, std::string &summary) {
+               ErrorKind &error, std::string &summary, bool callerWrites = true) {
     if (!store) {
         error = ErrorKind::Config;
         summary = "no local store";
@@ -1190,9 +1256,16 @@ bool openLocal(const std::shared_ptr<LocalStore> &store,
         summary = "no installation identity to commit under";
         return false;
     }
+    // The identity travels into `load` so its gate can run before the first write.
+    state.device = device;
+    state.hasDevice = true;
     std::string detail;
-    if (!store->load(state, detail)) {
-        error = ErrorKind::Storage;
+    if (!store->load(state, detail,
+                     callerWrites ? Opening::Identity : Opening::Read)) {
+        // A refusal is a configuration answer, not a storage failure: the snapshot is intact and the
+        // caller has to change something (its identity, or which profile it pointed at).
+        error = detail == "sync metadata belongs to another device identity" ? ErrorKind::Config
+                                                                           : ErrorKind::Storage;
         summary = "cannot read local files: " + detail;
         return false;
     }
@@ -1697,6 +1770,12 @@ RoundSummary SyncService::summarize(const std::array<uint8_t, kDeviceBytes> &dev
     std::string detail;
     // The same entry point the clear uses, so a status command reports on the transaction this
     // device actually wrote and refuses to summarise another installation's.
+    //
+    // It opens under the identity gate, not read-only: a status command is where an interrupted
+    // publish is normally finished, and the queue it reports on has to be the finished one or the
+    // answer is stale. The gate is what makes that safe -- a snapshot whose transaction records
+    // another installation is refused before the first write, so the copy the second review pointed
+    // at keeps every byte of all three files.
     if (!openLocal(store_, device, state, core, error, detail)) { return summary; }
     summary.recorded = state.hasDevice;
     summary.device = state.device;
