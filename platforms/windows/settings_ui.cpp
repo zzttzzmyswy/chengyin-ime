@@ -30,6 +30,7 @@ namespace {
 constexpr UINT kImported = WM_APP + 31;
 constexpr UINT kUpdateReady = WM_APP + 32, kUpdateDownloaded = WM_APP + 33;
 constexpr UINT kDictionaryUpdated = WM_APP + 56;
+constexpr UINT kSyncCredentialRead = WM_APP + 58;
 constexpr UINT kDictionaryInspected = WM_APP + 57;
 constexpr UINT_PTR kInspectDictionaryTimer = 1;
 constexpr int kSave = 100, kDefaults = 101;
@@ -62,6 +63,7 @@ class Settings {
             updateWorker_.join();
         if (statusWorker_.joinable())
             statusWorker_.join();
+        if (credentialWorker_.joinable()) credentialWorker_.join();
         releaseFonts();
         if (surface_)
             DeleteObject(surface_);
@@ -131,6 +133,11 @@ class Settings {
     // election; this page only edits a draft and hands it over on Apply. It is created on first
     // use, so opening the settings window never touches the network or the credential store.
     std::unique_ptr<sync::Host> syncHost_;
+    std::thread credentialWorker_;
+    sync::Settings credentialScope_{};
+    HWND credentialLabel_ = nullptr, assessmentLabel_ = nullptr;
+    void inspectSyncCredential();
+    void showSyncCredential();
     sync::Settings syncDraft_{};
     // The three non-secret field values, kept so a page rebuild (a tab switch, a DPI change) does
     // not lose what was typed. The password is deliberately absent: it lives only in its own
@@ -333,6 +340,34 @@ void Settings::ensureSyncHost() {
     syncAccount_ = widenUtf8(settings.account);
 }
 
+// A settings-only process can inspect the store without owning the sync worker.
+void Settings::inspectSyncCredential() {
+    if (!syncHost_->settings().configured()) {
+        showSyncCredential();
+        return;
+    }
+    if (credentialWorker_.joinable()) return;
+    auto *host = syncHost_.get();
+    const HWND window = window_;
+    credentialScope_ = host->settings();
+    try {
+        credentialWorker_ = std::thread([host, window] {
+            host->refreshCredential();
+            PostMessageW(window, kSyncCredentialRead, 0, 0);
+        });
+    } catch (const std::system_error &) {
+        SetWindowTextW(credentialLabel_, L"无法启动凭据检查。");
+        SetWindowTextW(assessmentLabel_, L"请重新打开同步页。");
+    }
+}
+
+void Settings::showSyncCredential() {
+    const auto assessment = syncHost_->assessment();
+    SetWindowTextW(credentialLabel_, widenUtf8(syncHost_->credentialState().headline()).c_str());
+    SetWindowTextW(assessmentLabel_, (std::wstring(L"当前状态：") + conditionText(assessment.condition) +
+                   L"。" + widenUtf8(assessment.headline)).c_str());
+}
+
 void Settings::setSyncMessage(const std::wstring &text, bool error) {
     syncMessage_ = text;
     syncMessageError_ = error;
@@ -381,7 +416,6 @@ void Settings::buildSyncPage(int &y, const PageHelpers &page) {
     page.end();
     return;
 #endif
-    const auto assessment = host->assessment();
     page.begin(L"多设备同步（WebDAV）");
     page.paragraph(L"开启后，本机学习记录会与其他设备通过你的 WebDAV 服务双向合并：各设备的确认计数相加，"
               L"清除操作同步生效，断网期间照常在本机学习，恢复后自动续传。默认关闭，关闭时学习只保存在本机。");
@@ -406,10 +440,11 @@ void Settings::buildSyncPage(int &y, const PageHelpers &page) {
     control(L"BUTTON", L"删除凭据", WS_TABSTOP | BS_PUSHBUTTON, 907, 30 + width, y, width, 30);
     control(L"BUTTON", L"立即同步", WS_TABSTOP | BS_PUSHBUTTON, 908, 40 + 2 * width, y, width, 30);
     y += 40;
-    const auto credentials = host->credentialState();
-    page.paragraph(widenUtf8(credentials.headline()).c_str());
-    page.paragraph((std::wstring(L"当前状态：") + conditionText(assessment.condition) +
-               (assessment.headline.empty() ? L"" : L"。") + widenUtf8(assessment.headline)).c_str());
+    page.paragraph(L"正在检查系统凭据库。");
+    credentialLabel_ = controls_.back().window;
+    page.paragraph(L"当前状态：正在读取同步设置。");
+    assessmentLabel_ = controls_.back().window;
+    inspectSyncCredential();
     // The last round is the profile's, not this process's: the TSF service usually owns the worker
     // while this window asks, so the answer comes from the record that owner leaves beside the
     // profile. Without that, a configured and working installation would read "no round yet" here
@@ -1658,6 +1693,13 @@ LRESULT Settings::message(HWND hwnd, UINT message, WPARAM w, LPARAM l, bool pane
         return 0;
     case WM_TIMER:
         if (!pane && w == kInspectDictionaryTimer) inspectDictionary();
+        return 0;
+    case kSyncCredentialRead:
+        if (credentialWorker_.joinable()) credentialWorker_.join();
+        if (!closing_ && page_ == 8) {
+            if (credentialScope_ == syncHost_->settings()) showSyncCredential();
+            else inspectSyncCredential();
+        }
         return 0;
     case kDictionaryInspected: {
         if (statusWorker_.joinable()) statusWorker_.join();

@@ -120,6 +120,12 @@ Host::Host(std::string profilePath, std::shared_ptr<CredentialStore> credentials
 
 Host::~Host() {
     stop();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closing_ = true;
+    }
+    credentialWake_.notify_all();
+    if (credentialReader_.joinable()) { credentialReader_.join(); }
 #ifdef _WIN32
     if (ownerHandle_ != nullptr) {
         CloseHandle(static_cast<HANDLE>(ownerHandle_));
@@ -226,7 +232,6 @@ bool Host::load(std::string &error) {
     // will read are the ones the current scope owns: a settings file that was edited by hand while
     // the process was not running must still find the queue that belongs to it.
     adoptScope();
-    refreshCredential();
     reconfigure();
     return true;
 }
@@ -255,7 +260,7 @@ void Host::reconfigure() {
     auto service = std::make_shared<webdav::SyncService>(config, store);
     // The worker asks for the secret at the start of every round, never the settings thread and
     // never a key event. A locked keyring therefore reports Auth instead of blocking input.
-    service->setCredentialProvider([this] { return readCredential(); });
+    service->setCredentialProvider([this, current] { return workerCredential(current); });
     service->setEnabled(current.enabled);
     // A round whose content changed -- rows folded in from a peer, or a clear another device
     // issued and this device just completed -- means the learning file its running applications
@@ -294,15 +299,54 @@ void Host::reconfigure() {
     }
 }
 
-webdav::Credentials Host::readCredential(CredentialStore::Result *outcome) {
-    webdav::Credentials credentials;
-    Settings scope;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        scope = settings_;
+// Only one platform read runs at a time. Stopping the transport drops its lookup
+// immediately, even if the platform call is still waiting for an unlocked store.
+webdav::Credentials Host::workerCredential(const Settings &scope) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!acceptLookup_) { return {}; }
+    if (!credentialReader_.joinable()) {
+        try {
+            credentialReader_ = std::thread(&Host::credentialLoop, this);
+        } catch (const std::system_error &) {
+            credentialState_.result = CredentialStore::Result::Failed;
+            return {};
+        }
     }
+    auto lookup = std::make_shared<Lookup>();
+    lookup->scope = scope;
+    lookup_ = lookup;
+    credentialWake_.notify_all();
+    credentialWake_.wait(lock, [&] { return lookup_ != lookup || lookup->done; });
+    if (lookup_ != lookup) { return {}; }
+    lookup_.reset();
+    return std::move(lookup->value);
+}
+
+void Host::credentialLoop() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (;;) {
+        credentialWake_.wait(lock, [&] { return closing_ || (lookup_ && !lookup_->started); });
+        if (closing_) { return; }
+        auto lookup = lookup_;
+        lookup->started = true;
+        lock.unlock();
+        CredentialStore::Result outcome;
+        auto value = readCredential(lookup->scope, outcome);
+        lock.lock();
+        if (lookup_ == lookup) {
+            credentialState_.result = outcome;
+            lookup->value = std::move(value);
+            lookup->done = true;
+            credentialWake_.notify_all();
+        }
+        value.wipe();
+    }
+}
+
+webdav::Credentials Host::readCredential(const Settings &scope, CredentialStore::Result &outcome) {
+    webdav::Credentials credentials;
     if (!credentials_ || scope.account.empty()) {
-        if (outcome != nullptr) { *outcome = CredentialStore::Result::Missing; }
+        outcome = CredentialStore::Result::Missing;
         return credentials;
     }
     std::string secret;
@@ -317,10 +361,7 @@ webdav::Credentials Host::readCredential(CredentialStore::Result *outcome) {
     }
     if (result != CredentialStore::Result::Stored || secret.empty()) {
         std::fill(secret.begin(), secret.end(), '\0');
-        if (outcome != nullptr) {
-            *outcome = result == CredentialStore::Result::Stored ? CredentialStore::Result::Missing
-                                                                 : result;
-        }
+        outcome = result == CredentialStore::Result::Stored ? CredentialStore::Result::Missing : result;
         return credentials;
     }
     // The Basic/Digest user is the account name the user typed; a separate login name is not
@@ -328,7 +369,7 @@ webdav::Credentials Host::readCredential(CredentialStore::Result *outcome) {
     credentials.user = scope.account;
     credentials.secret = secret;
     std::fill(secret.begin(), secret.end(), '\0');
-    if (outcome != nullptr) { *outcome = CredentialStore::Result::Stored; }
+    outcome = CredentialStore::Result::Stored;
     return credentials;
 }
 
@@ -455,12 +496,20 @@ SyncState Host::syncState() {
 
 bool Host::refreshCredential() {
     auto outcome = CredentialStore::Result::Missing;
-    webdav::Credentials credentials = readCredential(&outcome);
+    Settings scope;
+    uint64_t revision;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        scope = settings_;
+        revision = credentialRevision_;
+    }
+    webdav::Credentials credentials = readCredential(scope, outcome);
     const bool ready = credentials.usable();
     credentials.wipe();
     std::lock_guard<std::mutex> lock(mutex_);
     // The store's own classification is kept: a keyring that could not be read reports Locked and
     // an empty slot reports Missing, which are different things for the page to say.
+    if (revision != credentialRevision_) { return false; }
     credentialState_.result = ready ? CredentialStore::Result::Stored : outcome;
     return ready;
 }
@@ -524,7 +573,7 @@ bool Host::applySettings(const Settings &next, std::string &error) {
     // The file is written first: a save that cannot be persisted must not change what this
     // process is doing, or the page and the worker would disagree after a restart.
     if (!saveSettings(settingsPath_, next, error)) { return false; }
-    const bool scopeChanged = scopeId(previous) != scopeId(next) && next.configured();
+    const bool scopeChanged = scopeId(previous) != scopeId(next) || previous.configured() != next.configured();
     const bool switchChanged = previous.enabled != next.enabled;
     if (next.configured() && !previous.configured()) {
         // The first time sync is actually configured is when this installation needs an identity.
@@ -556,7 +605,7 @@ bool Host::applySettings(const Settings &next, std::string &error) {
         }
         takeOwnership();
     }
-    if (scopeChanged) {
+    if (scopeChanged || (switchChanged && !next.enabled)) {
         // The previous worker has to be joined before its files move: it may be mid-round
         // against the old directory, and its cadence thread must not outlive the settings that
         // started it. `stop()` is bounded by one in-flight request.
@@ -565,13 +614,14 @@ bool Host::applySettings(const Settings &next, std::string &error) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         settings_ = next;
+        if (scopeChanged || switchChanged) {
+            ++credentialRevision_;
+            credentialState_ = {};
+        }
     }
     if (scopeChanged) {
-        adoptScope();
+        if (next.configured()) { adoptScope(); }
         reconfigure();
-        // The previous account's secret belongs to it; the new account reports Auth until the
-        // page stores one, which is what stops a password from being sent to another server.
-        refreshCredential();
     } else if (switchChanged) {
         std::shared_ptr<webdav::SyncService> service;
         {
@@ -582,8 +632,6 @@ bool Host::applySettings(const Settings &next, std::string &error) {
     }
     if (next.enabled) {
         start();
-    } else if (switchChanged) {
-        stop();
     }
     return true;
 }
@@ -619,7 +667,12 @@ bool Host::storeCredential(const Settings &scope, std::string &secret, std::stri
     {
         std::lock_guard<std::mutex> lock(mutex_);
         configured = credentialTarget(scope) == credentialTarget(settings_);
-        if (configured) { credentialState_.result = CredentialStore::Result::Stored; }
+        if (configured) {
+            ++credentialRevision_;
+            lookup_.reset();
+            credentialWake_.notify_all();
+            credentialState_.result = CredentialStore::Result::Stored;
+        }
     }
     if (configured && settings_.enabled) { start(); }
     return true;
@@ -664,6 +717,9 @@ bool Host::forgetCredential(std::string &error) {
     }
     if (ok) {
         std::lock_guard<std::mutex> lock(mutex_);
+        lookup_.reset();
+        credentialWake_.notify_all();
+        ++credentialRevision_;
         credentialState_.result = CredentialStore::Result::Missing;
     }
     return ok;
@@ -694,6 +750,11 @@ void Host::start() {
     }
     if (!service || !current.enabled || !current.configured()) { return; }
     adoptScope();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        acceptLookup_ = true;
+    }
+    service->setEnabled(true);
     service->start();
     started_ = true;
     {
@@ -750,10 +811,13 @@ void Host::stop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         service = service_;
+        if (service) { service->setEnabled(false); }
+        acceptLookup_ = false;
+        lookup_.reset();
+        credentialWake_.notify_all();
     }
     if (service) {
         service->stop();
-        service->clearCredentials();
     }
     started_ = false;
     // The exclusion goes with the worker. Releasing it here -- rather than only when the process

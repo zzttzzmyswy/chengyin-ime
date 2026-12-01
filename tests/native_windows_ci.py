@@ -119,7 +119,8 @@ def exercise(profile, host, dll, driver, peer, output, type_with_profile):
                                 if not (stage / "ready").exists():
                                     time.sleep(0.1)
                                     continue
-                                if phase in ("introduce", "exchange", "reconnect", "clear-upload") and not requested:
+                                # Restart alone must upload the offline selection and clear.
+                                if phase in ("introduce", "exchange") and not requested:
                                     setup("now")
                                     requested = True
                                 own = [f for f in remote.rglob("*.sync") if f != peer_file]

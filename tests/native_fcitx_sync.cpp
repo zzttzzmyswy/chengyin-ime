@@ -346,6 +346,7 @@ int main(int argc, char **argv) {
         ns::check(host->settings().account == account.account, "the account reached the host");
         // The configuration save is the user's "apply": the plugin starts the worker here, on
         // whichever process won the session's exclusion.
+        if (step == "reconnect") { return; } // use the saved credential and automatic startup round
         host->start();
         ns::check(host->owner(), "this process runs the session's sync worker");
         // The credential goes into the platform store through the host's own entry point -- the
@@ -429,6 +430,7 @@ int main(int argc, char **argv) {
 
     // 4. One round on the host's own worker, published the way the plugin publishes it.
     steps.push_back({{}, [&] {
+        if (step == "reconnect") { return; }
         if (auto *host = engine.syncHost()) {
             host->start();
             host->request();

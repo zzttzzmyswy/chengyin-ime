@@ -1471,6 +1471,7 @@ Status SyncService::round() {
         credentials = credentials_;
     }
     if (provider) { credentials = provider(); }
+    if (cancelling_) { credentials.wipe(); return cancelled(); }
     if (!credentials.usable()) { status.error = ErrorKind::Auth; return status; }
     struct Wipe {
         Credentials &value;

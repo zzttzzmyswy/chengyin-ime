@@ -231,7 +231,21 @@ class Host {
     webdav::RoundSummary roundSummary();
     // Reads one secret for the configured relationship. Never retained. `outcome` receives the
     // store's own classification, so "nothing saved" and "the keyring is locked" stay distinct.
-    webdav::Credentials readCredential(CredentialStore::Result *outcome = nullptr);
+    webdav::Credentials readCredential(const Settings &scope, CredentialStore::Result &outcome);
+    webdav::Credentials workerCredential(const Settings &scope);
+    void credentialLoop();
+    struct Lookup {
+        Settings scope;
+        webdav::Credentials value;
+        bool started = false;
+        bool done = false;
+        ~Lookup() { value.wipe(); }
+    };
+    std::shared_ptr<Lookup> lookup_;
+    std::condition_variable credentialWake_;
+    std::thread credentialReader_;
+    bool acceptLookup_ = false;
+    bool closing_ = false;
     bool takeOwnership();
     void releaseOwnership();
 
@@ -255,6 +269,7 @@ class Host {
     // Guards `settings_`, `credentialState_` and `activeScope_`.
     mutable std::mutex mutex_;
     CredentialState credentialState_;
+    uint64_t credentialRevision_ = 0;
     // Park and restore run under their own lock so two settings saves cannot interleave them.
     std::mutex scopeMutex_;
     // Invoked on the worker when a round changed this device's learning.

@@ -73,10 +73,10 @@ class FakeCredentials final : public CredentialStore {
   public:
     std::map<std::string, std::string> secrets;
     Result answer = Result::Stored;
-    int loads = 0;
+    std::mutex mutex;
 
     Result load(const std::string &account, std::string &secret, std::string &error) override {
-        ++loads;
+        std::lock_guard<std::mutex> lock(mutex);
         if (answer != Result::Stored) {
             error = "injected";
             return answer;
@@ -87,11 +87,13 @@ class FakeCredentials final : public CredentialStore {
         return Result::Stored;
     }
     bool store(const std::string &account, const std::string &secret, std::string &) override {
+        std::lock_guard<std::mutex> lock(mutex);
         secrets[account] = secret;
         answer = Result::Stored;
         return true;
     }
     bool erase(const std::string &account, std::string &) override {
+        std::lock_guard<std::mutex> lock(mutex);
         secrets.erase(account);
         return true;
     }
@@ -501,6 +503,7 @@ void testCredentialScoping() {
     CHECK(saveSettings(box.path("sync.conf"), settings, error));
     Host host(box.profile(), credentials);
     CHECK(host.load(error));
+    CHECK(host.refreshCredential());
     CHECK(host.credentialState().ready());
 
     // Switching the account must not keep reusing A's secret: until the page stores one for
@@ -516,7 +519,10 @@ void testCredentialScoping() {
     std::string secret = "b-secret";
     CHECK(host.storeCredential(other, secret, error));
     CHECK(secret.empty());
-    CHECK(credentials->secrets[credentialTarget(other)] == "b-secret");
+    {
+        std::lock_guard<std::mutex> lock(credentials->mutex);
+        CHECK(credentials->secrets.at(credentialTarget(other)) == "b-secret");
+    }
     CHECK(host.credentialState().ready());
 
     // Forgetting removes only the stored secret; the address the user typed stays.
@@ -636,6 +642,83 @@ void testCredentialScopingByRelationship() {
     CHECK(host.hasCredential(original));
     CHECK(host.hasCredential(otherServer));
     CHECK(!host.hasCredential(otherDirectory));
+}
+
+// Hold the old provider until the caller has saved a selection and switched
+// directory. A bounded fallback turns a blocking regression into an assertion.
+void testBackgroundCredentialSwitch() {
+    class Gate final : public CredentialStore {
+      public:
+        const std::thread::id caller = std::this_thread::get_id();
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::vector<std::string> targets;
+        bool release = false;
+        bool releaseSecond = false;
+        bool timedOut = false;
+        bool onCaller = false;
+
+        Result load(const std::string &target, std::string &, std::string &) override {
+            std::unique_lock<std::mutex> lock(mutex);
+            onCaller |= std::this_thread::get_id() == caller;
+            targets.push_back(target);
+            wake.notify_all();
+            if (targets.size() == 1) {
+                timedOut = !wake.wait_for(lock, std::chrono::seconds(4), [&] { return release; });
+                return Result::Locked;
+            }
+            timedOut |= !wake.wait_for(lock, std::chrono::seconds(4), [&] { return releaseSecond; });
+            return Result::Locked;
+        }
+        bool store(const std::string &, const std::string &, std::string &) override { return false; }
+        bool erase(const std::string &, std::string &) override { return false; }
+    };
+    Sandbox box;
+    auto gate = std::make_shared<Gate>();
+    Settings scope;
+    scope.account = "test";
+    scope.serverUrl = "https://127.0.0.1:9";
+    scope.enabled = false;
+    std::string error;
+    CHECK(saveSettings(box.path("sync.conf"), scope, error));
+    Host host(box.profile(), gate);
+    CHECK(host.load(error));
+    host.start();
+    {
+        std::lock_guard<std::mutex> lock(gate->mutex);
+        CHECK(gate->targets.empty());
+    }
+    scope.enabled = true;
+    CHECK(host.applySettings(scope, error));
+    {
+        std::unique_lock<std::mutex> lock(gate->mutex);
+        CHECK(gate->wake.wait_for(lock, std::chrono::seconds(4), [&] { return !gate->targets.empty(); }));
+    }
+    CHECK(seedProfile(box.profile(), "wu", "吴"));
+    host.notifyLearningSaved();
+    CHECK(!profileIsEmpty(box.profile()));
+    Settings other = scope;
+    other.directory = "other";
+    CHECK(host.applySettings(other, error));
+    {
+        std::unique_lock<std::mutex> lock(gate->mutex);
+        gate->release = true;
+        gate->wake.notify_all();
+        CHECK(gate->wake.wait_for(lock, std::chrono::seconds(4), [&] { return gate->targets.size() >= 2; }));
+        CHECK(!gate->timedOut && !gate->onCaller);
+        CHECK(gate->targets.front() == credentialTarget(scope));
+        CHECK(gate->targets.back() == credentialTarget(other));
+    }
+    CHECK(host.credentialState().result == CredentialStore::Result::Missing);
+    other.enabled = false;
+    CHECK(host.applySettings(other, error));
+    {
+        std::lock_guard<std::mutex> lock(gate->mutex);
+        CHECK(!gate->timedOut);
+        gate->releaseSecond = true;
+        gate->wake.notify_all();
+    }
+    CHECK(host.credentialState().result == CredentialStore::Result::Missing);
 }
 
 void testLockedStore() {
@@ -1994,6 +2077,7 @@ int main() {
     testCredentialScoping();
     testCrossProcessSettingsAndRequest();
     testCredentialScopingByRelationship();
+    testBackgroundCredentialSwitch();
     testLockedStore();
     testClearSemantics();
     testClearWithNoServer();
