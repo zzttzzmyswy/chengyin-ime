@@ -25,8 +25,29 @@ jobs:
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
       - name: Build both ABIs and run unit tests
         run: ./gradlew assembleDebug testDebugUnitTest assembleDebugAndroidTest
+      - name: Verify APK contents
+        run: python3 verify-apk.py build/outputs/apk/debug/*.apk
       - uses: actions/upload-artifact@v4
         with:
           name: chengyin-android-debug
           path: platforms/android/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+      - name: Test JNI and the keyboard on API 26
+        env:
+          ANDROID_SERIAL: emulator-5580
+          CHENGYIN_TEST_AVD: chengyin-test-ci
+        run: |
+          sudo chmod a+rw /dev/kvm
+          sdkmanager "emulator" "system-images;android-26;google_apis;x86_64"
+          echo no | avdmanager create avd -n "$CHENGYIN_TEST_AVD" -k "system-images;android-26;google_apis;x86_64" -d pixel
+          "$ANDROID_HOME/emulator/emulator" -avd "$CHENGYIN_TEST_AVD" -port 5580 -no-window -no-audio -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          trap 'adb -s "$ANDROID_SERIAL" emu kill || true' EXIT
+          timeout 240 adb -s "$ANDROID_SERIAL" wait-for-device
+          timeout 300 bash -c 'until [[ $(adb -s "$ANDROID_SERIAL" shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do sleep 2; done'
+          adb -s "$ANDROID_SERIAL" shell input keyevent 82
+          ./gradlew isolatedImeTest
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chengyin-android-api26-results
+          path: platforms/android/build/evidence
