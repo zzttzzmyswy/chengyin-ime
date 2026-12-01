@@ -11,12 +11,13 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
 from upgrade_fixtures import PRIVATE_TSV, legacy_learning_profile
 
-def type_with_installed_profile(host: Path, dll: Path, revision: int, check_compounds: bool) -> None:
+def type_with_installed_profile(host: Path, dll: Path, revision: int, check_compounds: bool, env=None) -> None:
     # The stock Windows Server image has en-US only. Registering the COM TIP
     # does not itself add Chinese to the signed-in runner's enabled languages.
     # Scope the language and input-method preference to this disposable test.
@@ -52,7 +53,7 @@ try {
 exit $result
 """
     subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", configure], check=True, timeout=120,
-                   env={**os.environ, "CHENGYIN_TEST_HOST": str(host), "CHENGYIN_TEST_DLL": str(dll),
+                   env={**(env or os.environ), "CHENGYIN_TEST_HOST": str(host), "CHENGYIN_TEST_DLL": str(dll),
                         "CHENGYIN_TEST_CONTEXT": "1" if check_compounds else "0",
                         "CHENGYIN_TEST_LIBRARY_TERMS": "1" if check_compounds or revision >= 5 else "0",
                         "CHENGYIN_TEST_UPDATED": "1" if revision else "0",
@@ -241,6 +242,7 @@ def main() -> None:
                         help="exercise the pinned public preview38 and an already released data manifest")
     parser.add_argument("--check-compounds", action="store_true",
                         help="check segment selection and contextual ranking with the candidate installer's bundled data")
+    parser.add_argument("--sync-peer", type=Path)
     args = parser.parse_args()
     if os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
         parser.error("installation and keyboard input require a disposable GitHub-hosted Windows runner")
@@ -317,6 +319,18 @@ def main() -> None:
                     f"changed={changed} extra={extra} missing={missing}")
             if args.published_dictionary:
                 run(probe, "--verify-files", installed, installed / "SHA256SUMS.txt")
+            if args.sync_peer:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+                from native_windows_ci import exercise
+                preferences.write_bytes(prefs.decode("utf-16").replace("Learning=0", "Learning=1").encode("utf-16"))
+                try:
+                    exercise(profile, build / "Release/windows_installed_host_test.exe",
+                             installed / "chengyin_tsf.dll", build / "Release/windows_native_sync.exe",
+                             args.sync_peer, Path("cross/windows"), type_with_installed_profile)
+                finally:
+                    # main created this directory exclusively after rejecting any existing installation.
+                    shutil.rmtree(profile)
+                    profile.mkdir()
         finally:
             previous = pending_deletions()
             baseline = {path: queued_count(previous, path) for path in owned}

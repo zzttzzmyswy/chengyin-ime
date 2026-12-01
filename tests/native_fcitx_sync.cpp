@@ -44,7 +44,7 @@ namespace ns = chengyin::nativesync;
 
 // One row per word the check uses. Nothing else is in this lexicon, so a chosen candidate can only
 // be one of the two rows the check counts and no assertion depends on the shipped data.
-constexpr const char *kLexicon = "ma\t马\t900\nma\t妈\t800\nwu\t吴\t700\n";
+constexpr const char *kLexicon = "ma\t马\t900\nwei'xin\t微信\t800\nwu\t吴\t700\n";
 
 class Context final : public fcitx::InputContext {
   public:
@@ -373,10 +373,10 @@ int main(int argc, char **argv) {
             auto before = ns::readCounts(fixture.profile, "learn-before");
             std::printf("fcitx learn before: shared=%d\n", before.shared);
             for (int attempt = 1; attempt <= 2; ++attempt) {
-                const auto committed = typist.compose("ma", ns::kSharedText);
+                const auto committed = typist.compose(ns::kSharedKey, ns::kSharedText);
                 ns::check(committed == ns::kSharedText,
                           "confirmation " + std::to_string(attempt) +
-                              ": a candidate was chosen by its digit and committed as 妈 (" +
+                              ": a candidate was chosen by its digit and committed as 微信 (" +
                               committed + ")");
                 ns::check(engine.flushLearning(15000), "the store's queue reached the disk");
                 ns::check(engine.profileError().empty(), "the writer accepted the save (" +
@@ -389,7 +389,7 @@ int main(int argc, char **argv) {
             ns::check(engine.flushLearning(15000), "the store's queue reached the disk");
             auto after = ns::readCounts(fixture.profile, "learn-after");
             ns::check(after.shared == before.shared + 2,
-                      "the profile's own count for 妈 rose by exactly two (" +
+                      "the profile's own count for 微信 rose by exactly two (" +
                           std::to_string(before.shared) + " -> " + std::to_string(after.shared) + ")");
         }});
     }
@@ -501,7 +501,7 @@ int main(int argc, char **argv) {
                 ns::check(counts.envelopeShared == 3,
                           "the envelope it would upload also holds 3 (" +
                               std::to_string(counts.envelopeShared) + ")");
-                ns::check(counts.other > 0,
+                ns::check(counts.peer > 0,
                           "the row only the other platform learned arrived here too");
             }
         }

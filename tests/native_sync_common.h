@@ -39,8 +39,8 @@ using namespace chengyin::sync;
 
 // The two words the check uses. Every count it prints is about one of these rows, and no fixture
 // lexicon outside the drivers contains them, so a number here can only come from this run.
-inline constexpr const char *kSharedKey = "ma";
-inline constexpr const char *kSharedText = "\xE5\xA6\x88";  // 妈
+inline constexpr const char *kSharedKey = "weixin";
+inline constexpr const char *kSharedText = "微信";
 inline constexpr const char *kPeerKey = "wu";
 inline constexpr const char *kPeerText = "\xE5\x90\xB4";  // 吴
 

@@ -329,7 +329,7 @@ int wmain(int argc, wchar_t **argv) try {
     const std::string step = utf8(argv[3]);
     if (step != "probe" && step != "introduce" && step != "learn" && step != "exchange" &&
         step != "offline" && step != "reload" && step != "verify" && step != "snapshot" &&
-        step != "merge") {
+        step != "merge" && step != "configure" && step != "now" && step != "forget") {
         std::fprintf(stderr, "unknown step %s\n", step.c_str());
         return 2;
     }
@@ -393,6 +393,22 @@ int wmain(int argc, wchar_t **argv) try {
     std::filesystem::create_directories(home);
     const std::string profile = (home / "learning.profile").string();
 
+    if (step == "configure" || step == "now" || step == "forget") {
+        auto store = std::make_shared<sync::CredentialManagerStore>();
+        ns::Host settings(profile, store);
+        std::string error;
+        require(settings.load(error), "load fixture settings");
+        if (step == "configure") {
+            require(ns::configure(settings, account, true, error), "configure fixture credential");
+        } else if (step == "now") {
+            settings.requestSyncNow();
+            require(!settings.owner(), "installed input method must own the sync worker");
+        } else {
+            require(settings.forgetCredential(error), "remove fixture credential");
+        }
+        return 0;
+    }
+
     // ---- the CI handoff: publish this installation's envelope, and fold a peer's in ----------
     //
     // The two desktops run on different machines, so they exchange envelopes instead of sharing a
@@ -445,7 +461,7 @@ int wmain(int argc, wchar_t **argv) try {
     // the candidates a user sees here are this fixture's and nothing else.
     {
         static constexpr char kTsv[] =
-            "ma\t\xE5\xA6\x88\t800\n"   // 妈
+            "wei'xin\t微信\t800\n"   // 妈
             "ma\t\xE9\xA9\xAC\t900\n"   // 马
             "wu\t\xE5\x90\xB4\t700\n"    // 吴
             "ni\t\xE4\xBD\xA0\t600\n";   // 你 -- learned only on this side

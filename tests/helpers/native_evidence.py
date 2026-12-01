@@ -1,0 +1,30 @@
+"""Read the synthetic per-device WebDAV exports used in native CI."""
+from pathlib import Path
+import struct
+import zlib
+
+
+def exported_hits(path: Path) -> int:
+    data = path.read_bytes()
+    if data[:12] != b"MSWYSYN1\x02\0\0\0" or len(data) < 56:
+        raise ValueError(f"invalid envelope in {path}")
+    rows, _, covered = struct.unpack_from("<III", data, 36)
+    if covered:
+        raise ValueError("unexpected tombstones in pre-clear snapshot")
+    at = 56
+    result = 0
+    for _ in range(rows):
+        klen, tlen, _, _, n = struct.unpack_from("<5H", data, at)
+        at += 12
+        key = data[at:at+klen].decode()
+        at += klen
+        word = data[at:at+tlen].decode()
+        at += tlen
+        contributors = [struct.unpack_from("<II", data, at + i*24 + 16) for i in range(n)]
+        at += n*24
+        if (key, word) == ("weixin", "微信"):
+            base = max(b for b, _ in contributors)
+            result = base + sum(max(0, lifetime-base) for _, lifetime in contributors)
+    if at != len(data):
+        raise ValueError(f"incomplete envelope in {path}")
+    return result

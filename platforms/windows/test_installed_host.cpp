@@ -1,3 +1,4 @@
+#include <fstream>
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Runs only in a disposable GitHub-hosted VM with the release installed.
 #include "common.h"
@@ -232,12 +233,30 @@ int wmain(int argc, wchar_t **argv) try {
                     active.clsid.Data1, active.guidProfile.Data1);
         require(active.langid == kLanguage && active.clsid == kService && active.guidProfile == kProfile,
                 "wrong installed profile active");
-        host.test(edit, "Edit", systemInput, L"WEIXIN1", L"微信");
+        const bool syncFixture = environmentIs(L"CHENGYIN_INSTALLED_SYNC", L"1");
+        if (syncFixture) {
+            require(systemInput, "installed sync test requires foreground SendInput");
+            wchar_t directory[MAX_PATH]{};
+            const auto length = GetEnvironmentVariableW(L"CHENGYIN_SYNC_STAGE", directory, MAX_PATH);
+            require(length && length < MAX_PATH, "missing sync fixture directory");
+            const std::filesystem::path stage(directory);
+            std::ofstream(stage / "ready").put('1');
+            if (environmentIs(L"CHENGYIN_SYNC_LEARN", L"1")) {
+                host.test(edit, "Edit", true, L"WEIXIN1", L"微信");
+                std::ofstream(stage / "committed").put('1');
+            }
+            const auto deadline = GetTickCount64() + 75000;
+            while (!std::filesystem::exists(stage / "observed") && GetTickCount64() < deadline)
+                host.dispatch(50);
+            require(std::filesystem::exists(stage / "observed"), "missing disk and server evidence");
+        } else {
+            host.test(edit, "Edit", systemInput, L"WEIXIN1", L"微信");
+        }
         std::array<wchar_t, 32768> modulePath{};
         HMODULE loaded = GetModuleHandleW(L"chengyin_tsf.dll");
         require(loaded && GetModuleFileNameW(loaded, modulePath.data(), static_cast<DWORD>(modulePath.size())) &&
                 std::filesystem::equivalent(expected, modulePath.data()), "active host did not load the installed DLL");
-        host.test(rich, "RichEdit", systemInput, L"WEIXIN1", L"微信");
+        if (!syncFixture) host.test(rich, "RichEdit", systemInput, L"WEIXIN1", L"微信");
         if (updatedDictionary) {
             host.test(edit, "Edit", systemInput, L"TOUPING1", L"投屏");
             host.test(rich, "RichEdit", systemInput, L"TOUPING1", L"投屏");

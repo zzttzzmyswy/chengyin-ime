@@ -224,29 +224,33 @@ if [[ "$handoff" == 1 ]]; then
     case "$platform" in
         fcitx)
             echo "== Fcitx: first meeting, two confirmations, then its own round"
-            run_fcitx introduce learn exchange
-            echo "== Fcitx: an offline confirmation, then reconnection"
-            CHENGYIN_OFFLINE_SERVER="https://127.0.0.1:9" run_fcitx offline reconnect
-            echo "== Fcitx: publishing the profile this job used"
-            # The whole installation directory, not just profile.bin: the sync metadata and the
-            # device identity are what let the next stage fold a peer envelope into these exact
-            # bytes. Copying only the profile would leave nothing to merge into.
+            publish=${CHENGYIN_PUBLISH_DIR:-$root/build/native-cross/fcitx}
             install_dir="$work/fcitx/data/fcitx5/chengyin"
-            # Outside `$work`: the cleanup trap removes that directory on success, which is
-            # exactly when these files are needed by the next job.
-            publish="${CHENGYIN_PUBLISH_DIR:-$root/build/native-cross/fcitx}"
-            rm -rf "$publish"
             mkdir -p "$publish"
-            cp -a "$install_dir/." "$publish/" 2>/dev/null || true
-            # The counters every stage wrote, alongside the profile they describe.
-            cp "$work"/counts-*.json "$publish/" 2>/dev/null || true
-            echo "published to $publish" >&2
-            # The snapshot stage reads `XDG_DATA_HOME/fcitx5/chengyin/profile.bin`, the engine's own
-            # location, so it is pointed at the copy by making the copy the data home.
-            mkdir -p "$work/publish-data/fcitx5"
-            cp -a "$publish" "$work/publish-data/fcitx5/chengyin"
-            XDG_DATA_HOME="$work/publish-data" "$fcitx_driver" "$publish" fcitx snapshot
-            cp "$publish"/counts-fcitx-snapshot.json "$publish/" 2>/dev/null || true
+            run_fcitx introduce
+            cp -r "$work/server" "$publish/empty"
+            run_fcitx learn exchange
+            cp "$install_dir/profile.bin" "$publish/learn.profile"
+            # Simulate an outage at the configured URL; the reconnect reuses the same store.
+            cp "$control" "$work/healthy"
+            printf 'fail_count=1000\nfail_status=503\n' >> "$control"
+            run_fcitx offline
+            cp "$work/healthy" "$control"
+            run_fcitx reconnect
+            cp -r "$work/server" "$publish/remote"
+            cp -r "$install_dir" "$publish/installation"
+            cp "$work/fcitx"/counts-*.json "$publish/"
+            ;;
+        verify)
+            cp -r "$CHENGYIN_PEER_STAGE/remote/." "$work/server/"
+            install_dir="$work/fcitx/data/fcitx5/chengyin"
+            mkdir -p "$install_dir"
+            cp -r "$CHENGYIN_FCITX_STAGE/installation/." "$install_dir/"
+            run_fcitx exchange verify
+            mkdir -p "$CHENGYIN_PUBLISH_DIR"
+            cp "$install_dir/profile.bin" "$CHENGYIN_PUBLISH_DIR/final.profile"
+            cp -r "$work/server" "$CHENGYIN_PUBLISH_DIR/remote"
+            cp "$work/fcitx"/counts-*.json "$CHENGYIN_PUBLISH_DIR/"
             ;;
         windows)
             echo "== Windows: first meeting, one confirmation, then its own round"
@@ -257,7 +261,8 @@ if [[ "$handoff" == 1 ]]; then
             exit 2
             ;;
     esac
-    exit 0
+    (( failures == 0 ))
+    exit
 fi
 
 # Both sides meet while their profiles are empty, before either has learned anything. That is the
