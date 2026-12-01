@@ -29,6 +29,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <string>
 #include <vector>
@@ -382,6 +383,30 @@ void testLockedCredentialReporting() {
     CredentialManagerStore().erase(settings.account, cleanup);
 }
 
+// A TSF save holds this mutex from its disk read through its atomic replacement.
+void testSyncWaitsForLearningWriter() {
+    Sandbox box;
+    HANDLE gate = CreateMutexW(nullptr, FALSE, L"Local\\ChengyinIME.UserPreferences");
+    CHECK(gate != nullptr);
+    if (!gate) { return; }
+    const auto held = WaitForSingleObject(gate, 5000);
+    CHECK(held == WAIT_OBJECT_0 || held == WAIT_ABANDONED);
+    if (held != WAIT_OBJECT_0 && held != WAIT_ABANDONED) { CloseHandle(gate); return; }
+    std::promise<void> entered;
+    auto load = std::async(std::launch::async, [&] {
+        webdav::FileStore store(box.profile());
+        webdav::LocalState state;
+        std::string error;
+        entered.set_value();
+        return store.load(state, error);
+    });
+    entered.get_future().wait();
+    CHECK(load.wait_for(std::chrono::milliseconds(250)) == std::future_status::timeout);
+    ReleaseMutex(gate);
+    CloseHandle(gate);
+    CHECK(load.get());
+}
+
 } // namespace
 
 int main() {
@@ -389,6 +414,7 @@ int main() {
     testCredentialManager(box.root.string());
     testHostFiles();
     testClearOnWindows();
+    testSyncWaitsForLearningWriter();
     testScopeParkingOnWindows();
     testCrossProcessSettingsOnWindows();
     testLockedCredentialReporting();

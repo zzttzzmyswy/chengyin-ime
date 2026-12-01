@@ -670,6 +670,15 @@ bool Host::forgetCredential(std::string &error) {
 }
 
 void Host::start() {
+    // Nothing to start before an account exists. Checking this first is what keeps the promise
+    // `load()` makes for every installation that has never switched sync on: no lock file, no
+    // worker. Taking the exclusion to answer "is there a service yet?" would leave a
+    // `<profile>.sync.owner` in a directory that is supposed to stay untouched, and an ordinary
+    // selection calls this through `request()` on every save.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!settings_.configured()) { return; }
+    }
     // See `takeOwnership`: the previous owner may have exited since this host was built.
     if (!owner_) { takeOwnership(); }
     if (started_ || !owner_) { return; }
@@ -717,7 +726,9 @@ void Host::start() {
                 }
                 // Only announces work; the transport decides whether a round is needed and a
                 // converged, unchanged profile turns it into a no-op commit.
-                if ((requested || due) && service && !service->busy()) { service->request(); }
+                // An explicit post-save request may arrive after an in-flight round
+                // read the old disk revision. Queue one follow-up even when busy.
+                if (service && (requested || (due && !service->busy()))) { service->request(); }
                 lock.lock();
             }
         });
@@ -749,6 +760,13 @@ void Host::stop() {
     // ends -- is what lets another application that is already running take over: a host whose
     // window closes must not leave the whole session un-synced.
     releaseOwnership();
+}
+
+void Host::notifyLearningSaved() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!settings_.enabled || !settings_.configured()) { return; }
+    std::ofstream marker(filePath(profilePath_ + ".sync.request"), std::ios::binary | std::ios::trunc);
+    if (marker) { marker.put('\n'); }
 }
 
 void Host::requestSyncNow() {

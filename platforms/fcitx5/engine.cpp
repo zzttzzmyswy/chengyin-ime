@@ -367,8 +367,10 @@ std::string Engine::DefaultProfilePath() {
 }
 
 Engine::Engine(fcitx::InputContextManager &manager, fcitx::EventLoop &loop, std::string defaultDictionaryPath,
-               std::string profilePath, LearningRetryPolicy policy, fcitx::UserInterfaceManager *uiManager)
-    : manager_(manager), uiManager_(uiManager), config_(std::move(defaultDictionaryPath)),
+               std::string profilePath, LearningRetryPolicy policy, fcitx::UserInterfaceManager *uiManager,
+               std::string caBundlePath)
+    : manager_(manager), uiManager_(uiManager), caBundlePath_(std::move(caBundlePath)),
+      config_(std::move(defaultDictionaryPath)),
       settings_(settingsOf(config_)),
       store_(std::make_unique<ProfileStore>(std::move(profilePath), policy)),
       dictionary_(demoDictionary()),
@@ -406,7 +408,8 @@ Engine::Engine(fcitx::InputContextManager &manager, fcitx::EventLoop &loop, std:
     // so no host is created and the sync options simply do nothing this run.
     if (!store_->path().empty()) {
         sync_ = std::make_unique<sync::Host>(store_->path(),
-                                             std::make_shared<sync::SecretServiceCredentialStore>());
+                                             std::make_shared<sync::SecretServiceCredentialStore>(),
+                                             caBundlePath_);
         std::string syncError;
         if (!sync_->load(syncError)) {
             // A damaged settings or identity file is reported once and the sync stays off; the

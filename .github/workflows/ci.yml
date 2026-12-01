@@ -86,10 +86,10 @@ jobs:
           target/sync-host-test
       - name: Two devices through an isolated HTTPS WebDAV server
         run: bash tests/webdav_sync_e2e.sh
-      - name: Windows and Fcitx roles converge through one server
-        # The card allows the two desktops to be joined by handing a synthetic snapshot between CI
-        # jobs. This is the single-job form: the same driver runs both roles against one isolated
-        # server, then each side reads 1 + 2 = 3 back from its OWN persisted profile.
+      - name: The shared-library protocol layer
+        # The same driver runs both roles against one isolated server and each reads 1 + 2 = 3 back
+        # from its own profile. This is the PROTOCOL; the two real hosts exchanging is the
+        # `native cross-system` workflow, which cannot run here (that job needs a Windows runner).
         run: bash tests/sync_cross_system.sh
       - uses: actions/upload-artifact@v4
         if: failure()
@@ -141,10 +141,34 @@ jobs:
           path: build/sync-ui/
           if-no-files-found: warn
 
+  fcitx-native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: >-
+          sudo apt-get update && sudo apt-get install -y
+          fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev libcurl4-openssl-dev
+          libsecret-1-dev gnome-keyring dbus dbus-x11 extra-cmake-modules cmake ninja-build openssl
+      - name: Confirm and upload through the Fcitx host
+        env:
+          CHENGYIN_PUBLISH_DIR: build/native-cross/fcitx
+        run: bash tests/native_sync_check.sh --required --handoff --platform=fcitx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fcitx-native-stage
+          path: build/native-cross/fcitx/
+          if-no-files-found: error
+
   windows-tsf:
+    needs: fcitx-native
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -171,6 +195,10 @@ jobs:
           Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/zzttzzmyswy/chengyin-ime/releases/download/v0.1.0-preview38/chengyin-windows-x64-0.1.0-preview38-msvc.exe' -OutFile $old
           if ((Get-FileHash $old).Hash -ne 'fde6feaa2b8bd6a5e055b7e4917798c00a98dab03503a0319eddba424f9aa5b9') { throw 'Previous installer checksum mismatch' }
           python scripts/test_windows_installer.py --previous-package $old --package "build/packages/$packageName" --build-dir build/windows-msvc --makensis (Get-Content -LiteralPath build/nsis-compiler-path.txt -Raw).Trim()
+      - uses: actions/download-artifact@v4
+        with:
+          name: fcitx-native-stage
+          path: cross/fcitx
       - name: Type with the installed input method in Windows Edit and RichEdit
         if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
         shell: powershell
@@ -179,7 +207,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $packageName = python scripts/version.py --print package-name --toolchain msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/test_windows_installed_host.py --package "build/packages/$packageName" --build-dir build/windows-msvc --check-compounds
+          python scripts/test_windows_installed_host.py --package "build/packages/$packageName" --build-dir build/windows-msvc --check-compounds --sync-peer cross/fcitx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-native-stage
+          path: cross/windows/
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: chengyin-windows-x64-msvc-preview
@@ -257,3 +290,42 @@ jobs:
       # The distro daemon is tested above; the sanitizer build exercises the
       # same addon in instrumented processes with ASan loaded from startup.
       - run: ctest --test-dir build/fcitx5-asan --output-on-failure -E '^fcitx5-e2e$'
+
+  native-cross-system:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    if: always()
+    needs: [fcitx-native, windows-tsf]
+    steps:
+      - name: Require both native host jobs
+        env:
+          FCITX_RESULT: ${{ needs.fcitx-native.result }}
+          WINDOWS_RESULT: ${{ needs.windows-tsf.result }}
+        run: test "$FCITX_RESULT" = success && test "$WINDOWS_RESULT" = success
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Toolchains for the Fcitx host
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev libcurl4-openssl-dev
+          libsecret-1-dev gnome-keyring dbus dbus-x11
+          extra-cmake-modules cmake ninja-build openssl python3
+      - run: cargo build --release -p chengyin-ffi --locked
+      - uses: actions/download-artifact@v4
+        with:
+          name: fcitx-native-stage
+          path: cross/fcitx
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-native-stage
+          path: cross/windows
+      - name: The Windows envelope folded into the Fcitx installation, then both profiles read back
+        run: bash tests/native_cross_verify.sh cross
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cross-system-evidence
+          path: cross/
+          if-no-files-found: error

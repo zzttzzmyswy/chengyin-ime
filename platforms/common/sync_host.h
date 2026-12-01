@@ -178,6 +178,8 @@ class Host {
     // the settings program has to reach the application that loaded the input method, which is
     // usually the owner. Writes one small marker file and consumes it in the owner's cadence loop.
     void requestSyncNow();
+    // Writer thread: wake the elected host after the learning transaction reaches disk.
+    void notifyLearningSaved();
     // Re-reads the saved settings and reconfigures. The settings program and the input method are
     // different processes, so an edit made in the first has to reach the second's worker: the
     // platform calls this from its existing configuration-change notification.

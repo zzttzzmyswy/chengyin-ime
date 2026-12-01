@@ -192,3 +192,30 @@ build/windows-msvc/Release/windows_sync_test.exe
 最后由第三个进程在读不到 worker 内存的情况下报告该轮结果。
 
 Windows CI 在临时 runner 上使用 `tests/webdav_winhttp_tls.py` 验证未知 CA、受信任 CA 及主机名错误。它只导入当次生成的测试根证书，并按指纹移除。此阶段的验证范围为共享模块和隔离服务。
+
+## 原生宿主的跨系统往返（MYS-3179）
+
+同一次 `checks` 工作流在隔离 runner 间传递回环 HTTPS 服务的合成设备快照。每份阶段记录含宿主、阶段、
+检出提交及磁盘词频。必跑作业先检查两个前置作业成功，再解码双方 Profile 和服务端各设备的导出。
+
+| 作业 | 用户输入和凭据 | 核对的文件 |
+| --- | --- | --- |
+| fcitx-native | 引擎按键和数字选词、ProfileStore、私有 Secret Service | 空档案、“微信”两次确认、断网时新增“吴”、同地址重连后的服务端快照 |
+| windows-tsf | NSIS 安装后的 TSF、前台 Edit、SendInput、Credential Manager | “微信”一次的磁盘及服务端记录、交换后的 3、断网新增与续传、两种清除和重学 |
+| native-cross-system | Fcitx 从同一身份和回环服务快照恢复，经引擎后台执行交换 | 两端的 `MSWYUSR2`、服务端每设备 `MSWYSYN1` 及各阶段的提交标识 |
+
+Windows 用例先拒绝已有产品和个人数据目录，再创建独占的测试目录。原有关闭学习时的文件保护检查先运行，
+随后开启学习。用例读取控件文本并发送 Escape，确认文本已上屏。按键确认后的上传由学习写入通知触发，
+此阶段没有额外的立即同步请求。两端的交错用例在服务端正在接收后台 PUT 时新增确认，再从磁盘核对计数。
+
+本地可运行 Fcitx 阶段，或下载同一提交的两个原生作业附件，恢复到 `cross/fcitx`、`cross/windows` 后复验。
+
+```bash
+CHENGYIN_PUBLISH_DIR="$PWD/cross/fcitx" bash tests/native_sync_check.sh --required --handoff --platform=fcitx
+bash tests/native_cross_verify.sh cross
+```
+
+复验从 Fcitx 的空档案和原设备身份开始，先接收 Windows 空导出，再重放两次确认。它将实际上传与首个
+runner 移交给 Windows 的导出比较；除发布轮次计数外，标识、行数据、贡献者和 CRC 都须一致。
+
+CI 使用合成数据和一次性凭据。真实 Windows 用户会话及 Linux 桌面的外观和实际网络环境仍需实机验收。

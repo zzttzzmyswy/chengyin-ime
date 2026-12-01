@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cwchar>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 
 namespace {
@@ -101,7 +102,7 @@ struct Host {
         }
         dispatch(60);
     }
-    void test(HWND field, const char *kind, bool systemInput, const wchar_t *keystrokes, const wchar_t *expected,
+    std::string test(HWND field, const char *kind, bool systemInput, const wchar_t *keystrokes, const wchar_t *expected,
               bool cancelRemainder = false) const {
         SetFocus(field);
         dispatch(250);
@@ -121,7 +122,7 @@ struct Host {
                 std::printf("PASS: %s typed %s%s and committed %s via %s\n", kind, utf8(keystrokes).c_str(),
                             cancelRemainder ? " + Escape" : "",
                             utf8(expected).c_str(), systemInput ? "SendInput" : "window queue");
-                return;
+                return utf8(text);
             }
         } while (GetTickCount64() < deadline);
         std::fprintf(stderr, "%s final UTF-16:", kind);
@@ -232,12 +233,38 @@ int wmain(int argc, wchar_t **argv) try {
                     active.clsid.Data1, active.guidProfile.Data1);
         require(active.langid == kLanguage && active.clsid == kService && active.guidProfile == kProfile,
                 "wrong installed profile active");
-        host.test(edit, "Edit", systemInput, L"WEIXIN1", L"微信");
+        const bool syncFixture = environmentIs(L"CHENGYIN_INSTALLED_SYNC", L"1");
+        if (syncFixture) {
+            require(systemInput, "installed sync test requires foreground SendInput");
+            wchar_t directory[MAX_PATH]{};
+            const auto length = GetEnvironmentVariableW(L"CHENGYIN_SYNC_STAGE", directory, MAX_PATH);
+            require(length && length < MAX_PATH, "missing sync fixture directory");
+            const std::filesystem::path stage(directory);
+            std::ofstream(stage / "ready").put('1');
+            if (environmentIs(L"CHENGYIN_SYNC_LEARN", L"1")) {
+                const auto text = host.test(edit, "Edit", true, L"WEIXIN1", L"微信");
+                std::ofstream(stage / "committed", std::ios::binary) << text;
+            }
+            if (environmentIs(L"CHENGYIN_SYNC_INTERLEAVE", L"1")) {
+                const auto waitUntil = GetTickCount64() + 45000;
+                while (!std::filesystem::exists(stage / "select") && GetTickCount64() < waitUntil)
+                    host.dispatch(20);
+                require(std::filesystem::exists(stage / "select"), "no peer merge in flight");
+                const auto text = host.test(edit, "Edit", true, L"NI1", L"你");
+                std::ofstream(stage / "committed", std::ios::binary) << text;
+            }
+            const auto deadline = GetTickCount64() + 75000;
+            while (!std::filesystem::exists(stage / "observed") && GetTickCount64() < deadline)
+                host.dispatch(50);
+            require(std::filesystem::exists(stage / "observed"), "missing disk and server evidence");
+        } else {
+            host.test(edit, "Edit", systemInput, L"WEIXIN1", L"微信");
+        }
         std::array<wchar_t, 32768> modulePath{};
         HMODULE loaded = GetModuleHandleW(L"chengyin_tsf.dll");
         require(loaded && GetModuleFileNameW(loaded, modulePath.data(), static_cast<DWORD>(modulePath.size())) &&
                 std::filesystem::equivalent(expected, modulePath.data()), "active host did not load the installed DLL");
-        host.test(rich, "RichEdit", systemInput, L"WEIXIN1", L"微信");
+        if (!syncFixture) host.test(rich, "RichEdit", systemInput, L"WEIXIN1", L"微信");
         if (updatedDictionary) {
             host.test(edit, "Edit", systemInput, L"TOUPING1", L"投屏");
             host.test(rich, "RichEdit", systemInput, L"TOUPING1", L"投屏");
