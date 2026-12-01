@@ -105,7 +105,10 @@ if (-not $chinese) {
     $chinese = (New-WinUserLanguageList 'zh-CN')[0]
     $requested.Add($chinese)
 }
-if ($chinese.InputMethodTips -notcontains $tip) { $chinese.InputMethodTips.Add($tip) }
+# `Select-Object -First 1` hands back a detached copy, so adding to its InputMethodTips does not
+# reach the list that gets written. Find the element INSIDE the list and mutate that one.
+$target = $requested | Where-Object { $_.LanguageTag -in 'zh-CN','zh-Hans-CN' } | Select-Object -First 1
+if ($target.InputMethodTips -notcontains $tip) { $target.InputMethodTips.Add($tip) }
 Set-WinUserLanguageList $requested -Force
 Set-WinDefaultInputMethodOverride -InputTip $tip
 # Print what actually took effect, so a runner that refused the change is visible in the transcript
@@ -199,13 +202,9 @@ def main() -> None:
 
 
 
+    # The language list is set AFTER the DLL is registered: the TIP cannot be added to a user's
+    # input list before the system knows the profile, and registering it is what tells the system.
     original_languages = snapshot_language_list(Path.cwd() / "original-languages.json")
-    try:
-        set_language_list(LANGUAGE_SETUP,
-                          {"CHENGYIN_ORIGINAL_LANGUAGES_FILE": original_languages})
-    except Exception as error:  # noqa: BLE001 - a runner may refuse; the transcript will say so
-        print(f"note: the input language list could not be set ({error}); real keys may not reach "
-              f"the service on this runner", flush=True)
 
     with tempfile.TemporaryDirectory() as temporary:
         work = Path(temporary)
@@ -237,6 +236,12 @@ def main() -> None:
             # registers for the length of the check and removes the registration in the same
             # `finally` -- `DllUnregisterServer` reverses exactly what it wrote.
             run("regsvr32", "/s", dll)
+            # Now that the profile exists, make this TIP the signed-in user's current input method.
+            # Real keys go through the system input path, so this is what decides whether the
+            # service ever sees them; if it fails the step says so instead of reporting a commit
+            # that could not have happened.
+            set_language_list(LANGUAGE_SETUP,
+                              {"CHENGYIN_ORIGINAL_LANGUAGES_FILE": original_languages})
             try:
                 environment = {**os.environ,
                                "CHENGYIN_CROSS_SERVER": url,
