@@ -31,6 +31,7 @@
 #endif
 #include <io.h>
 #include <windows.h>
+#include "windows_profile_lock.h"
 #else
 #include <fcntl.h>
 #include "posix_profile_lock.h"
@@ -242,6 +243,7 @@ class StoreLock {
         if (!parent.empty()) { std::filesystem::create_directories(parent, ec); }
         if (ec) { error = "cannot create profile directory"; return false; }
 #ifdef _WIN32
+        if (!profileLock_.held) { error = "cannot lock the learning profile"; return false; }
         handle_ = CreateFileW(filePath(path).wstring().c_str(),
                               GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -261,6 +263,7 @@ class StoreLock {
     }
   private:
 #ifdef _WIN32
+    WindowsProfileLock profileLock_;
     HANDLE handle_ = INVALID_HANDLE_VALUE;
 #else
     PosixProfileLock lock_;

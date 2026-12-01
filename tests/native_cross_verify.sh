@@ -26,12 +26,20 @@ for side, host, phase, count in [
     data = json.loads(path.read_bytes())
     assert (data["commit"], data["host"], data["phase"], data["shared"]) == (commit, host, phase, count), path
 for name, count in [("fcitx/learn.profile", 2), ("windows/learn.profile", 1),
-                    ("windows/exchange.profile", 3), ("final/final.profile", 3)]:
+                    ("windows/exchange.profile", 3), ("final/final.profile", 3),
+                    ("windows/offline.profile", 4), ("windows/reconnect.profile", 4),
+                    ("windows/clear-offline.profile", 0), ("windows/clear-upload.profile", 0),
+                    ("windows/relearn.profile", 1), ("windows/local-clear.profile", 0),
+                    ("final/clear-upload.profile", 0), ("final/relearn.profile", 1)]:
     actual = frequency(cross / name, "weixin", "微信")
     assert actual == count, (name, actual, count)
 for stage, expected in [("fcitx/empty", [0]), ("fcitx/remote", [2]), ("windows/learn", [0,1]),
-                        ("windows/remote", [2,3]), ("final/remote", [3,3])]:
+                        ("windows/remote", [2,3]), ("final/remote", [3,3]), ("final/clear-upload", [0,0]),
+                        ("final/relearn", [1,1])]:
     actual = sorted(exported_hits(p) for p in (cross / stage).rglob("*.sync"))
     assert actual == expected, (stage, actual, expected)
+assert frequency(cross / "final/final.profile", "wu", "吴") == 3
+assert frequency(cross / "windows/exchange.profile", "ni", "你") == 1
+assert frequency(cross / "final/final.profile", "ni", "你") == 1
 print("Windows 1, Fcitx 2; both persisted profiles and both remote exports hold 3")
 PY

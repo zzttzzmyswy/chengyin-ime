@@ -760,6 +760,13 @@ void Host::stop() {
     releaseOwnership();
 }
 
+void Host::notifyLearningSaved() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!settings_.enabled || !settings_.configured()) { return; }
+    std::ofstream marker(filePath(profilePath_ + ".sync.request"), std::ios::binary | std::ios::trunc);
+    if (marker) { marker.put('\n'); }
+}
+
 void Host::requestSyncNow() {
     // One empty marker file. A file rather than a named event or a socket because it works the same
     // way on both platforms, costs nothing when unused, and leaves no handle to leak.

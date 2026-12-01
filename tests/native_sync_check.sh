@@ -110,24 +110,33 @@ control="$work/control.txt"
 printf 'auth=basic\nuser=nativesync\npass=nativesync fixture secret\n' > "$control"
 
 echo "== starting the isolated HTTPS WebDAV server"
-python3 tests/webdav_test_server.py \
-    --root "$work/server" \
-    --control "$control" \
-    --cert "$work/cert.pem" \
-    --key "$work/key.pem" \
-    --print-port "$work/port" \
-    >"$work/server.out" 2>"$work/server.err" &
-server_pid=$!
-for _ in $(seq 1 200); do
-    [[ -s "$work/port" ]] && break
-    if ! kill -0 "$server_pid" 2>/dev/null; then
-        echo "the fixture server exited:" >&2
-        cat "$work/server.err" >&2
-        exit 1
-    fi
-    sleep 0.05
-done
-[[ -s "$work/port" ]] || { echo "the fixture server did not report a port" >&2; exit 1; }
+start_server() {
+    local requested_port=$1
+    rm -f "$work/port"
+    python3 tests/webdav_test_server.py \
+        --port "$requested_port" --root "$work/server" \
+        --control "$control" \
+        --cert "$work/cert.pem" \
+        --key "$work/key.pem" \
+        --print-port "$work/port" \
+        >"$work/server.out" 2>"$work/server.err" &
+    server_pid=$!
+    for _ in $(seq 1 200); do
+        [[ -s "$work/port" ]] && break
+        if ! kill -0 "$server_pid" 2>/dev/null; then
+            echo "the fixture server exited:" >&2
+            cat "$work/server.err" >&2
+            exit 1
+        fi
+        sleep 0.05
+    done
+    [[ -s "$work/port" ]] || { echo "the fixture server did not report a port" >&2; exit 1; }
+}
+resume_port=0
+if [[ "$platform" == verify ]]; then
+    resume_port=$(cat "$CHENGYIN_FCITX_STAGE/port")
+fi
+start_server "$resume_port"
 port=$(cat "$work/port")
 
 export CHENGYIN_CROSS_SERVER="https://127.0.0.1:$port"
@@ -231,11 +240,12 @@ if [[ "$handoff" == 1 ]]; then
             cp -r "$work/server" "$publish/empty"
             run_fcitx learn exchange
             cp "$install_dir/profile.bin" "$publish/learn.profile"
-            # Simulate an outage at the configured URL; the reconnect reuses the same store.
-            cp "$control" "$work/healthy"
-            printf 'fail_count=1000\nfail_status=503\n' >> "$control"
+            cp "$work/port" "$publish/port"
+            kill "$server_pid"
+            wait "$server_pid" || true
+            server_pid=""
             run_fcitx offline
-            cp "$work/healthy" "$control"
+            start_server "$port"
             run_fcitx reconnect
             cp -r "$work/server" "$publish/remote"
             cp -r "$install_dir" "$publish/installation"
@@ -246,10 +256,20 @@ if [[ "$handoff" == 1 ]]; then
             install_dir="$work/fcitx/data/fcitx5/chengyin"
             mkdir -p "$install_dir"
             cp -r "$CHENGYIN_FCITX_STAGE/installation/." "$install_dir/"
+            cp "$control" "$work/healthy"
+            printf 'stall_ms=2000\n' >> "$control"
+            CHENGYIN_PUT_INFLIGHT="$control.inflight" run_fcitx interleave
+            cp "$work/healthy" "$control"
             run_fcitx exchange verify
             mkdir -p "$CHENGYIN_PUBLISH_DIR"
             cp "$install_dir/profile.bin" "$CHENGYIN_PUBLISH_DIR/final.profile"
             cp -r "$work/server" "$CHENGYIN_PUBLISH_DIR/remote"
+            for stage in clear-upload relearn; do
+                cp -r "$CHENGYIN_PEER_STAGE/$stage/." "$work/server/"
+                run_fcitx exchange
+                cp "$install_dir/profile.bin" "$CHENGYIN_PUBLISH_DIR/$stage.profile"
+                cp -r "$work/server" "$CHENGYIN_PUBLISH_DIR/$stage"
+            done
             cp "$work/fcitx"/counts-*.json "$CHENGYIN_PUBLISH_DIR/"
             ;;
         windows)

@@ -1,4 +1,3 @@
-#include <fstream>
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Runs only in a disposable GitHub-hosted VM with the release installed.
 #include "common.h"
@@ -7,6 +6,7 @@
 #include <cstdio>
 #include <cwchar>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 
 namespace {
@@ -243,6 +243,14 @@ int wmain(int argc, wchar_t **argv) try {
             std::ofstream(stage / "ready").put('1');
             if (environmentIs(L"CHENGYIN_SYNC_LEARN", L"1")) {
                 host.test(edit, "Edit", true, L"WEIXIN1", L"微信");
+                std::ofstream(stage / "committed").put('1');
+            }
+            if (environmentIs(L"CHENGYIN_SYNC_INTERLEAVE", L"1")) {
+                const auto waitUntil = GetTickCount64() + 45000;
+                while (!std::filesystem::exists(stage / "select") && GetTickCount64() < waitUntil)
+                    host.dispatch(20);
+                require(std::filesystem::exists(stage / "select"), "no peer merge in flight");
+                host.test(edit, "Edit", true, L"NI1", L"你");
                 std::ofstream(stage / "committed").put('1');
             }
             const auto deadline = GetTickCount64() + 75000;

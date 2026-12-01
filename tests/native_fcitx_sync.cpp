@@ -233,7 +233,7 @@ int main(int argc, char **argv) {
     const std::string step = argv[3];
     if (step != "introduce" && step != "learn" && step != "exchange" && step != "offline" &&
         step != "reconnect" && step != "reload" && step != "verify" && step != "snapshot" &&
-        step != "merge") {
+        step != "merge" && step != "interleave") {
         std::fprintf(stderr, "unknown step %s\n", step.c_str());
         return 2;
     }
@@ -434,6 +434,16 @@ int main(int argc, char **argv) {
             host->request();
         }
     }});
+    if (step == "interleave") {
+        const auto marker = environmentRequired("CHENGYIN_PUT_INFLIGHT");
+        steps.push_back({{[marker] { return std::filesystem::exists(marker); }}, [&] {
+            const auto before = ns::readCounts(fixture.profile, step);
+            ns::check(typist.compose("wu", ns::kPeerText) == ns::kPeerText, "selected during peer merge");
+            ns::check(engine.flushLearning(15000), "concurrent save completed");
+            const auto after = ns::readCounts(fixture.profile, step);
+            ns::check(after.peer == before.peer + 1, "concurrent selection persisted");
+        }});
+    }
     // The round runs on the host's worker; this waits for it to be finished and reported rather
     // than reading the profile while it is still being written.
     steps.push_back({{[&] {
@@ -501,7 +511,7 @@ int main(int argc, char **argv) {
                 ns::check(counts.envelopeShared == 3,
                           "the envelope it would upload also holds 3 (" +
                               std::to_string(counts.envelopeShared) + ")");
-                ns::check(counts.peer > 0,
+                ns::check(counts.other > 0,
                           "the row only the other platform learned arrived here too");
             }
         }

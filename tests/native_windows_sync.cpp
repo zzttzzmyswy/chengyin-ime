@@ -329,7 +329,7 @@ int wmain(int argc, wchar_t **argv) try {
     const std::string step = utf8(argv[3]);
     if (step != "probe" && step != "introduce" && step != "learn" && step != "exchange" &&
         step != "offline" && step != "reload" && step != "verify" && step != "snapshot" &&
-        step != "merge" && step != "configure" && step != "now" && step != "forget") {
+        step != "merge" && step != "configure" && step != "now" && step != "forget" && step != "clear" && step != "local-clear") {
         std::fprintf(stderr, "unknown step %s\n", step.c_str());
         return 2;
     }
@@ -393,7 +393,7 @@ int wmain(int argc, wchar_t **argv) try {
     std::filesystem::create_directories(home);
     const std::string profile = (home / "learning.profile").string();
 
-    if (step == "configure" || step == "now" || step == "forget") {
+    if (step == "configure" || step == "now" || step == "forget" || step == "clear" || step == "local-clear") {
         auto store = std::make_shared<sync::CredentialManagerStore>();
         ns::Host settings(profile, store);
         std::string error;
@@ -403,6 +403,12 @@ int wmain(int argc, wchar_t **argv) try {
         } else if (step == "now") {
             settings.requestSyncNow();
             require(!settings.owner(), "installed input method must own the sync worker");
+        } else if (step == "clear" || step == "local-clear") {
+            auto scope = settings.settings();
+            scope.enabled = step == "clear";
+            require(settings.applySettings(scope, error), "set clear scope");
+            const auto cleared = settings.clearLearning(error);
+            require(cleared.applied && cleared.pending.clearPending == scope.enabled, "clear scope or queue");
         } else {
             require(settings.forgetCredential(error), "remove fixture credential");
         }

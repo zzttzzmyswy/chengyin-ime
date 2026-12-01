@@ -4,8 +4,9 @@
 #include <algorithm>
 #include <chrono>
 namespace chengyin {
-LearningWriter::LearningWriter(std::wstring path, LearningRetryPolicy policy) : path_(std::move(path)),
-    epoch_(profileEpochName(path_).c_str()), policy_(policy), events_(128), thread_([this] {
+LearningWriter::LearningWriter(std::wstring path, LearningRetryPolicy policy,
+                               std::function<void()> saved) : path_(std::move(path)),
+    epoch_(profileEpochName(path_).c_str()), policy_(policy), saved_(std::move(saved)), events_(128), thread_([this] {
     run();
 }) {}
 LearningWriter::~LearningWriter() {
@@ -90,6 +91,9 @@ void LearningWriter::run() {
         try {
             outcome = updateProfile(path_, event.selection, &event.epoch, event.matchingFlags, writtenRevision);
         } catch (...) { /* Input remains usable if learning storage fails. */ }
+        if (outcome == ProfileUpdate::saved && saved_) {
+            try { saved_(); } catch (...) { /* Disk commit succeeded; periodic sync can retry. */ }
+        }
         lock.lock();
         if (outcome == ProfileUpdate::saved || outcome == ProfileUpdate::invalidated) {
             first_ = (first_ + 1) % events_.size();

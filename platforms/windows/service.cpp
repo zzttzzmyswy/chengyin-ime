@@ -343,15 +343,6 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
             replaceProfile_ = !profile_;
             if (!profile_)
                 profile_ = chengyin_profile_new(nullptr, 0);
-            {
-                try {
-                    const auto path = userFile(L"learning.profile", true);
-                    if (!path.empty())
-                        writer_ = std::make_unique<LearningWriter>(path);
-                } catch (...) {
-                    writer_.reset();
-                }
-            }
             // The sync host is built only for a real (non-secure, non-fixture) service that has a
             // profile to sync. Exactly one process per logon session becomes its worker; every
             // other application's copy is a client that keeps reading the merged profile through
@@ -397,6 +388,17 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
                     } catch (...) {
                         sync_.reset();
                     }
+                }
+            }
+            {
+                try {
+                    const auto path = userFile(L"learning.profile", true);
+                    if (!path.empty())
+                        writer_ = std::make_unique<LearningWriter>(path, LearningRetryPolicy{}, [host = sync_.get()] {
+                            if (host) { host->notifyLearningSaved(); }
+                        });
+                } catch (...) {
+                    writer_.reset();
                 }
             }
 #endif
@@ -578,9 +580,7 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
         pendingConfiguration_.reset();
         unbind();
         unsubscribeMode();
-        // The sync worker is joined before the writer it competes with is destroyed: it commits
-        // through the same files, and a round that finished after the writer was gone would
-        // publish a snapshot nothing can adopt.
+        writer_.reset();  // Join the post-save notifier before destroying its host.
         if (sync_) {
             try {
                 sync_->stop();
@@ -588,7 +588,6 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
             }
             sync_.reset();
         }
-        writer_.reset();
         if (profile_) {
             chengyin_profile_free(profile_);
             profile_ = nullptr;
@@ -969,11 +968,7 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
                         chengyin_profile_free(profile_);
                     profile_ = snapshot;
                 }
-                // The worker queues the save; the sync host is told there is something new. Both
-                // are flag-and-condition-variable operations, so the key path pays no network or
-                // credential-store cost. A process that is not the elected owner does nothing
-                // here and keeps adopting the merged profile through the revision channel.
-                if (sync_) { sync_->request(); }
+                if (sync_) { sync_->start(); }
             }
         }
         // Text was changed: even if a later caret/UI operation fails, do not replay this key.
@@ -1481,12 +1476,8 @@ class Service final : public ProcessorEx, public ITfKeyEventSink,
     bool revisionOnly_ = false;
     ShiftSwitch shift_;
     ChengyinProfile *profile_ = nullptr;
-    std::unique_ptr<LearningWriter> writer_;
-    // The desktop sync host (stage 2, MYS-3170). Only the process that won the session-wide
-    // exclusion runs a worker; every other application's copy is a client that keeps adopting the
-    // merged profile through the ordinary learning revision channel. Declared after `writer_` so
-    // it is destroyed first: the host's worker is joined before the writer it competes with.
     std::unique_ptr<chengyin::sync::Host> sync_;
+    std::unique_ptr<LearningWriter> writer_;
     Ptr<ITfCompartment> openMode_, conversionMode_;
     DWORD openCookie_ = TF_INVALID_COOKIE, conversionCookie_ = TF_INVALID_COOKIE;
     bool settingMode_ = false;
