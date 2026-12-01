@@ -15,6 +15,7 @@ class KeyboardTest : InstrumentationTestCase() {
     private val ui get() = instrumentation.uiAutomation
 
     private fun findNode(node: AccessibilityNodeInfo, match: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
+        if (!node.refresh()) return null
         if (match(node)) return node
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
@@ -32,6 +33,7 @@ class KeyboardTest : InstrumentationTestCase() {
             }
             SystemClock.sleep(80)
         }
+        screenshot("timeout")
         throw AssertionError("Timed out waiting for editor or keyboard node")
     }
 
@@ -50,6 +52,7 @@ class KeyboardTest : InstrumentationTestCase() {
     }
 
     private fun press(label: String) {
+        ui.waitForIdle(250, 5000)
         val key = awaitNode { it.className == "android.widget.Button" && it.text?.toString() == label }
         tap(key)
     }

@@ -72,8 +72,13 @@ class ChengyinIme : InputMethodService() {
         val panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         preedit = TextView(this).apply { contentDescription = "拼音" }
         candidates = LinearLayout(this)
+        for (index in 0 until 5) {
+            button(candidates, "") { type(SELECT_FIRST + index) }
+        }
         panel.addView(preedit)
-        panel.addView(candidates)
+        // Keep touch targets stationary when the first candidates arrive.
+        panel.addView(candidates, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, (48 * resources.displayMetrics.density).toInt()))
         for (letters in listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")) {
             val row = LinearLayout(this)
             letters.forEach { letter -> button(row, letter.toString()) { type(letter.code) } }
@@ -127,11 +132,11 @@ class ChengyinIme : InputMethodService() {
             composingAllowed -> "正在加载词库…"
             else -> ""
         }
-        candidates.removeAllViews()
-        if (session != 0L) {
-            for (index in 0 until Native.count(session)) {
-                button(candidates, Native.string(session, 2, index)) { type(SELECT_FIRST + index) }
-            }
+        val count = if (session == 0L) 0 else Native.count(session)
+        for (index in 0 until candidates.childCount) {
+            val button = candidates.getChildAt(index) as Button
+            button.text = if (index < count) Native.string(session, 2, index) else ""
+            button.visibility = if (index < count) View.VISIBLE else View.INVISIBLE
         }
     }
 
