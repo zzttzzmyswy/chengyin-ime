@@ -238,26 +238,55 @@ inline bool seedSelection(const std::string &profilePath, const std::string &key
     return store.commit(state, error);
 }
 
-// Waits for one round the host asked for, on the host's own worker. A round is the only thing that
-// touches the network, and `busy()` is the host's own answer to "is one running here", so this is
-// a bounded wait on an observed state rather than a guessed sleep.
-inline bool settle(Host &host, std::string &note) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    // Two waits: `request()`/`requestSyncNow()` may coalesce, and one round that starts while the
-    // caller is looking can finish before `busy()` is asked. Waiting for idle twice covers both.
-    for (int turn = 0; turn < 2; ++turn) {
-        while (host.busy() && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+// Waits for the round the caller just asked for, on whichever process runs it.
+//
+// A round is the only thing that touches the network, and `busy()` is the host's own answer to "is
+// one running here" -- but a host that is a CLIENT (another process holds the session's exclusion)
+// answers false the whole time, and the record beside the profile may still describe an earlier
+// phase's round. Nor is "the record changed" a usable signal: a round that finds nothing new is
+// idempotent and commits nothing, which is a success, not an absence.
+//
+// So this waits on activity instead. A round that starts after the request is busy at least once
+// here or updates the record; once neither has happened for `quietMs`, the host has settled and the
+// record is read. `before` is the record the caller saw, so a record that moves still counts.
+inline bool settle(Host &host, std::string &note,
+                   const webdav::RoundRecord &before = webdav::RoundRecord{},
+                   std::chrono::milliseconds quiet = std::chrono::milliseconds(3000)) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+    const auto quietUntil = std::chrono::steady_clock::now() + quiet;
+    bool observed = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (host.busy()) { observed = true; }
+        const auto state = host.syncState();
+        if (state.ran && (!before.present || state.round.error != before.error ||
+                          state.round.rowsMerged != before.rowsMerged ||
+                          state.round.peersMerged != before.peersMerged ||
+                          state.round.uploaded != before.uploaded ||
+                          state.round.unreachable != before.unreachable)) {
+            observed = true;
         }
-        webdav::Status status;
-        if (host.lastStatus(status)) {
-            note = std::string(webdav::errorName(status.error)) + " peers=" +
-                   std::to_string(status.peersMerged) + " rows=" + std::to_string(status.rowsMerged);
-            if (status.error == webdav::ErrorKind::None) { return true; }
+        if (observed && !host.busy() && std::chrono::steady_clock::now() >= quietUntil) {
+            const auto finished = host.syncState();
+            if (!finished.ran) {
+                note = "no round has ever been recorded for this profile";
+                return false;
+            }
+            note = finished.round.error + " peers=" + std::to_string(finished.round.peersMerged) +
+                   " rows=" + std::to_string(finished.round.rowsMerged);
+            return finished.round.error == "ok" && !finished.round.unreachable;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        if (!observed) { /* keep waiting for the request to be picked up */ }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
+    note = observed ? "the round did not finish within the deadline"
+                    : "no round was started within the deadline";
     return false;
+}
+
+// The round the profile already has, so `settle` can tell a new one from the last one.
+inline webdav::RoundRecord recordedRound(Host &host) {
+    const auto state = host.syncState();
+    return state.ran ? state.round : webdav::RoundRecord{};
 }
 
 // The credential the drivers hand their platform store. It is written into the real store (Secret

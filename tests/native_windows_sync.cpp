@@ -481,9 +481,10 @@ int wmain(int argc, wchar_t **argv) try {
                 syncHost.start();
                 const bool owner = syncHost.owner();
                 std::printf("worker %s\n", owner ? "runs here" : "is held by the input method");
+                const auto before = ns::recordedRound(syncHost);
                 syncHost.requestSyncNow();
                 std::string note;
-                const bool settled = ns::settle(syncHost, note);
+                const bool settled = ns::settle(syncHost, note, before);
                 std::printf("round %s (%s)\n", settled ? "ok" : "not ok", note.c_str());
                 std::printf("state %s\n", ns::describe(syncHost).c_str());
                 if (step == "exchange") {
