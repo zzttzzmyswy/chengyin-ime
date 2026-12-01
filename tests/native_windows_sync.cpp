@@ -191,8 +191,14 @@ std::filesystem::path isolatedHome() {
 HMODULE bindService(const std::filesystem::path &dll, DWORD &cookie) {
     // Not named `module`: `chengyin::module` is the loaded-module handle the rest of the platform
     // keeps in `common.h`, and a local of that name shadows it (MSVC C4459, fatal under /WX).
+    // `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` requires a fully qualified path; a relative one is
+    // refused with ERROR_INVALID_PARAMETER regardless of the working directory.
     HMODULE loaded = LoadLibraryExW(dll.c_str(), nullptr,
                                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (loaded == nullptr) {
+        std::fprintf(stderr, "cannot load '%s' (error %lu)\n", utf8(dll.c_str()).c_str(),
+                     static_cast<unsigned long>(GetLastError()));
+    }
     require(loaded != nullptr, "load chengyin_tsf.dll");
     using GetClass = HRESULT(WINAPI *)(REFCLSID, REFIID, void **);
     auto getClass = procedureAddress<GetClass>(loaded, "DllGetClassObject");
@@ -279,7 +285,9 @@ int wmain(int argc, wchar_t **argv) try {
             _pclose(pipe);
         }
     }
-    const std::filesystem::path dll = dllSetting;
+    std::error_code pathCode;
+    std::filesystem::path dll = std::filesystem::absolute(dllSetting, pathCode);
+    if (pathCode) { dll = dllSetting; }
     const auto home = isolatedHome();
     require(!home.empty(), "a private profile directory");
     std::filesystem::create_directories(home);
