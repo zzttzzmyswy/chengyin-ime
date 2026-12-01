@@ -115,6 +115,66 @@ def main() -> None:
     if preexisting:
         print(f"note: {profile} already exists; this run will not modify or remove it", flush=True)
 
+# The TIP has to be the signed-in user's current input method, not merely registered: real keys go
+# through the system input path, so the language list is what decides whether the service sees them.
+# `scripts/test_windows_installed_host.py` -- the step in the same job that really commits 微信 --
+# does exactly this, and this is the same code adapted to put the list back afterwards.
+LANGUAGE_SETUP = r"""
+$ErrorActionPreference = 'Stop'
+$original = Get-WinUserLanguageList
+$override = Get-WinDefaultInputMethodOverride
+$tip = '0804:{65C32A54-219A-4F0A-B44C-B963D7BA532F}{E4F616AA-8696-4378-9B9E-7498786A2940}'
+$requested = Get-WinUserLanguageList
+$chinese = $requested | Where-Object { $_.LanguageTag -in 'zh-CN','zh-Hans-CN' } | Select-Object -First 1
+if (-not $chinese) {
+    $chinese = (New-WinUserLanguageList 'zh-CN')[0]
+    $requested.Add($chinese)
+}
+if ($chinese.InputMethodTips -notcontains $tip) { $chinese.InputMethodTips.Add($tip) }
+Set-WinUserLanguageList $requested -Force
+Set-WinDefaultInputMethodOverride -InputTip $tip
+foreach ($item in (Get-WinUserLanguageList)) { Write-Host ($item.LanguageTag + ' ' + ($item.InputMethodTips -join ', ')) }
+"""
+
+LANGUAGE_RESTORE = r"""
+$ErrorActionPreference = 'Stop'
+Set-WinUserLanguageList $env:CHENGYIN_ORIGINAL_LANGUAGES -Force 2>$null
+"""
+
+
+def set_language_list(script: str, env: dict[str, str] | None = None) -> None:
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                   check=True, timeout=120, env={**os.environ, **(env or {})})
+
+
+def restore_language_list(original_json: str) -> None:
+    script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "$items = $env:CHENGYIN_ORIGINAL_LANGUAGES | ConvertFrom-Json\n"
+        "$list = New-Object System.Collections.ArrayList\n"
+        "foreach ($item in $items) { [void]$list.Add($item) }\n"
+        "Set-WinUserLanguageList -LanguageList $list -Force\n"
+    )
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                   timeout=120, env={**os.environ, "CHENGYIN_ORIGINAL_LANGUAGES": original_json},
+                   check=False)
+
+
+def snapshot_language_list() -> str:
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         "(Get-WinUserLanguageList) | ConvertTo-Json -Compress -Depth 5"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120)
+    return result.stdout.decode(errors="replace").strip()
+
+
+    original_languages = snapshot_language_list()
+    try:
+        set_language_list(LANGUAGE_SETUP)
+    except Exception as error:  # noqa: BLE001 - a runner may refuse; the transcript will say so
+        print(f"note: the input language list could not be set ({error}); real keys may not reach "
+              f"the service on this runner", flush=True)
+
     with tempfile.TemporaryDirectory() as temporary:
         work = Path(temporary)
         server_pem, server_key, thumbprint = make_certificate(work)
@@ -217,6 +277,7 @@ def main() -> None:
         finally:
             server.terminate()
             server.wait(timeout=10)
+            restore_language_list(original_languages)
     # State only what the transcript above shows: the real DLL drove its own learning transaction
     # and its own sync host reached the isolated server. Whether a key reached the service is
     # reported per step, and the two-platform convergence belongs to the `native-cross-system`

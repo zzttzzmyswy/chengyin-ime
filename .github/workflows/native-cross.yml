@@ -90,7 +90,7 @@ jobs:
           --platforms-dir build/windows-msvc/Release
           --peer-envelope cross/envelope.bin
           --artifacts cross/windows
-      - name: Publish this side's envelope and counts
+      - name: Publish this side's envelope, profile and counts
         uses: actions/upload-artifact@v4
         with:
           name: windows-stage
