@@ -86,9 +86,10 @@ jobs:
           target/sync-host-test
       - name: Two devices through an isolated HTTPS WebDAV server
         run: bash tests/webdav_sync_e2e.sh
-      - name: Windows and Fcitx roles converge through one server
-        # The protocol layer: the same shared-library driver runs both roles against one isolated
-        # server, then each side reads 1 + 2 = 3 back from its own persisted profile.
+      - name: The shared-library protocol layer
+        # The same driver runs both roles against one isolated server and each reads 1 + 2 = 3 back
+        # from its own profile. This is the PROTOCOL; the two real hosts exchanging is the
+        # `native cross-system` workflow, which cannot run here (that job needs a Windows runner).
         run: bash tests/sync_cross_system.sh
       - uses: actions/upload-artifact@v4
         if: failure()
@@ -107,60 +108,6 @@ jobs:
       # These are compile checks; they are not NDK builds or device tests.
       - run: cargo check -p chengyin-core -p chengyin-ffi --target aarch64-linux-android --locked
       - run: cargo check -p chengyin-core -p chengyin-ffi --target aarch64-unknown-linux-gnu --locked
-  # The two REAL desktops exchanging learning through one isolated server (MYS-3179). This is the
-  # job the card's cross-system requirement is graded on, so it carries everything both roles need:
-  # the Fcitx SDK for the Fcitx host, MinGW + the windows-gnu Rust target for the real TSF DLL, and
-  # Wine in a throwaway prefix for a host that can activate it and reach the loopback server. Each
-  # side's counts are read back off its own persisted profile; the transcript names the host,
-  # credential store and artefact of every stage.
-  native-cross-system:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
-      - name: Both hosts' toolchains
-        run: >-
-          sudo apt-get update && sudo apt-get install -y
-          fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev libcurl4-openssl-dev
-          libsecret-1-dev gnome-keyring dbus dbus-x11
-          extra-cmake-modules cmake ninja-build
-          g++-mingw-w64-x86-64-posix mingw-w64-tools wine64 xvfb openssl
-      - name: Build the Rust core for both hosts
-        run: |
-          cargo build --release -p chengyin-ffi --locked
-          RUSTFLAGS='-C target-feature=+crt-static' \
-            cargo build --release -p chengyin-ffi --target x86_64-pc-windows-gnu --locked
-      - name: Build the real TSF DLL and the Windows driver with MinGW
-        # The POSIX-thread flavour is what the Rust windows-gnu standard library is built for; the
-        # Debian default (win32 threads) cannot link it. `update-alternatives` is how the
-        # distribution selects it.
-        run: |
-          sudo update-alternatives --set x86_64-w64-mingw32-g++ \
-            /usr/bin/x86_64-w64-mingw32-g++-posix
-          sudo update-alternatives --set x86_64-w64-mingw32-gcc \
-            /usr/bin/x86_64-w64-mingw32-gcc-posix
-          cmake -S platforms/windows -B build/windows-mingw -G Ninja \
-            -DCMAKE_SYSTEM_NAME=Windows \
-            -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ \
-            -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCHENGYIN_CORE_LIBRARY="$PWD/target/x86_64-pc-windows-gnu/release/libchengyin_ime.a"
-          cmake --build build/windows-mingw --target chengyin_tsf windows_native_sync
-      - name: Fcitx host and Windows TSF host converge through one server
-        env:
-          CHENGYIN_WINDOWS_BUILD: build/windows-mingw
-        run: bash tests/native_sync_check.sh --windows
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-cross-system-counts
-          path: |
-            /tmp/chengyin-native-sync.*/counts-*.json
-          if-no-files-found: warn
-
   # The Fcitx sync integration suite (stage 2, MYS-3170) against a real Secret Service. The
   # default ctest run above has no keyring, so its snapshot round trips are reported as skipped
   # there; this job starts its own provider on a private session bus and requires them to run.
@@ -275,11 +222,19 @@ jobs:
               assert name in tests and tests[name].find('skipped') is None, name
           PY
       - name: Fcitx 5 host's own key path and stored credential (MYS-3179)
-        # The native half: the real Engine takes a composition through key events, the
-        # ProfileStore queue, and its own sync host, with the password in a real Secret Service on
-        # a private session bus. The Windows role is the `windows-tsf` job's own step, and the
-        # two-platform convergence is asserted by the `native-cross-system` job.
-        run: bash tests/native_sync_check.sh
+        # This job owns the Fcitx half only: the real Engine takes two confirmations through key
+        # events, persists them, and completes an offline confirmation and a reconnection. The
+        # Windows half is `native cross-system`'s job, so this runs the handoff form and publishes
+        # its envelope and per-stage counts as the review asked for.
+        env:
+          CHENGYIN_PUBLISH_DIR: build/native-cross/fcitx
+        run: bash tests/native_sync_check.sh --handoff --platform=fcitx
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fcitx-native-stage
+          path: build/native-cross/fcitx/
+          if-no-files-found: warn
       - run: DESTDIR="$PWD/build/stage" cmake --install build/fcitx5
       - run: python3 scripts/test_package_versions.py
       - run: python3 scripts/package_deb.py

@@ -174,6 +174,9 @@ done
 INSIDE
 
 export work fcitx_driver
+# Every counts artefact records the commit it came from, so a set of files says what produced it.
+: "${CHENGYIN_BUILD_COMMIT:=$(git rev-parse HEAD 2>/dev/null || true)}"
+export CHENGYIN_BUILD_COMMIT
 failures=0
 run_fcitx() {
     local step
@@ -302,18 +305,20 @@ if [[ "$with_windows" == 1 && "$windows_skipped" == 0 ]]; then
 fi
 
 echo "== persisted profiles as each side reported them"
-# The artefact set is part of the evidence: a stage whose counts are missing did not report, and a
+# The artefact set is part of the evidence: a stage that reported no numbers did not report, and a
 # missing one fails the run instead of being quietly absent from the transcript.
+present=0
 for file in "$work"/counts-*.json; do
-    if [[ ! -f "$file" ]]; then
-        echo "FAIL: no counts artefact was produced" >&2
-        failures=$((failures + 1))
-        continue
-    fi
+    [[ -f "$file" ]] || continue
+    present=$((present + 1))
     echo "--- $(basename "$file")"
     sed 's/^/    /' "$file"
 done
-if ! ls "$work"/counts-fcitx-verify.json >/dev/null 2>&1; then
+if [[ "$present" == 0 ]]; then
+    echo "FAIL: no stage produced a counts artefact" >&2
+    failures=$((failures + 1))
+fi
+if [[ ! -f "$work/counts-fcitx-verify.json" ]]; then
     echo "FAIL: the Fcitx verify stage produced no counts artefact" >&2
     failures=$((failures + 1))
 fi
