@@ -7,6 +7,8 @@ internal object Native {
     external fun session(dictionary: Long): Long
     external fun freeSession(handle: Long)
     external fun key(handle: Long, code: Int): Int
+    external fun page(handle: Long): Int
+    external fun hasNext(handle: Long): Boolean
     external fun count(handle: Long): Int
     external fun text(handle: Long, field: Int, index: Int): ByteArray?
     fun string(handle: Long, field: Int, index: Int = 0) =

@@ -29,7 +29,14 @@ jobs:
       - name: Build both ABIs and run unit tests
         run: ./gradlew assembleDebug testDebugUnitTest assembleDebugAndroidTest
       - name: Verify APK contents
-        run: python3 verify-apk.py build/outputs/apk/debug/*.apk
+        run: |
+          mkdir -p build/evidence
+          python3 verify-apk.py build/outputs/apk/debug/*.apk > build/evidence/apk.txt
+          cat build/evidence/apk.txt
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging build/outputs/apk/debug/*.apk > build/evidence/badging.txt
+          version=$(python3 ../../scripts/version.py --print tag)
+          grep -F "versionName='$version'" build/evidence/badging.txt
+          echo "$GITHUB_SHA" > build/evidence/commit.txt
       - uses: actions/upload-artifact@v4
         with:
           name: chengyin-android-debug

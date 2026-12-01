@@ -1,5 +1,11 @@
 # 项目状态
 
+## Android 日常键盘（preview45）
+
+开发包支持候选翻页、页内选词、中英文与符号切换、数字键盘和编辑器动作。
+切换模式或编辑框会丢弃未确认拼音，已写入的正文保留。API 26 隔离验收覆盖独立编辑器进程。
+持久学习、WebDAV 和 Pixel 5 / API 36 真机验收仍待后续阶段。
+
 ## Android 首个开发 APK（preview44）
 
 Android 端通过 Kotlin InputMethodService 和 JNI 调用共享 Rust 解码器。开发包内置完整 r5 词库，支持全拼、点选候选、删除与取消，编辑框分别持有独立会话。构建和 API 26 模拟器验收入口见 [Android 说明](../platforms/android/README.md)。Pixel 5 / API 36、持久学习和 WebDAV 互通留待后续验收。

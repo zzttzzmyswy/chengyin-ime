@@ -49,3 +49,12 @@ JNIEXPORT jbyteArray JNICALL METHOD(text)(JNIEnv *env, jobject self, jlong handl
     if (result) (*env)->SetByteArrayRegion(env, result, 0, size - 1, (const jbyte *)buf);
     return result;
 }
+
+JNIEXPORT jint JNICALL METHOD(page)(JNIEnv *env, jobject self, jlong handle) {
+    (void)env; (void)self;
+    return chengyin_session_page(SESSION);
+}
+JNIEXPORT jboolean JNICALL METHOD(hasNext)(JNIEnv *env, jobject self, jlong handle) {
+    (void)env; (void)self;
+    return chengyin_session_has_next_page(SESSION) > 0;
+}
