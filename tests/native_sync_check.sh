@@ -16,9 +16,10 @@
 #
 #   bash tests/native_sync_check.sh [--windows]
 #
-# `--windows` adds the Windows TSF role. It needs a Windows host: a GitHub Windows runner, or a
-# Wine prefix with the MinGW build. Without it, the Fcitx half still runs and the Windows role is
-# reported as not exercised rather than silently skipped.
+# `--windows` adds the Windows TSF role. It needs a Windows host -- a Wine prefix with the MinGW
+# build, named by CHENGYIN_WINDOWS_BUILD -- and reports 77 when there is none. Without `--windows`,
+# or without a build, the Fcitx half still runs and the transcript says the Windows role was not
+# exercised, so no report of this check can imply a two-platform convergence it did not observe.
 #
 # Everything is private: a throwaway XDG tree, a private session bus and keyring, an isolated
 # Windows profile directory, a loopback HTTPS server with a throwaway certificate, and synthetic
@@ -41,6 +42,17 @@ for tool in python3 openssl cargo cmake; do
         exit 77
     fi
 done
+
+# Both roles need a POSIX shell to be driven from: the Fcitx role runs the engine directly, and the
+# Windows role is started through `tests/native_windows_sync.sh`. On Windows itself only that second
+# script is useful, and it is invoked by CI on its own (`tests/native_windows_ci.py`).
+case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+        echo "SKIP: this driver runs the two platforms from one POSIX host; on Windows use" >&2
+        echo "      tests/native_windows_ci.py (the windows-tsf CI job does)" >&2
+        exit 77
+        ;;
+esac
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/chengyin-native-sync.XXXXXX")
 server_pid=""
@@ -141,8 +153,21 @@ run_fcitx() {
         dbus-run-session -- bash "$work/fcitx-role.sh" "$step" || failures=$((failures + 1))
     done
 }
+# The Windows role reports 77 when this machine has no Windows build to run. That is the same
+# "this runner cannot host that half" answer the Fcitx and WebDAV scripts give: it is recorded in
+# the transcript and stops the Windows stages, but it is not a failure of the code under test.
+windows_skipped=0
+windows_status() {
+    local status=0
+    "$@" || status=$?
+    case "$status" in
+        0) return 0 ;;
+        77) windows_skipped=1; echo "note: the Windows role was not exercised on this machine" >&2; return 1 ;;
+        *) failures=$((failures + 1)); return 1 ;;
+    esac
+}
 run_windows() {
-    bash tests/native_windows_sync.sh "$work" "$@" || failures=$((failures + 1))
+    windows_status bash tests/native_windows_sync.sh "$work" "$@" || return 0
 }
 
 # Both sides meet while their profiles are empty, before either has learned anything. That is the
@@ -153,27 +178,38 @@ echo "== Fcitx role: first meeting while the profile is empty"
 run_fcitx introduce
 if [[ "$with_windows" == 1 ]]; then
     echo "== Windows role: first meeting while the profile is empty"
-    run_windows introduce
+    windows_status bash tests/native_windows_sync.sh "$work" introduce || true
+    if [[ "$windows_skipped" == 1 ]]; then
+        echo "note: the two-platform convergence is not asserted on this machine" >&2
+    fi
 fi
 
 echo "== Fcitx role: two confirmations through its own key path, then exchange"
 run_fcitx learn exchange exchange
 
 if [[ "$with_windows" == 1 ]]; then
-    echo "== Windows role: one confirmation through the TSF service, then exchange"
-    run_windows learn exchange exchange
+    if [[ "$windows_skipped" == 0 ]]; then
+        echo "== Windows role: one confirmation through the TSF service, then exchange"
+        run_windows learn exchange exchange
+    fi
 fi
 
 # Two more stages the card asks for, both on the host that can run them without a display: an
 # unreachable server (the confirmation still lands, the upload stays owed), and a restart (the
 # rows are still on disk and the installation identity is the same one).
+# The `offline` stage is given an address nothing listens on, so "unreachable" is a property of the
+# run rather than of the fixture's luck.
+export CHENGYIN_OFFLINE_SERVER="https://127.0.0.1:9"
 echo "== Fcitx role: an offline confirmation, then a restart"
 run_fcitx offline reload
 
-# Each side reads its own persisted profile last, once both have exchanged.
+# Each side reads its own persisted profile last, once both have exchanged. The Fcitx side is told
+# whether the other platform was actually driven, so its `verify` asserts convergence only when a
+# convergence was possible.
+export CHENGYIN_PEER_EXERCISED=$([[ "$with_windows" == 1 && "$windows_skipped" == 0 ]] && echo 1 || echo 0)
 echo "== Fcitx role: verify its own persisted profile"
 run_fcitx verify
-if [[ "$with_windows" == 1 ]]; then
+if [[ "$with_windows" == 1 && "$windows_skipped" == 0 ]]; then
     echo "== Windows role: verify its own persisted profile"
     run_windows verify
 fi
@@ -189,4 +225,9 @@ if [[ "$failures" != 0 ]]; then
     echo "FAIL: $failures phase(s) reported a failure" >&2
     exit 1
 fi
-echo "PASS: both hosts learned through their own entry points and converged through one server"
+if [[ "$with_windows" == 1 && "$windows_skipped" == 0 ]]; then
+    echo "PASS: both hosts learned through their own entry points and converged through one server"
+else
+    echo "PASS: the Fcitx host learned through its own key path and its own stored credential"
+    echo "note: the Windows role was not exercised here, so no two-platform convergence is claimed"
+fi
