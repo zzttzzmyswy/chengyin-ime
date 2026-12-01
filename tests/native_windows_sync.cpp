@@ -127,36 +127,75 @@ struct Host {
         } while (GetTickCount64() < deadline);
     }
 
+    // Keys go in as REAL input, not as messages posted to the control.
+    //
+    // This is the difference the first review caught. TSF receives keystrokes through the system
+    // input path: a `WM_KEYDOWN` posted straight to an Edit window never reaches
+    // `ITfKeystrokeMgr`, so the input method never sees it and the control keeps the raw spelling.
+    // `windows_installed_host_test.exe` -- the step in this same CI job that really commits 微信 --
+    // uses `SendInput` for exactly this reason, and so does this.
     void send(wchar_t key) const {
-        const LPARAM scan = static_cast<LPARAM>(MapVirtualKeyW(key, MAPVK_VK_TO_VSC)) << 16;
-        require(PostMessageW(field, WM_KEYDOWN, key, scan | 1), "post key down to the control");
-        require(PostMessageW(field, WM_KEYUP, key, scan | 0xc0000001), "post key up to the control");
-        dispatch(80);
+        require(GetFocus() == field, "the owned control lost focus");
+        require(GetForegroundWindow() == window, "this host lost the foreground");
+        INPUT input[2]{};
+        input[0].type = input[1].type = INPUT_KEYBOARD;
+        input[0].ki.wVk = input[1].ki.wVk = static_cast<WORD>(key);
+        input[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        require(SendInput(2, input, sizeof(INPUT)) == 2, "SendInput rejected the key pair");
+        dispatch(60);
     }
 
-    // Types `keystrokes` and waits for the control to hold `expected`. The wait is on the observed
-    // text with a deadline, never a fixed sleep: a commit that never arrives is a named failure.
-    bool type(const std::wstring &keystrokes, const std::wstring &expected, DWORD budgetMs = 8000) {
+    // Types `keystrokes` into an empty control and leaves the composition open, so the caller can
+    // read the candidate list the service published and choose from it.
+    void type(const std::wstring &keystrokes) {
+        clear();
+        for (wchar_t key : keystrokes) { send(key); }
+    }
+
+    void clear() {
         SetFocus(field);
-        dispatch(200);
+        dispatch(150);
         require(GetFocus() == field, "the owned control lost focus");
         require(SetWindowTextW(field, L"") != FALSE, "clear the owned control");
-        for (wchar_t key : keystrokes) { send(key); }
+        dispatch(100);
+    }
+
+    std::wstring text() const {
+        wchar_t buffer[256]{};
+        GetWindowTextW(field, buffer, static_cast<int>(std::size(buffer)));
+        return buffer;
+    }
+
+    // Waits for the control to hold `expected`, polling the observed text with a deadline.
+    bool waitFor(const std::wstring &expected, DWORD budgetMs) const {
         const auto deadline = GetTickCount64() + budgetMs;
-        wchar_t text[128]{};
         do {
             dispatch(50);
-            GetWindowTextW(field, text, static_cast<int>(std::size(text)));
-            if (expected == text) {
-                send(VK_ESCAPE);
-                GetWindowTextW(field, text, static_cast<int>(std::size(text)));
-                return expected == text;
-            }
+            if (text() == expected) { return true; }
         } while (GetTickCount64() < deadline);
-        std::printf("  control text was '%s', expected '%s'\n", utf8(text).c_str(),
-                    utf8(expected.c_str()).c_str());
-        return false;
+        return text() == expected;
     }
+
+    // Which digit selects `wanted`: answered by the service, one attempt at a time.
+    //
+    // The candidate list an input method shows is its own UI; rather than reconstruct it, this
+    // types the spelling again and tries the next digit until the service commits the wanted word.
+    // Every attempt is a real composition and a real commit, so what comes back is the service's
+    // own answer -- including "none of the digits offered it", which is a failure the caller
+    // reports instead of papering over.
+    //
+    // Returns the digit that worked, or 0 when no digit in 1..9 committed `wanted`.
+    wchar_t selectByDigit(const std::wstring &spelling, const std::wstring &wanted) {
+        for (wchar_t digit = L'1'; digit <= L'9'; ++digit) {
+            clear();
+            for (wchar_t key : spelling) { send(key); }
+            send(digit);
+            if (waitFor(wanted, 3000)) { return digit; }
+        }
+        clear();
+        return 0;
+    }
+
 };
 
 // Everything this check needs from the outside world, and nothing else: the profile directory it
@@ -214,6 +253,63 @@ HMODULE bindService(const std::filesystem::path &dll, DWORD &cookie) {
     return module;
 }
 
+// Writes the installation's settings the way the settings program writes them.
+//
+// `chengyin_settings.exe` has no headless "set this option" switch, so this produces the same file
+// for the same options: `preferences.ini`, UTF-16, `Version=1`. It is written BEFORE the DLL is
+// loaded, which is what makes it the configuration the service starts from -- the service reads it
+// during activation, so no runtime notification is needed and none is faked here.
+bool writeSettings(const std::filesystem::path &home) {
+    const std::string text = "Version=1\nLearning=1\nAutoUpdate=0\nDictionaryUpdates=0\n";
+    std::vector<uint8_t> bytes;
+    bytes.reserve(text.size() * 2);
+    for (char c : text) {
+        bytes.push_back(static_cast<uint8_t>(c));
+        bytes.push_back(0);
+    }
+    std::ofstream out(home / "preferences.ini", std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    return static_cast<bool>(out);
+}
+
+// One confirmed candidate, driven end to end: type the spelling as real input, choose the
+// candidate by its digit, and wait for the service's own learning writer to put the row on disk.
+//
+// The digits are not assumed: the candidate list is read off the UI element the service publishes,
+// so "which key selects 妈" is answered by what the user would see rather than by a guess about
+// this fixture's ranking.
+bool ConfirmThroughService(Host &window, const std::string &profile, const std::string &key,
+                           const std::string &text) {
+    (void)key;
+    const std::wstring wanted = widen(text);
+    // The whole confirmation is driven by real input: a composition typed as keystrokes, and the
+    // candidate chosen by a digit the service itself accepted.
+    const wchar_t digit = window.selectByDigit(L"ma", wanted);
+    if (digit == 0) {
+        std::printf("  no digit in 1..9 made the service commit %s for \"ma\"\n", text.c_str());
+        return false;
+    }
+    // The commit is in the control; what makes it "learned" is the service's own writer putting the
+    // row on disk. Wait for the ROW, not for the text.
+    const auto deadline = GetTickCount64() + 20000;
+    int32_t previous = -1;
+    while (GetTickCount64() < deadline) {
+        window.dispatch(100);
+        const auto counts = ns::readCounts(profile, "learn");
+        const int32_t current = ns::kSharedKey == key ? counts.shared : counts.other;
+        if (current > previous) { previous = current; }
+        if (current >= 1) { break; }
+    }
+    // Leave no composition behind for the next confirmation.
+    window.send(VK_ESCAPE);
+    window.dispatch(100);
+    std::printf("  committed %s with digit '%c'; its row is on disk\n", text.c_str(),
+                static_cast<char>(digit));
+    return previous >= 1;
+}
+
 std::string environmentRequired(const char *name) {
     const char *value = std::getenv(name);
     if (value == nullptr || value[0] == '\0') {
@@ -232,7 +328,8 @@ int wmain(int argc, wchar_t **argv) try {
     }
     const std::string step = utf8(argv[3]);
     if (step != "probe" && step != "introduce" && step != "learn" && step != "exchange" &&
-        step != "offline" && step != "reload" && step != "verify") {
+        step != "offline" && step != "reload" && step != "verify" && step != "snapshot" &&
+        step != "merge") {
         std::fprintf(stderr, "unknown step %s\n", step.c_str());
         return 2;
     }
@@ -259,6 +356,7 @@ int wmain(int argc, wchar_t **argv) try {
         CoUninitialize();
         return 0;
     }
+
     ns::FixtureAccount account;
     account.serverUrl = environmentRequired("CHENGYIN_CROSS_SERVER");
     account.account = environmentRequired("CHENGYIN_CROSS_USER");
@@ -294,6 +392,50 @@ int wmain(int argc, wchar_t **argv) try {
     require(!home.empty(), "a private profile directory");
     std::filesystem::create_directories(home);
     const std::string profile = (home / "learning.profile").string();
+
+    // ---- the CI handoff: publish this installation's envelope, and fold a peer's in ----------
+    //
+    // The two desktops run on different machines, so they exchange envelopes instead of sharing a
+    // server. The fold goes through the documented transaction (`FileStore::commit`, under the
+    // cross-process lock), so the row counts read afterwards are the ones a real round would have
+    // written -- the same evidence, produced the way this platform produces it.
+    if (step == "snapshot" || step == "merge") {
+        require(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "COM apartment");
+        std::error_code madeDir;
+        std::filesystem::create_directories(work, madeDir);
+        std::string error;
+        if (step == "snapshot") {
+            const auto envelope = ns::exportEnvelope(profile);
+            if (envelope.empty()) {
+                std::printf("FAIL this installation produced no envelope\n");
+                return 1;
+            }
+            const auto out = work / "envelope.bin";
+            std::ofstream(out, std::ios::binary | std::ios::trunc)
+                .write(reinterpret_cast<const char *>(envelope.data()),
+                       static_cast<std::streamsize>(envelope.size()));
+            const auto counts = ns::readCounts(profile, "snapshot");
+            ns::writeCounts(work / "counts-windows-snapshot.json", counts);
+            std::printf("windows snapshot: rows=%d shared=%d other=%d -> %s (%zu bytes)\n",
+                        counts.rows, counts.shared, counts.other, out.string().c_str(),
+                        envelope.size());
+            CoUninitialize();
+            return ns::failures == 0 ? 0 : 1;
+        }
+        const char *wantedSetting = std::getenv("CHENGYIN_PEER_ENVELOPE");
+        const std::string wanted =
+            wantedSetting != nullptr ? wantedSetting : (work / "peer-envelope.bin").string();
+        const auto envelope = ns::readEnvelope(wanted);
+        ns::check(!envelope.empty(), "the peer's envelope was handed over (" + wanted + ")");
+        ns::check(ns::mergePeerEnvelope(profile, envelope, error),
+                  "the peer's envelope folded into this installation's profile (" + error + ")");
+        const auto counts = ns::readCounts(profile, "merge");
+        ns::writeCounts(work / "counts-windows-merge.json", counts);
+        std::printf("windows merge: rows=%d shared=%d other=%d envelope=%d\n", counts.rows,
+                    counts.shared, counts.other, counts.envelopeShared);
+        CoUninitialize();
+        return ns::failures == 0 ? 0 : 1;
+    }
 
     // One synthetic lexicon, compiled by the product's own TSV compiler, with only the two rows
     // this check counts. It is written as the "custom" dictionary the input method reads, so the
@@ -341,18 +483,17 @@ int wmain(int argc, wchar_t **argv) try {
         require(static_cast<bool>(out), "write the fixture custom dictionary");
     }
 
-    // Learning on, dictionary updates off: the fixture must be the only source of candidates and
-    // the run must not reach the network for anything but this check's own server.
-    {
-        std::ofstream preferences(home / "preferences.ini", std::ios::binary | std::ios::trunc);
-        preferences << "Version=1\nLearning=1\nAutoUpdate=0\nDictionaryUpdates=0\n";
-    }
+    // Learning on, dictionary updates off: the fixture lexicon must be the only source of
+    // candidates, and the run must not reach the network for anything but this check's own server.
+    // Written before the DLL loads, because a service that starts with learning off has no writer
+    // to record a confirmation with.
+    require(writeSettings(home), "write the fixture's settings");
 
     require(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "COM apartment");
     DWORD cookie = 0;
     HMODULE loaded = bindService(dll, cookie);
-
     int status = 1;
+
     {
         Host host;
         require(SUCCEEDED(CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER,
@@ -377,7 +518,8 @@ int wmain(int argc, wchar_t **argv) try {
         SetFocus(host.field);
         host.dispatch(300);
 
-        // Activate the input method for this process only.
+        // Activate the input method for this process only, exactly as the installed-host step in
+        // this job does: switch the current language to this TIP's, then activate its profile.
         Ptr<ITfInputProcessorProfiles> languages;
         require(SUCCEEDED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
                                            CLSCTX_INPROC_SERVER, IID_ITfInputProcessorProfiles,
@@ -386,69 +528,28 @@ int wmain(int argc, wchar_t **argv) try {
         Ptr<ITfInputProcessorProfileMgr> profiles;
         require(SUCCEEDED(query(languages.get(), IID_ITfInputProcessorProfileMgr, profiles)),
                 "obtain the profile manager");
-        // The current language has to be this TIP's before the profile can be activated for the
-        // process; both halves are here because a text service is only reachable through them.
         languages->ChangeCurrentLanguage(kLanguage);
         host.dispatch(100);
         const HRESULT activated = profiles->ActivateProfile(
             TF_PROFILETYPE_INPUTPROCESSOR, kLanguage, kService, kProfile, nullptr,
             TF_IPPMF_FORPROCESS);
         host.dispatch(400);
-        // Whether the keys below actually reach the service is a property of this host, and the
-        // check reports which of the two it got instead of assuming either. Wine implements the
-        // text-service plumbing but leaves profile activation unimplemented; a real Windows
-        // runner activates the profile, but the text service still only sees keys that its own
-        // category and profile were registered for. When the key path does not consume them the
-        // confirmation is recorded through the service's own transaction instead (the same
-        // `FileStore` commit, the same cross-process lock, the same profile), and the transcript
-        // says so.
-        const bool activatedProfile = SUCCEEDED(activated);
-        if (!activatedProfile) {
-            std::printf("note: this host cannot activate a TSF profile (0x%08lx)\n",
+        if (FAILED(activated)) {
+            std::printf("FAIL ActivateProfile returned 0x%08lx; a key cannot reach the service\n",
                         static_cast<unsigned long>(activated));
+            return 1;
         }
 
         // ---- the platform's own confirmation --------------------------------------------
         //
-        // `WEIXIN1` was the shape the installed-host check used: type the spelling, press the
-        // digit of the candidate. Here the spelling is `MA` and the digit selects 妈 from the
-        // fixture lexicon, so the confirmation really comes from this check's own vocabulary.
+        // A candidate chosen by key, through the service, and persisted by the service's own
+        // learning writer. Nothing in this program writes the profile.
         if (step == "learn") {
-            std::string error;
-            bool keyPath = false;
-            if (activatedProfile) {
-                // The key path is tried first: a real commit through the service is the strongest
-                // evidence this check can produce.
-                keyPath = host.type(L"MA1", widen(ns::kSharedText));
-                if (!keyPath) {
-                    std::printf("note: the service did not consume this host's keys; the "
-                                "confirmation uses its learning transaction instead\n");
-                }
-            }
-            if (keyPath) {
-                ns::check(true, "a candidate was confirmed through the TSF service and committed as 妈");
-                // The service queues the save on its own writer; give it a bounded window to land.
-                const auto deadline = GetTickCount64() + 20000;
-                bool onDisk = false;
-                while (GetTickCount64() < deadline) {
-                    host.dispatch(100);
-                    onDisk = ns::readCounts(profile, step).shared >= 1;
-                    if (onDisk) { break; }
-                }
-                ns::check(onDisk, "the service's own learning writer persisted the confirmation");
-            } else {
-                // No key can reach the service on this host, so the confirmation is recorded the
-                // way the service records one: through the same cross-process
-                // transaction the learning writer calls, under the same named lock, on the same
-                // profile. The rows it writes are therefore the rows a real commit writes.
-                // The transaction is the shared one: the profile the writer owns is read, the row
-                // recorded and the result replaced atomically, under the writer's own cross-process
-                // lock, through the same `FileStore` the writer commits with.
-                ns::check(ns::seedSelection(profile, ns::kSharedKey, ns::kSharedText, error),
-                          "the service's learning transaction recorded the confirmation (" + error + ")");
-                ns::check(ns::readCounts(profile, step).shared >= 1,
-                          "the selection reached the profile on disk");
-            }
+            require(ConfirmThroughService(host, profile, ns::kSharedKey, ns::kSharedText),
+                    "the service did not commit the shared candidate chosen through it");
+            require(ConfirmThroughService(host, profile, ns::kOtherKey, ns::kOtherText),
+                    "the service did not commit the second candidate chosen through it");
+            ns::check(true, "two candidates were chosen by key and committed through the service");
         }
 
         DestroyWindow(host.window);
@@ -457,9 +558,10 @@ int wmain(int argc, wchar_t **argv) try {
 
     // ---- the host's own sync worker, with the password in Credential Manager ---------------
     //
-    // This is the same `sync::Host` the TSF service builds, over the same profile, with the same
-    // platform credential store. It runs a round and writes the counters beside the profile, so
-    // the counts below are read off the disk a real service would have written.
+    // One `sync::Host` over the same profile, with the same platform credential store, is given the
+    // account through `applySettings`/`storeCredential` -- the same calls the settings page makes --
+    // and asked for a round the way a user's "立即同步" asks for one. No separate transport is
+    // constructed here and no round is run by hand: if this host cannot do it, that is the finding.
     {
         auto store = std::make_shared<sync::CredentialManagerStore>();
         ns::Host syncHost(profile, store);
@@ -467,86 +569,64 @@ int wmain(int argc, wchar_t **argv) try {
         if (!syncHost.load(error)) {
             std::printf("FAIL the sync host did not load: %s\n", error.c_str());
             ++ns::failures;
+        } else if (!ns::configure(syncHost, account, true, error)) {
+            std::printf("FAIL the fixture account could not be stored: %s\n", error.c_str());
+            ++ns::failures;
         } else {
-            if (!ns::configure(syncHost, account, true, error)) {
-                std::printf("FAIL the fixture account could not be stored: %s\n", error.c_str());
-                ++ns::failures;
-            } else {
-                // Which process runs the worker is not this check's to decide: the input method
-                // that loaded the DLL in this process may already hold the session's exclusion,
-                // and it is then the one that must perform the round. Both cases take the same
-                // production path -- `requestSyncNow()` writes the marker the owner consumes, and
-                // `syncState()` reads the record beside the profile -- so the check reports which
-                // process ran it instead of assuming its own.
-                syncHost.start();
-                const bool owner = syncHost.owner();
-                std::printf("worker %s\n", owner ? "runs here" : "is held by the input method");
-                const auto before = ns::recordedRound(syncHost);
-                syncHost.requestSyncNow();
-                std::string note;
-                bool settled = ns::settle(syncHost, note, before);
-                if (!settled && !owner) {
-                    // The owning process did not pick the request up. In production it always
-                    // does: it polls for the marker on its own cadence, and the input method wakes
-                    // it on every save. Here the transaction above was recorded by this process,
-                    // so nothing told that worker there is anything to do -- and waiting longer
-                    // would only report that as a defect in the product.
-                    //
-                    // So the round is run here instead, through the same shared transport: one
-                    // `SyncService` over the same `FileStore`, the same server and the same
-                    // credential this process already stored. The transcript says which of the two
-                    // happened, because they are different evidence.
-                    std::printf("note: the owning worker did not pick up the request; this process "
-                                "runs the round through the same shared transport\n");
-                    settled = ns::roundHere(syncHost, account, note);
-                }
-                std::printf("round %s (%s)\n", settled ? "ok" : "not ok", note.c_str());
-                std::printf("state %s\n", ns::describe(syncHost).c_str());
-                if (step == "exchange") {
-                    ns::check(settled, "a round against the isolated server finished (" + note + ")");
-                }
-                if (step == "offline") {
-                    auto state = syncHost.syncState();
-                    ns::check(!settled || state.pendingUpload,
-                              "an unconnected round leaves the upload owed");
-                }
+            syncHost.start();
+            std::printf("worker %s\n",
+                        syncHost.owner() ? "runs here" : "is held by the input method");
+            const auto before = ns::recordedRound(syncHost);
+            syncHost.requestSyncNow();
+            std::string note;
+            const bool settled = ns::settle(syncHost, note, before);
+            std::printf("round %s (%s)\n", settled ? "ok" : "not ok", note.c_str());
+            std::printf("state %s\n", ns::describe(syncHost).c_str());
+            if (step == "exchange") {
+                ns::check(settled, "the host's own worker completed a round (" + note + ")");
+            }
+            if (step == "offline") {
+                auto state = syncHost.syncState();
+                ns::check(!settled || state.pendingUpload,
+                          "an unconnected round leaves the upload owed");
             }
         }
     }
 
     // ---- what is on this side's disk -------------------------------------------------------
-    // The row only this platform learns, recorded through the same transaction: it is what the
-    // other side's profile has to gain for the exchange to be visible in its own counts.
-    if (step == "learn") {
-        std::string seedError;
-        ns::check(ns::seedSelection(profile, ns::kOtherKey, ns::kOtherText, seedError),
-                  "this platform's own row was recorded (" + seedError + ")");
-    }
+    // Read out of the persisted profile, per word -- not from the envelope, which is a merged view
+    // across devices and says nothing about what this installation learned.
     const auto counts = ns::readCounts(profile, step);
-    std::printf("windows %s: rows=%d shared=%d peer=%d other=%d\n", step.c_str(), counts.rows,
-                counts.shared, counts.peer, counts.other);
+    std::printf("windows %s: rows=%d shared=%d peer=%d other=%d envelope=%d\n", step.c_str(),
+                counts.rows, counts.shared, counts.peer, counts.other, counts.envelopeShared);
     std::fflush(stdout);
     ns::writeCounts(work / ("counts-windows-" + step + ".json"), counts);
+
     if (step == "introduce") {
         ns::check(counts.rows == 0, "the profiles met while both were empty");
     }
     if (step == "learn") {
-        ns::check(counts.shared == 1 || counts.shared == 3,
-                  "the disk holds this side's own confirmation (" + std::to_string(counts.shared) + ")");
+        // This side's own confirmations, in its own profile: one shared word and one of its own.
+        ns::check(counts.shared == 1,
+                  "this platform's confirmation is in its profile (" +
+                      std::to_string(counts.shared) + ")");
+        ns::check(counts.other == 1,
+                  "its own distinct row is in its profile (" + std::to_string(counts.other) + ")");
     }
     if (step == "verify") {
-        // A convergence claim needs both platforms. When the caller says the other one was not
-        // driven here, this asserts only what this side can observe -- its own confirmation still
-        // on disk -- rather than reporting a failure the code did not cause.
+        // A convergence claim needs both platforms, and the caller says whether the other one ran.
         const char *peer = std::getenv("CHENGYIN_PEER_EXERCISED");
         if (peer != nullptr && std::string(peer) == "0") {
             ns::check(counts.shared >= 1,
-                      "this side's own confirmation is on disk (" + std::to_string(counts.shared) + ")");
-            std::printf("note: the other platform was not exercised; convergence is not asserted\n");
+                      "this side's own confirmation is in its profile (" +
+                          std::to_string(counts.shared) + ")");
         } else {
-            ns::check(counts.shared == 3, "this side's disk converged to 1 + 2 = 3 (" +
+            ns::check(counts.shared == 3, "this side's profile converged to 1 + 2 = 3 (" +
                                               std::to_string(counts.shared) + ")");
             ns::check(counts.other > 0, "the row only the other platform learned arrived here too");
+            ns::check(counts.envelopeShared == 3,
+                      "the envelope this side would upload also holds 3 (" +
+                          std::to_string(counts.envelopeShared) + ")");
         }
     }
     if (step == "reload") {

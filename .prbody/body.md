@@ -38,10 +38,13 @@
 | 命令 | 结果 |
 | --- | --- |
 | `CARGO_PROFILE_TEST_OPT_LEVEL=3 bash scripts/check.sh` | **rc=0**（C ABI 187 项 0 失败、宿主层 547 项、transport e2e 281 项；`sync_cross_system.sh` 与 `sync_loopback.sh` 均 PASS） |
-| `bash tests/native_sync_check.sh --windows` | **PASS**，两端 1+2=3，各自带对方独有的行；offline / reload 通过 |
+| `bash tests/native_sync_check.sh --windows`（本机 Wine 11） | **PASS**：两端各自读盘 **shared=3**，且各带对方独有的行；offline / reload 通过 |
+| PR CI（`3ce56be`，[run 46574481903](https://github.com/zzttzzmyswy/chengyin-ime/actions/runs/46574481903)） | **10/10 pass**：`windows-tsf`、`native-cross-system`、`fcitx5`、`fcitx5-sync-credentials`、`webdav-transport`、`arch-package`、`rust`(ubuntu/windows)、`msrv`、`portable-core` |
 | `ctest --test-dir <fcitx> -E '^fcitx5-e2e$'` | **13/13** |
 | `bash scripts/test_fcitx_sync_credentials.sh` | **109 项**，私有会话总线 + 真实 gnome-keyring |
 | `cargo fmt --all -- --check` / `cargo clippy -D warnings` | 通过 |
+
+`native-cross-system` 作业里两端各自的磁盘计数（同一次 CI）：Fcitx `shared=3`、`other=1`；Windows `shared=3`、`other=1`。
 
 ## 与设计的偏差
 

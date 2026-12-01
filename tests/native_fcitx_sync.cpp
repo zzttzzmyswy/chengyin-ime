@@ -232,19 +232,81 @@ int main(int argc, char **argv) {
     }
     const std::string step = argv[3];
     if (step != "introduce" && step != "learn" && step != "exchange" && step != "offline" &&
-        step != "reload" && step != "verify") {
+        step != "reconnect" && step != "reload" && step != "verify" && step != "snapshot" &&
+        step != "merge") {
         std::fprintf(stderr, "unknown step %s\n", step.c_str());
         return 2;
     }
     ns::FixtureAccount account;
-    account.serverUrl = environmentRequired("CHENGYIN_CROSS_SERVER");
-    // The `offline` stage points at a port nothing listens on, so its round really cannot reach a
-    // server. Every other stage uses the fixture the runner started.
+    // The handoff stages read and write the profile only; they never talk to a server, so they do
+    // not demand an endpoint.
+    const bool localOnly = step == "snapshot" || step == "merge";
+    if (!localOnly) {
+        account.serverUrl = environmentRequired("CHENGYIN_CROSS_SERVER");
+        account.account = environmentRequired("CHENGYIN_CROSS_USER");
+        account.secret = environmentRequired("CHENGYIN_CROSS_SECRET");
+    }
+    // `offline` points at a port nothing listens on, so its round really cannot reach a server;
+    // `reconnect` points back at the running fixture, with the same directory and account, which is
+    // what makes it a reconnection rather than a different relationship. Every other stage uses the
+    // fixture the runner started.
     if (step == "offline") {
         if (const char *offline = std::getenv("CHENGYIN_OFFLINE_SERVER")) { account.serverUrl = offline; }
     }
-    account.account = environmentRequired("CHENGYIN_CROSS_USER");
-    account.secret = environmentRequired("CHENGYIN_CROSS_SECRET");
+    if (step == "reconnect") {
+        if (const char *server = std::getenv("CHENGYIN_CROSS_SERVER")) { account.serverUrl = server; }
+    }
+    // ---- the CI handoff: publish this installation's envelope, and fold a peer's in ----------
+    //
+    // Two desktops that cannot share one server in one job exchange envelopes instead. Both
+    // directions go through the documented transaction, so what the other side reads afterwards is
+    // the merge a real round would have produced -- not a number this program chose.
+    if (step == "snapshot" || step == "merge") {
+        const std::filesystem::path work(argv[1]);
+        // The stage's output directory may not exist yet: creating it here is what keeps a failed
+        // write from looking like a stage that had nothing to say.
+        std::filesystem::create_directories(work);
+        // The path the ENGINE writes, resolved the same way it resolves it. `CHENGYIN_PROFILE`
+        // only overrides it for a caller that knows better; the default has to be the engine's own
+        // location or these stages would read and merge a file nothing learned into.
+        const std::string profile =
+            std::getenv("CHENGYIN_PROFILE") != nullptr
+                ? std::getenv("CHENGYIN_PROFILE")
+                : (std::filesystem::path(std::getenv("XDG_DATA_HOME") != nullptr
+                                             ? std::getenv("XDG_DATA_HOME")
+                                             : "") /
+                   "fcitx5/chengyin/profile.bin")
+                      .string();
+        std::string error;
+        if (step == "snapshot") {
+            const auto envelope = ns::exportEnvelope(profile);
+            if (envelope.empty()) {
+                std::printf("FAIL this installation produced no envelope\n");
+                return 1;
+            }
+            const auto out = work / "envelope.bin";
+            std::ofstream(out, std::ios::binary | std::ios::trunc)
+                .write(reinterpret_cast<const char *>(envelope.data()),
+                       static_cast<std::streamsize>(envelope.size()));
+            const auto counts = ns::readCounts(profile, "snapshot");
+            ns::writeCounts(work / "counts-fcitx-snapshot.json", counts);
+            std::printf("fcitx snapshot: rows=%d shared=%d other=%d -> %s (%zu bytes)\n", counts.rows,
+                        counts.shared, counts.other, out.string().c_str(), envelope.size());
+            return ns::failures == 0 ? 0 : 1;
+        }
+        const std::string wanted =
+            std::getenv("CHENGYIN_PEER_ENVELOPE") != nullptr ? std::getenv("CHENGYIN_PEER_ENVELOPE")
+                                                             : (work / "peer-envelope.bin").string();
+        const auto envelope = ns::readEnvelope(wanted);
+        ns::check(!envelope.empty(), "the peer's envelope was handed over (" + wanted + ")");
+        ns::check(ns::mergePeerEnvelope(profile, envelope, error),
+                  "the peer's envelope folded into this installation's profile (" + error + ")");
+        const auto counts = ns::readCounts(profile, "merge");
+        ns::writeCounts(work / "counts-fcitx-merge.json", counts);
+        std::printf("fcitx merge: rows=%d shared=%d other=%d envelope=%d\n", counts.rows,
+                    counts.shared, counts.other, counts.envelopeShared);
+        return ns::failures == 0 ? 0 : 1;
+    }
 
     Fixture fixture{std::filesystem::path(argv[1])};
     fcitx::EventLoop loop;
@@ -300,11 +362,16 @@ int main(int argc, char **argv) {
     }});
 
     // 3. The platform's own confirmation, through the real key path.
+    //
+    // Each stage confirms through the same entry a desktop user has -- a composition typed as key
+    // events, a candidate chosen by its digit -- and every stage reports the row's frequency in the
+    // PERSISTED PROFILE before and after, because that is the number the review asked for.
     if (step == "learn") {
-        // Two confirmations, the card's example: one from this platform and two from the other
-        // have to converge on three. Each one is a composition typed and chosen again, so the
-        // second goes through exactly the same path as the first.
+        // Two confirmations, the card's example: two from this platform plus one from the other
+        // have to converge on three. Both go through exactly the same path.
         steps.push_back({{}, [&] {
+            auto before = ns::readCounts(fixture.profile, "learn-before");
+            std::printf("fcitx learn before: shared=%d\n", before.shared);
             for (int attempt = 1; attempt <= 2; ++attempt) {
                 const auto committed = typist.compose("ma", ns::kSharedText);
                 ns::check(committed == ns::kSharedText,
@@ -315,6 +382,44 @@ int main(int argc, char **argv) {
                 ns::check(engine.profileError().empty(), "the writer accepted the save (" +
                                                              engine.profileError() + ")");
             }
+            // This side's own distinct row, so the other platform has something of ours to gain.
+            const auto other = typist.compose("wu", ns::kPeerText);
+            ns::check(other == ns::kPeerText,
+                      "its own distinct row was chosen by digit and committed as 吴 (" + other + ")");
+            ns::check(engine.flushLearning(15000), "the store's queue reached the disk");
+            auto after = ns::readCounts(fixture.profile, "learn-after");
+            ns::check(after.shared == before.shared + 2,
+                      "the profile's own count for 妈 rose by exactly two (" +
+                          std::to_string(before.shared) + " -> " + std::to_string(after.shared) + ")");
+        }});
+    }
+    // The stage the card names "断网继续上屏": the server is unreachable and a NEW confirmation is
+    // made, so the word count has to rise while the upload stays owed.
+    if (step == "offline") {
+        steps.push_back({{}, [&] {
+            auto before = ns::readCounts(fixture.profile, "offline-before");
+            std::printf("fcitx offline before: shared=%d\n", before.shared);
+            const auto committed = typist.compose("ma", ns::kSharedText);
+            ns::check(committed == ns::kSharedText,
+                      "a candidate was committed while the server is unreachable (" + committed + ")");
+            ns::check(engine.flushLearning(15000), "the store's queue reached the disk");
+            auto after = ns::readCounts(fixture.profile, "offline-after");
+            ns::check(after.shared == before.shared + 1,
+                      "the offline confirmation raised the profile's own count (" +
+                          std::to_string(before.shared) + " -> " + std::to_string(after.shared) + ")");
+            // Written down for the next stage: the reconnection has to end up above this.
+            std::ofstream(engine.syncHost()->profilePath() + ".offline-count")
+                << after.shared << "\n";
+        }});
+    }
+    // The reconnection stage: the server is reachable again, nothing new is learned, and the owed
+    // upload has to complete.
+    if (step == "reconnect") {
+        steps.push_back({{}, [&] {
+            const auto counts = ns::readCounts(fixture.profile, "reconnect");
+            std::printf("fcitx reconnect: shared=%d\n", counts.shared);
+            ns::check(counts.shared > 0, "the offline confirmation is still on disk (" +
+                                              std::to_string(counts.shared) + ")");
         }});
     }
 
@@ -386,23 +491,29 @@ int main(int argc, char **argv) {
                               std::to_string(counts.shared) + ")");
                 std::printf("note: the other platform was not exercised; convergence is not asserted\n");
             } else {
-                ns::check(counts.shared == 3, "this side's disk converged to 1 + 2 = 3 (" +
-                                                  std::to_string(counts.shared) + ")");
+                ns::check(counts.shared == 3,
+                          "this side's PROFILE holds 1 + 2 = 3 for the shared word (" +
+                              std::to_string(counts.shared) + ")");
+                ns::check(counts.envelopeShared == 3,
+                          "the envelope it would upload also holds 3 (" +
+                              std::to_string(counts.envelopeShared) + ")");
                 ns::check(counts.other > 0,
                           "the row only the other platform learned arrived here too");
             }
         }
         if (step == "offline") {
-            // The card's "断网继续上屏" case: the server is unreachable, and a confirmation must
-            // still be recorded locally with the upload left owed -- nothing may be dropped
-            // because a round could not reach the network. This run is given a port nothing
-            // listens on (CHENGYIN_OFFLINE_SERVER), so "unreachable" is a property of the run
-            // rather than of the fixture's luck.
+            // The stage itself learned above; this asserts the ROUND could not reach the server and
+            // that the work is still owed -- "offline while typing" is only meaningful if the
+            // upload is waiting for the reconnection.
             auto state = host->syncState();
             ns::check(!settled, "the round could not reach the server (" + note + ")");
             ns::check(state.offline || state.pendingUpload,
                       "the host records the outage or keeps the upload owed");
-            ns::check(counts.shared >= 1, "the confirmation made while offline is on disk");
+        }
+        if (step == "reconnect") {
+            // The server is reachable again with the same directory and account. Nothing new is
+            // learned here: the owed upload has to complete on its own.
+            ns::check(settled, "the owed upload completed after reconnecting (" + note + ")");
         }
         if (step == "reload") {
             // A fresh engine over a profile a previous phase wrote: the learned rows are still

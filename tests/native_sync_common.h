@@ -49,17 +49,37 @@ inline constexpr const char *kPeerText = "\xE5\x90\xB4";  // 吴
 inline constexpr const char *kOtherKey = "ni";
 inline constexpr const char *kOtherText = "\xE4\xBD\xA0";  // 你
 
-// Counters for one process phase. Printed as JSON so a runner can hand one side's numbers to the
-// other and a reviewer can diff two runs.
+// Counters for one process phase.
+//
+// `shared`, `peer` and `other` are the words' frequencies **read out of the persisted profile**
+// (`MSWYUSR2`), which is the number the review asked for and the only one that says what this
+// installation actually learned. `envelopeShared` is the merged total the same row would upload,
+// kept beside it because the two answer different questions: the profile says "this device knows
+// this word N times", the envelope says "the two devices together know it N times". A merge that
+// folded a peer in shows up in the envelope first and in the profile only once it is adopted, which
+// is exactly the distinction the first review found missing.
 struct Counts {
     std::string phase;
-    int32_t shared = 0;
-    int32_t peer = 0;
-    // The row learned only by the other platform, when the caller names one.
-    int32_t other = 0;
     int32_t rows = 0;
-    uint32_t envelopeShared = 0;
+    // The shared word, from the profile on disk.
+    int32_t shared = 0;
+    // The row this side learns for itself, from the profile on disk.
+    int32_t peer = 0;
+    // The row only the OTHER platform learns, from the profile on disk.
+    int32_t other = 0;
+    // The same shared row's merged total, from the exported envelope.
+    int32_t envelopeShared = 0;
 };
+
+// Which platform wrote a counts file. The artefact set is read by a reviewer, not by this program,
+// so each file has to say whose profile it describes without the filename being trusted.
+inline std::string hostName() {
+#ifdef _WIN32
+    return "windows-tsf";
+#else
+    return "fcitx5-engine";
+#endif
+}
 
 inline int failures = 0;
 
@@ -169,6 +189,55 @@ inline std::vector<uint8_t> exportEnvelope(const std::string &profilePath) {
     return envelope;
 }
 
+// One row's frequency, read out of the persisted `MSWYUSR2` profile.
+//
+// This is the number the review asked for, and it is deliberately not the envelope: the envelope
+// is a merged view across devices, so a peer's confirmations appear there before this installation
+// has adopted anything. The profile is what the input method will actually rank with, so a claim
+// about "this device learned the word N times" has to come from here.
+//
+// The layout is the documented one (`crates/ime-core/src/profile.rs::to_binary`): the 8-byte magic,
+// a row count, the profile's event sequence, a CRC of everything past byte 20, then rows of
+// (key length u16, text length u16, frequency u32, sequence u32, hits u16, trials u16, epoch u32,
+// key, text). Rows are sorted by `(key, text)`, which is what lets this stop at the first match.
+//
+// Returns 0 with `found` false when the row is absent -- an absent row is a real answer, and the
+// caller distinguishes it from a profile that could not be read at all.
+inline int32_t profileRowFrequency(const std::vector<uint8_t> &bytes, const std::string &key,
+                                   const std::string &text, bool &found, bool &readable) {
+    found = false;
+    readable = false;
+    if (bytes.size() < 20 || std::memcmp(bytes.data(), "MSWYUSR2", 8) != 0) { return 0; }
+    const auto word = [&](size_t at) {
+        return static_cast<uint32_t>(bytes[at]) | (static_cast<uint32_t>(bytes[at + 1]) << 8) |
+               (static_cast<uint32_t>(bytes[at + 2]) << 16) |
+               (static_cast<uint32_t>(bytes[at + 3]) << 24);
+    };
+    const uint32_t rows = word(8);
+    if (rows > 100000) { return 0; }
+    readable = true;
+    size_t at = 20;
+    for (uint32_t i = 0; i < rows; ++i) {
+        if (at + 20 > bytes.size()) { readable = false; return 0; }
+        const size_t keyLength = static_cast<size_t>(bytes[at]) |
+                                 (static_cast<size_t>(bytes[at + 1]) << 8);
+        const size_t textLength = static_cast<size_t>(bytes[at + 2]) |
+                                  (static_cast<size_t>(bytes[at + 3]) << 8);
+        const int32_t frequency = static_cast<int32_t>(word(at + 4));
+        at += 20;
+        if (at + keyLength + textLength > bytes.size()) { readable = false; return 0; }
+        const std::string rowKey(reinterpret_cast<const char *>(bytes.data() + at), keyLength);
+        const std::string rowText(reinterpret_cast<const char *>(bytes.data() + at + keyLength),
+                                  textLength);
+        at += keyLength + textLength;
+        if (rowKey == key && rowText == text) {
+            found = true;
+            return frequency;
+        }
+    }
+    return 0;
+}
+
 // Everything this check reports, read back off the disk rather than out of the running host's
 // memory: the point of the exercise is that a restart finds it.
 inline Counts readCounts(const std::string &profilePath, const std::string &phase) {
@@ -181,13 +250,15 @@ inline Counts readCounts(const std::string &profilePath, const std::string &phas
             chengyin_profile_free(profile);
         }
     }
-    const auto envelope = exportEnvelope(profilePath);
     bool found = false;
-    counts.shared = static_cast<int32_t>(
+    bool readable = false;
+    counts.shared = profileRowFrequency(bytes, kSharedKey, kSharedText, found, readable);
+    counts.peer = profileRowFrequency(bytes, kPeerKey, kPeerText, found, readable);
+    counts.other = profileRowFrequency(bytes, kOtherKey, kOtherText, found, readable);
+    // The merged total the same row would upload. Kept separate on purpose: see `Counts`.
+    const auto envelope = exportEnvelope(profilePath);
+    counts.envelopeShared = static_cast<int32_t>(
         envelopeRowTotal(envelope, kSharedKey, kSharedText, found));
-    counts.envelopeShared = found ? static_cast<uint32_t>(counts.shared) : 0;
-    counts.peer = static_cast<int32_t>(envelopeRowTotal(envelope, kPeerKey, kPeerText, found));
-    counts.other = static_cast<int32_t>(envelopeRowTotal(envelope, kOtherKey, kOtherText, found));
     return counts;
 }
 
@@ -199,7 +270,12 @@ inline void writeCounts(const fs::path &path, const Counts &counts) {
         << "  \"shared\": " << counts.shared << ",\n"
         << "  \"peer\": " << counts.peer << ",\n"
         << "  \"other\": " << counts.other << ",\n"
-        << "  \"envelopeShared\": " << counts.envelopeShared << "\n"
+        << "  \"envelopeShared\": " << counts.envelopeShared << ",\n"
+        // Which process and host produced this, so the artefact set is reproducible on its own.
+        << "  \"host\": \"" << hostName() << "\",\n"
+        << "  \"commit\": \"" << (std::getenv("CHENGYIN_BUILD_COMMIT") != nullptr
+                                      ? std::getenv("CHENGYIN_BUILD_COMMIT")
+                                      : "") << "\"\n"
         << "}\n";
 }
 
@@ -288,6 +364,68 @@ inline webdav::RoundRecord recordedRound(Host &host) {
     const auto state = host.syncState();
     return state.ran ? state.round : webdav::RoundRecord{};
 }
+
+// Folds a peer's envelope into this installation's profile, through the same transaction the
+// sync worker uses.
+//
+// Two desktops that cannot share one server in one CI job hand each other their envelopes instead
+// -- the arrangement the card allows. What must NOT happen is for that handoff to be a shortcut
+// around the host: the merge writes the profile through the same `FileStore` commit the worker
+// commits with, under the same cross-process lock, so the row counts this check reads afterwards
+// are the ones a real round would have produced.
+//
+// Returns false with `error` set when the envelope is refused; a refusal mutates nothing.
+inline bool mergePeerEnvelope(const std::string &profilePath, const std::vector<uint8_t> &envelope,
+                              std::string &error) {
+    if (envelope.empty()) {
+        error = "the peer produced no envelope";
+        return false;
+    }
+    webdav::FileStore store(profilePath);
+    webdav::LocalState state;
+    if (!store.load(state, error)) { return false; }
+    // The identity is this installation's, from its own file: the merge must record the rows under
+    // the same device the peer already knows.
+    if (!state.hasDevice) {
+        if (!loadDeviceFile(devicePathFor(profilePath), state.device, error)) { return false; }
+        state.hasDevice = true;
+    }
+    state.source = state.device;
+    auto *profile = chengyin_profile_new(state.profile.empty() ? nullptr : state.profile.data(),
+                                        state.profile.size());
+    if (profile == nullptr) {
+        error = "the profile did not open";
+        return false;
+    }
+    ChengyinSync *sync = nullptr;
+    if (!state.sync.empty()) { sync = chengyin_sync_new_binary(state.sync.data(), state.sync.size()); }
+    if (sync == nullptr) { sync = chengyin_sync_new(state.device.data()); }
+    if (sync == nullptr) {
+        chengyin_profile_free(profile);
+        error = "the sync metadata did not open";
+        return false;
+    }
+    const int32_t merged = chengyin_profile_merge_sync(profile, sync, envelope.data(), envelope.size());
+    bool ok = merged >= 0;
+    if (!ok) {
+        error = "the peer's envelope was refused";
+    } else {
+        const int32_t size = chengyin_profile_binary(profile, nullptr, 0);
+        state.profile.resize(static_cast<size_t>(size < 0 ? 0 : size));
+        if (size > 0) { chengyin_profile_binary(profile, state.profile.data(), state.profile.size()); }
+        const int32_t syncSize = chengyin_sync_binary(sync, nullptr, 0);
+        state.sync.resize(static_cast<size_t>(syncSize < 0 ? 0 : syncSize));
+        if (syncSize > 0) { chengyin_sync_binary(sync, state.sync.data(), state.sync.size()); }
+        state.pending.needsUpload = true;
+        ok = store.commit(state, error);
+    }
+    chengyin_sync_free(sync);
+    chengyin_profile_free(profile);
+    return ok;
+}
+
+// Reads a peer's envelope from a file, for the CI handoff.
+inline std::vector<uint8_t> readEnvelope(const fs::path &path) { return readBytes(path.string()); }
 
 // The credential the drivers hand their platform store. It is written into the real store (Secret
 // Service, Credential Manager) before a run and read back through the host's own provider, so the

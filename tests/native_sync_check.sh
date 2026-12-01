@@ -32,12 +32,19 @@ with_windows=0
 for argument in "$@"; do
     case "$argument" in
         --windows) with_windows=1 ;;
-        *) echo "usage: $0 [--windows]" >&2; exit 2 ;;
+        --required) required=1; with_windows=1 ;;
+        --handoff) handoff=1 ;;
+        --platform=*) platform="${argument#*=}" ;;
+        *) echo "usage: $0 [--windows] [--required]" >&2; exit 2 ;;
     esac
 done
 
 for tool in python3 openssl cargo cmake; do
     if ! command -v "$tool" >/dev/null 2>&1; then
+        if [[ "$required" == 1 ]]; then
+            echo "FAIL: $tool is required and this host does not have it" >&2
+            exit 1
+        fi
         echo "SKIP: $tool is not available" >&2
         exit 77
     fi
@@ -48,11 +55,21 @@ done
 # script is useful, and it is invoked by CI on its own (`tests/native_windows_ci.py`).
 case "$(uname -s)" in
     MINGW* | MSYS* | CYGWIN*)
-        echo "SKIP: this driver runs the two platforms from one POSIX host; on Windows use" >&2
-        echo "      tests/native_windows_ci.py (the windows-tsf CI job does)" >&2
-        exit 77
+        echo "this driver runs both platforms from one POSIX host; refusing to pretend otherwise" >&2
+        exit 1
         ;;
 esac
+
+# `--required` is the CI form: every stage must run and every assertion must hold, on both
+# platforms. A host that cannot host one of them is then a FAILURE, not a skip -- which is what
+# makes a green run mean something. Without it (a developer machine), a missing half is reported
+# and the transcript says the two-platform claim was not made.
+required=0
+# `--handoff` is the CI arrangement the card allows: the two desktops run on DIFFERENT runners and
+# hand each other a synthetic snapshot, because one machine cannot host both. `--platform` says
+# which side this job owns; the envelopes travel as build artefacts.
+handoff=0
+platform=""
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/chengyin-native-sync.XXXXXX")
 server_pid=""
@@ -125,6 +142,10 @@ fcitx_driver="$work/fcitx-build/chengyin-native-fcitx"
 # and `dbus-run-session` are host packages; a machine without them reports the gap instead of
 # pretending the credential path ran.
 if ! command -v dbus-run-session >/dev/null 2>&1 || ! command -v gnome-keyring-daemon >/dev/null 2>&1; then
+    if [[ "$required" == 1 ]]; then
+        echo "FAIL: the Fcitx role needs a session bus and a keyring, and this host has neither" >&2
+        exit 1
+    fi
     echo "SKIP: dbus-run-session and gnome-keyring-daemon are required for the Fcitx role" >&2
     exit 77
 fi
@@ -162,13 +183,60 @@ windows_status() {
     "$@" || status=$?
     case "$status" in
         0) return 0 ;;
-        77) windows_skipped=1; echo "note: the Windows role was not exercised on this machine" >&2; return 1 ;;
+        77)
+            if [[ "$required" == 1 ]]; then
+                echo "FAIL: this job must exercise the Windows role and this host cannot" >&2
+                failures=$((failures + 1))
+            else
+                windows_skipped=1
+                echo "note: the Windows role was not exercised on this machine" >&2
+            fi
+            return 1
+            ;;
         *) failures=$((failures + 1)); return 1 ;;
     esac
 }
 run_windows() {
     windows_status bash tests/native_windows_sync.sh "$work" "$@" || return 0
 }
+
+# ---------------------------------------------------------------------------------------------
+# The CI arrangement: one platform per job, synthetic snapshots handed between them.
+#
+# What each job does is exactly what a user's installation does -- confirm through the host's own
+# entry point, let the host's own worker talk to the isolated server, and read the row's frequency
+# out of the persisted profile -- and then publishes the envelope the other job folds in through the
+# documented transaction. Nothing about the assertions weakens; only the transport of the snapshot
+# changes, which the card explicitly allows.
+# ---------------------------------------------------------------------------------------------
+if [[ "$handoff" == 1 ]]; then
+    echo "=== handoff: ${platform} role"
+    case "$platform" in
+        fcitx)
+            echo "== Fcitx: first meeting, two confirmations, then its own round"
+            run_fcitx introduce learn exchange
+            echo "== Fcitx: an offline confirmation, then reconnection"
+            CHENGYIN_OFFLINE_SERVER="https://127.0.0.1:9" run_fcitx offline reconnect
+            echo "== Fcitx: publishing the profile this job used"
+            # The whole installation directory, not just profile.bin: the sync metadata and the
+            # device identity are what let the next stage fold a peer envelope into these exact
+            # bytes. Copying only the profile would leave nothing to merge into.
+            mkdir -p "$work/publish"
+            cp -a "$work/data/fcitx5/chengyin/." "$work/publish/" 2>/dev/null || true
+            CHENGYIN_PROFILE="$work/data/fcitx5/chengyin/profile.bin" \
+                "$fcitx_driver" "$work/publish" fcitx snapshot
+            ;;
+        windows)
+            echo "== Windows: first meeting, one confirmation, then its own round"
+            bash tests/native_windows_sync.sh "$work" introduce learn exchange
+            ;;
+        *)
+            echo "usage: --handoff --platform=fcitx|windows" >&2
+            exit 2
+            ;;
+    esac
+    exit 0
+fi
 
 # Both sides meet while their profiles are empty, before either has learned anything. That is the
 # documented first-meeting step (`docs/PROFILE_SYNC.md`): two installations that have never
@@ -194,14 +262,14 @@ if [[ "$with_windows" == 1 ]]; then
     fi
 fi
 
-# Two more stages the card asks for, both on the host that can run them without a display: an
-# unreachable server (the confirmation still lands, the upload stays owed), and a restart (the
-# rows are still on disk and the installation identity is the same one).
-# The `offline` stage is given an address nothing listens on, so "unreachable" is a property of the
-# run rather than of the fixture's luck.
+# The card's "断网继续上屏" and reconnection, on the host that can run them headless. The `offline`
+# stage is given an address nothing listens on, so "unreachable" is a property of the run rather
+# than of the fixture's luck; it makes a NEW confirmation while unreachable, which is what makes the
+# stage meaningful. `reconnect` points back at the same server, directory and account, with nothing
+# new learned, so the only thing that can change is that the owed upload completes.
 export CHENGYIN_OFFLINE_SERVER="https://127.0.0.1:9"
-echo "== Fcitx role: an offline confirmation, then a restart"
-run_fcitx offline reload
+echo "== Fcitx role: an offline confirmation, then reconnection, then a restart"
+run_fcitx offline reconnect reload
 
 # Each side reads its own persisted profile last, once both have exchanged. The Fcitx side is told
 # whether the other platform was actually driven, so its `verify` asserts convergence only when a
@@ -215,12 +283,26 @@ if [[ "$with_windows" == 1 && "$windows_skipped" == 0 ]]; then
 fi
 
 echo "== persisted profiles as each side reported them"
+# The artefact set is part of the evidence: a stage whose counts are missing did not report, and a
+# missing one fails the run instead of being quietly absent from the transcript.
 for file in "$work"/counts-*.json; do
-    [[ -f "$file" ]] || continue
+    if [[ ! -f "$file" ]]; then
+        echo "FAIL: no counts artefact was produced" >&2
+        failures=$((failures + 1))
+        continue
+    fi
     echo "--- $(basename "$file")"
     sed 's/^/    /' "$file"
 done
+if ! ls "$work"/counts-fcitx-verify.json >/dev/null 2>&1; then
+    echo "FAIL: the Fcitx verify stage produced no counts artefact" >&2
+    failures=$((failures + 1))
+fi
 
+if [[ "$required" == 1 && "$windows_skipped" != 0 ]]; then
+    echo "FAIL: --required was given and the Windows role did not run" >&2
+    exit 1
+fi
 if [[ "$failures" != 0 ]]; then
     echo "FAIL: $failures phase(s) reported a failure" >&2
     exit 1

@@ -37,6 +37,16 @@ for _stream in (sys.stdout, sys.stderr):
     _stream.reconfigure(encoding="utf-8", errors="replace")
 
 # The fixture account. It exists only for this run and its credential is removed at the end.
+def build_commit() -> str:
+    """The commit this run built from, for the artefact's provenance."""
+    try:
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=30).stdout.decode().strip()
+    except Exception:  # noqa: BLE001 - provenance is best-effort, the run itself is not
+        return ""
+
+
 ACCOUNT = "nativesync-ci"
 SECRET = "nativesync ci fixture secret"
 
@@ -77,6 +87,10 @@ def main() -> None:
     parser.add_argument("--build", type=Path, required=True, help="the CMake build tree")
     parser.add_argument("--platforms-dir", type=Path, required=True,
                         help="where chengyin_tsf.dll and windows_native_sync.exe are")
+    parser.add_argument("--peer-envelope", type=Path,
+                        help="the other platform's envelope to fold in after learning")
+    parser.add_argument("--artifacts", type=Path,
+                        help="where to publish this side's envelope and per-stage counts")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("the Windows role needs Windows: use tests/native_sync_check.sh --windows")
@@ -86,6 +100,20 @@ def main() -> None:
     for required in (driver, dll):
         if not required.is_file():
             raise SystemExit(f"missing {required}; build the windows_native_sync target first")
+
+    # This check drives the REAL installed input method, so it writes into the product's own
+    # `%LOCALAPPDATA%\ChengyinIME`. That is only acceptable on a machine whose data this run may
+    # own: a disposable CI runner with synthetic fixtures and a throwaway credential. Anything else
+    # is refused rather than cleaned up afterwards.
+    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise SystemExit("the Windows TSF role needs a disposable GitHub-hosted runner: it drives "
+                         "the real input method and writes into the product's own data directory")
+    profile = Path(os.environ["LOCALAPPDATA"]) / "ChengyinIME"
+    # Whatever is here now belongs to somebody else. It is recorded first, left untouched, and only
+    # a directory this run created is removed at the end.
+    preexisting = profile.exists()
+    if preexisting:
+        print(f"note: {profile} already exists; this run will not modify or remove it", flush=True)
 
     with tempfile.TemporaryDirectory() as temporary:
         work = Path(temporary)
@@ -124,30 +152,68 @@ def main() -> None:
                                "CHENGYIN_CROSS_SECRET": SECRET,
                                "CHENGYIN_TSF_DLL": str(dll),
                                # No CHENGYIN_NATIVE_HOME: the service writes to the product's own
-                               # %LOCALAPPDATA%\ChengyinIME, and the check must read back exactly
-                               # where the service wrote. The runner is a disposable VM.
+                               # %LOCALAPPDATA%\ChengyinIME, and the check has to read back exactly
+                               # where the service wrote -- pointing them at different directories
+                               # would make a working service look like one that recorded nothing.
                                # No Fcitx host runs in this job, so convergence is not asserted
                                # here; the `native-cross-system` job owns that claim.
-                               "CHENGYIN_PEER_EXERCISED": "0"}
+                               "CHENGYIN_PEER_EXERCISED": "0",
+                               # Stamped into every counts artefact, so the set says which commit
+                               # produced it without the filename being trusted.
+                               "CHENGYIN_BUILD_COMMIT": build_commit()}
                 failures = 0
-                for step in ("introduce", "learn", "exchange", "exchange", "verify"):
+                steps = ["introduce", "learn", "exchange", "exchange"]
+                for step in steps:
                     print(f"--- windows {step}", flush=True)
                     result = run(driver, work / "state", "windows", step, env=environment,
                                  check=False, timeout=300)
                     failures += result.returncode != 0
+                # The other platform's envelope, folded in through the documented transaction --
+                # this is the cross-system handoff the card allows between isolated runners.
+                if args.peer_envelope:
+                    print(f"--- windows merge {args.peer_envelope}", flush=True)
+                    merge_environment = {**environment,
+                                         "CHENGYIN_PEER_ENVELOPE": str(args.peer_envelope)}
+                    result = run(driver, work / "state", "windows", "merge",
+                                 env=merge_environment, check=False, timeout=300)
+                    failures += result.returncode != 0
+                print("--- windows verify", flush=True)
+                result = run(driver, work / "state", "windows", "verify", env=environment,
+                             check=False, timeout=300)
+                failures += result.returncode != 0
                 if failures:
                     raise RuntimeError(f"{failures} Windows phase(s) failed")
-                counts = (work / "state/counts-windows-verify.json").read_text()
-                print(counts, flush=True)
+                # This side's envelope, for the next job.
+                print("--- windows snapshot", flush=True)
+                run(driver, work / "state", "windows", "snapshot", env=environment, timeout=300)
+                # The artefacts the review asked for: every phase's counts, kept so the evidence can
+                # be replayed. A missing one fails the step here rather than at read time.
+                for name in ("introduce", "learn", "exchange", "verify"):
+                    artefact = work / f"state/counts-windows-{name}.json"
+                    if not artefact.is_file():
+                        raise RuntimeError(f"the {name} phase produced no counts artefact")
+                print((work / "state/counts-windows-verify.json").read_text(), flush=True)
+                if args.artifacts:
+                    args.artifacts.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(work / "state/envelope.bin", args.artifacts / "envelope.bin")
+                    for artefact in (work / "state").glob("counts-windows-*.json"):
+                        shutil.copy2(artefact, args.artifacts / artefact.name)
+                    # The persisted profile itself, so the review can decode it without trusting
+                    # this script's summary.
+                    if profile.is_dir():
+                        shutil.copytree(profile, args.artifacts / "profile",
+                                        dirs_exist_ok=True)
             finally:
                 run("regsvr32", "/s", "/u", dll, check=False)
                 run("certutil", "-delstore", "Root", thumbprint, check=False)
-                # This step runs before the installer-lifecycle checks, and those require a runner
-                # with no existing product or personal-data directory. The service wrote into the
-                # product's own `%LOCALAPPDATA%\ChengyinIME` (that is the only directory whose
-                # counts are the service's), so it has to go again here.
-                profile = Path(os.environ["LOCALAPPDATA"]) / "ChengyinIME"
-                shutil.rmtree(profile, ignore_errors=True)
+                # Remove only what this run created. The product's data directory is shared with any
+                # real installation on this machine, so a directory that was already here is left
+                # exactly as it was -- `preexisting` is what this run found before it started.
+                if not preexisting and profile.is_dir():
+                    shutil.rmtree(profile, ignore_errors=True)
+                elif preexisting:
+                    print("note: the product data directory existed before this run; leaving it "
+                          "in place", flush=True)
         finally:
             server.terminate()
             server.wait(timeout=10)
@@ -155,8 +221,9 @@ def main() -> None:
     # and its own sync host reached the isolated server. Whether a key reached the service is
     # reported per step, and the two-platform convergence belongs to the `native-cross-system`
     # job, so neither is claimed here.
-    print("Windows native sync: the real TSF DLL persisted a confirmation through its own learning "
-          "transaction and its sync host completed a round against the isolated server")
+    print("Windows native sync: a candidate was chosen by key through the TSF service, its own "
+          "learning writer persisted it, and its sync host completed a round against the isolated "
+          "server")
 
 
 if __name__ == "__main__":
