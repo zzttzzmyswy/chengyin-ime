@@ -86,6 +86,8 @@ jobs:
           target/sync-host-test
       - name: Two devices through an isolated HTTPS WebDAV server
         run: bash tests/webdav_sync_e2e.sh
+      - name: Desktop scope handoff over loopback HTTPS
+        run: bash tests/sync_loopback.sh
       - name: The shared-library protocol layer
         # The same driver runs both roles against one isolated server and each reads 1 + 2 = 3 back
         # from its own profile. This is the PROTOCOL; the two real hosts exchanging is the

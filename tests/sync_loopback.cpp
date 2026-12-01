@@ -577,6 +577,53 @@ int main(int argc, char **argv) {
         }
         check(rowCount(profile) == 1, "12.6 the re-learned word survived the status reads",
               std::to_string(rowCount(profile)));
+    } else if (role == "queue-exit" || role == "queue-reload") {
+        Host owner(profile, nullptr, caBundle);
+        Settings a;
+        a.account = "tester";
+        a.serverUrl = serverUrl;
+        a.directory = fs::path(root).filename().string() + "/a";
+        a.enabled = true;
+        check(owner.load(error) && owner.applySettings(a, error), "start A", error);
+        check(owner.clearLearning(error).applied, "queue A clear without credentials", error);
+        std::ofstream(root + "/ready").put('1');
+        for (int i = 0; i < 300 && !fs::exists(root + "/release"); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        check(fs::exists(root + "/release"), "settings finished before owner exit");
+        if (role == "queue-reload") { check(owner.reloadFromDisk(error), "owner reloads B", error); }
+    } else if (role == "select-b") {
+        Host client(profile, nullptr, caBundle);
+        check(client.load(error) && !client.owner(), "settings observes A", error);
+        Settings b = client.settings();
+        b.directory = fs::path(root).filename().string() + "/b";
+        check(client.applySettings(b, error), "settings selects B", error);
+        client.requestSyncNow();
+        auto state = client.syncState();
+        check(!state.pendingClear && !state.ran, "B immediately has its own status");
+    } else if (role == "sync-b" || role == "return-a") {
+        Host successor(profile, credentials, caBundle);
+        check(successor.load(error), "successor loads B", error);
+        check(!successor.syncState().pendingClear, "B has no pending clear");
+        bool returning = role == "return-a";
+        if (returning) {
+            Settings a = successor.settings();
+            a.enabled = false;
+            a.directory = fs::path(root).filename().string() + "/a";
+            check(successor.applySettings(a, error), "return to A", error);
+            const auto state = successor.syncState();
+            check(state.pendingClear && state.pendingUpload, "A retained both obligations");
+            a.enabled = true;
+            check(successor.applySettings(a, error), "resume A", error);
+        } else {
+            successor.start();
+        }
+        webdav::Status status;
+        for (int i = 0; i < 300 && !successor.lastStatus(status); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        check(status.converged && status.completedClear == returning, "only A completes its clear");
+        check(!successor.syncState().pendingClear, "round leaves no outstanding clear");
     } else if (role == "owner") {
         // A long-lived host, the way a plugin process is: it holds the exclusion and runs the rounds
         // another process asks for. It exists so the CLI roles below are genuinely clients.

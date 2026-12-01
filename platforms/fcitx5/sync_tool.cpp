@@ -159,7 +159,7 @@ int main(int argc, char **argv) {
     if (command == "state") {
         auto credentials = std::make_shared<chengyin::sync::SecretServiceCredentialStore>();
         chengyin::sync::Host host(profile, credentials);
-        if (!host.load(error)) {
+        if (!host.load(error, chengyin::sync::Host::Access::Observe)) {
             std::fprintf(stderr, "同步状态无法载入：%s\n", error.c_str());
             return 1;
         }

@@ -135,7 +135,8 @@ class Host {
     // user's profile directory, and the identity is minted the first time sync is actually saved
     // and switched on. False only when a file that does exist is damaged, in which case the caller
     // keeps everything as it was and reports `error`, which is fixed text.
-    bool load(std::string &error);
+    enum class Access { Host, Observe };
+    bool load(std::string &error, Access access = Access::Host);
 
     const Settings &settings() const { return settings_; }
     // Drives the settings page. Reads only in-memory state: no network, no credential store.
@@ -216,7 +217,8 @@ class Host {
     // Builds the transport and service for the current settings. Stops any previous one.
     void reconfigure();
     // Parks the outgoing scope's files and restores the incoming one's.
-    void adoptScope();
+    bool configure(const Settings &next, bool persist, std::string &error);
+    bool adoptScope(std::string &error);
     // The identity a local commit uses: the in-memory one when this host already has it, otherwise
     // one read from -- or created in -- the identity file. A clear runs without `load()`, so it
     // reaches this too. False with fixed-text `error` when the file exists but is not a usable
@@ -252,16 +254,12 @@ class Host {
     std::string settingsPath_;
     std::string devicePath_;
     std::string syncPath_;
-    // The scope the active files were written for, from `<profile>.sync.scope`.
-    std::string activeScope_;
     std::shared_ptr<webdav::SyncService> service_;
     bool owner_ = false;
     std::atomic<bool> started_{false};
     // Guards settings, the active scope and permission to enqueue a transport lookup.
     mutable std::mutex mutex_;
     uint64_t credentialRevision_ = 0;
-    // Park and restore run under their own lock so two settings saves cannot interleave them.
-    std::mutex scopeMutex_;
     // Invoked on the worker when a round changed this device's learning.
     std::function<void()> mergeObserver_;
     std::thread cadence_;

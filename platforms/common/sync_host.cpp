@@ -57,31 +57,6 @@ fs::path filePath(const std::string &path) {
 fs::path filePath(const std::string &path) { return fs::path(path); }
 #endif
 
-std::string directoryOf(const std::string &path) {
-    const auto slash = path.find_last_of("/\\");
-    return slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
-}
-
-// Moves one file, treating "there is nothing there" as success and refusing anything else, so a
-// park or a restore can never leave two scopes half-swapped.
-bool moveFile(const fs::path &from, const fs::path &to, std::string &error) {
-    std::error_code code;
-    if (!fs::exists(from, code)) { return true; }
-    if (to.has_parent_path()) {
-        fs::create_directories(to.parent_path(), code);
-        if (code) {
-            error = "cannot create the parked-sync directory";
-            return false;
-        }
-    }
-    fs::rename(from, to, code);
-    if (code) {
-        error = "cannot move the sync state between scopes";
-        return false;
-    }
-    return true;
-}
-
 webdav::Credentials readCredential(const std::shared_ptr<CredentialStore> &store,
                                    const Settings &scope, CredentialStore::Result &outcome) {
     webdav::Credentials credentials;
@@ -338,17 +313,15 @@ void Host::releaseOwnership() {
     owner_ = false;
 }
 
-bool Host::load(std::string &error) {
+bool Host::load(std::string &error, Access access) {
     error.clear();
     Settings loaded;
     if (!loadSettings(settingsPath_, loaded, error)) {
         error = "同步设置无法读取：" + error;
         return false;
     }
-    if (!loaded.configured()) {
-        // Nothing has ever been configured, which is the state of every installation that has not
-        // switched sync on. No identity, no lock, no worker: an upgrade must leave the profile
-        // directory untouched.
+    if (!loaded.configured() || access == Access::Observe) {
+        // A status-only client can inspect the stored identity on demand in roundSummary().
         std::lock_guard<std::mutex> lock(mutex_);
         settings_ = std::move(loaded);
         return true;
@@ -370,7 +343,7 @@ bool Host::load(std::string &error) {
     // The active scope is established before the service is built, because the files the worker
     // will read are the ones the current scope owns: a settings file that was edited by hand while
     // the process was not running must still find the queue that belongs to it.
-    if (owner_) { adoptScope(); }
+    if (owner_ && !adoptScope(error)) { return false; }
     reconfigure();
     return true;
 }
@@ -395,7 +368,7 @@ void Host::reconfigure() {
     config.directory = current.directory;
     config.device = device_;
     config.caBundlePath = caBundle_;
-    auto store = std::make_shared<webdav::FileStore>(profilePath_);
+    auto store = std::make_shared<webdav::FileStore>(profilePath_, scopeId(current));
     auto service = std::make_shared<webdav::SyncService>(config, store);
     // The worker asks for the secret at the start of every round, never the settings thread and
     // never a key event. A locked keyring therefore reports Auth instead of blocking input.
@@ -493,10 +466,6 @@ CredentialState Host::credentialState() const {
 }
 
 webdav::RoundSummary Host::roundSummary() {
-    // The queue, the metadata and the parked copies are per relationship, and `adoptScope` is what
-    // makes the active files the ones this configuration owns. Without it a reader that changed
-    // directory would summarise whatever the previous scope left in the active path.
-    if (owner_) { adoptScope(); }
     Settings current;
     std::array<uint8_t, kDeviceBytes> device;
     {
@@ -515,9 +484,9 @@ webdav::RoundSummary Host::roundSummary() {
     config.serverUrl = current.serverUrl.empty() ? "https://localhost/" : current.serverUrl;
     config.directory = current.directory;
     config.device = device;
-    auto store = std::make_shared<webdav::FileStore>(profilePath_);
+    auto store = std::make_shared<webdav::FileStore>(profilePath_, scopeId(current));
     webdav::SyncService local(config, store);
-    return local.summarize(device);
+    return local.summarize(device, false);
 }
 
 SyncState Host::syncState() {
@@ -551,9 +520,11 @@ SyncState Host::syncState() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (identityLoaded_ && usableDevice(device_)) { device = device_; }
     }
-    const bool read = webdav::readRoundRecord(roundRecordPath(), scope, record, error) &&
-                      record.present &&
-                      (!usableDevice(device) || record.device == device);
+    webdav::FileStore scoped(profilePath_, scope);
+    if (!webdav::readRoundRecord(roundRecordPath(), scope, record, error) || !record.present) {
+        webdav::readRoundRecord(scoped.parkedPath("round"), scope, record, error);
+    }
+    const bool read = record.present && (!usableDevice(device) || record.device == device);
     // This process's own newest round wins when it has one: it is fresher than the file and it is
     // the same shape, so a caller that happens to be the owner never reads a stale line. It is the
     // round of THIS configuration, because a settings change rebuilds the service.
@@ -606,55 +577,15 @@ bool Host::refreshCredential() {
     return ready;
 }
 
-void Host::adoptScope() {
-    std::lock_guard<std::mutex> lock(scopeMutex_);
-    std::string scope;
-    std::string previous;
-    {
-        std::lock_guard<std::mutex> inner(mutex_);
-        scope = scopeId(settings_);
-        previous = activeScope_;
-    }
-    const fs::path root = filePath(directoryOf(profilePath_) + "sync.scopes/");
-    const fs::path pendingPath = filePath(profilePath_ + ".sync.pending");
-    const fs::path activeState = filePath(syncPath_);
-    // The round record belongs to the relationship too. Left in the active path it would be read as
-    // the answer for whatever scope came next -- the first review's "B reports A's success" -- so it
-    // travels with the metadata and the queue and comes back when that scope does.
-    const fs::path activeRound = filePath(roundRecordPath());
-    std::string error;
-    if (!previous.empty() && previous != scope) {
-        // The outgoing relationship's metadata, its to-do queue and its last round travel together:
-        // a queue without the metadata it was written against would be replayed elsewhere, and a
-        // round without its scope would be reported for another one.
-        const fs::path parked = root / previous;
-        moveFile(activeState, parked / "state", error);
-        moveFile(pendingPath, parked / "pending", error);
-        moveFile(activeRound, parked / "round", error);
-    }
-    if (previous != scope) {
-        const fs::path parked = root / scope;
-        std::error_code code;
-        // A scope's parked files are restored only when the active ones are absent, so a clear
-        // or a save this process already published is never overwritten by an older copy.
-        const fs::path state = parked / "state";
-        if (fs::exists(state, code) && !fs::exists(activeState, code)) {
-            moveFile(state, activeState, error);
-        }
-        const fs::path queued = parked / "pending";
-        if (fs::exists(queued, code) && !fs::exists(pendingPath, code)) {
-            moveFile(queued, pendingPath, error);
-        }
-        const fs::path round = parked / "round";
-        if (fs::exists(round, code) && !fs::exists(activeRound, code)) {
-            moveFile(round, activeRound, error);
-        }
-    }
-    std::lock_guard<std::mutex> inner(mutex_);
-    activeScope_ = scope;
+bool Host::adoptScope(std::string &error) {
+    return webdav::FileStore(profilePath_, scopeId(settings_)).activateScope(error);
 }
 
 bool Host::applySettings(const Settings &next, std::string &error) {
+    return configure(next, true, error);
+}
+
+bool Host::configure(const Settings &next, bool persist, std::string &error) {
     error.clear();
     Settings previous;
     {
@@ -664,7 +595,7 @@ bool Host::applySettings(const Settings &next, std::string &error) {
     if (next == previous) { return true; }
     // The file is written first: a save that cannot be persisted must not change what this
     // process is doing, or the page and the worker would disagree after a restart.
-    if (!saveSettings(settingsPath_, next, error)) { return false; }
+    if (persist && !saveSettings(settingsPath_, next, error)) { return false; }
     const bool scopeChanged = scopeId(previous) != scopeId(next) || previous.configured() != next.configured();
     const bool switchChanged = previous.enabled != next.enabled;
     if (next.configured() && !previous.configured()) {
@@ -712,8 +643,8 @@ bool Host::applySettings(const Settings &next, std::string &error) {
         }
     }
     if (scopeChanged) {
-        if (next.configured() && (owner_ || takeOwnership())) { adoptScope(); }
         reconfigure();
+        if (next.configured() && (owner_ || takeOwnership()) && !adoptScope(error)) { return false; }
     } else if (switchChanged) {
         std::shared_ptr<webdav::SyncService> service;
         {
@@ -837,7 +768,8 @@ void Host::start() {
         service = service_;
     }
     if (!service || !current.enabled || !current.configured()) { return; }
-    adoptScope();
+    std::string error;
+    if (!adoptScope(error)) { return; }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         acceptLookup_ = true;
@@ -953,7 +885,7 @@ bool Host::reloadFromDisk(std::string &error) {
     if (loaded == previous) { return true; }
     // Reuse the same path a settings save takes, so an edit made in another process lands in the
     // same order: park or restore the scope, rebuild the transport, then start or stop the worker.
-    return applySettings(loaded, error);
+    return configure(loaded, false, error);
 }
 
 void Host::request() {
@@ -1062,7 +994,6 @@ bool Host::readRecordedIdentity(std::array<uint8_t, kDeviceBytes> &out, bool &pr
 
 webdav::ClearOutcome Host::clearLearning(std::string &error) {
     error.clear();
-    adoptScope();
     Settings current;
     std::array<uint8_t, kDeviceBytes> device{};
     {
@@ -1073,6 +1004,7 @@ webdav::ClearOutcome Host::clearLearning(std::string &error) {
     // nothing to attribute the commit to, and -- the defect this replaces -- a throwaway per call
     // made the second clear look like another installation's file and be refused.
     if (!commitIdentity(device, error)) { return {}; }
+    if ((owner_ || takeOwnership()) && !adoptScope(error)) { return {}; }
     // The clear is a local commit through the same store an ordinary save uses, so it works
     // with no network and no worker. `synchronized` decides the scope: with sync on, the same
     // operation is queued to reach the synced history of this account; with it off, only this
@@ -1088,7 +1020,7 @@ webdav::ClearOutcome Host::clearLearning(std::string &error) {
     // already records, so two clears in a row work, and the first is what writes the identity the
     // next one reads. Minting a fresh throwaway here is exactly what made the second clear fail.
     config.device = device;
-    auto store = std::make_shared<webdav::FileStore>(profilePath_);
+    auto store = std::make_shared<webdav::FileStore>(profilePath_, scopeId(current));
     webdav::SyncService local(config, store);
     // The switch decides the SCOPE of the clear, and `clearLocalLearning()` reads it as "queue the
     // remote obligation too". Leaving it off here made both branches of the choice below identical,

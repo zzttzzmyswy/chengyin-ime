@@ -1298,6 +1298,94 @@ void testRoundStateSurvivesProcesses() {
 // is owed" and from "a clear is owed", reading the transaction rather than any process's memory.
 // ---------------------------------------------------------------- scope isolation (3rd review)
 
+void testInterruptedScopeMove(bool restoring) {
+    Sandbox box;
+    std::string error;
+    Settings a;
+    a.account = "fixture";
+    a.serverUrl = "https://127.0.0.1:9";
+    a.enabled = true;
+    {
+        Host owner(box.profile(), nullptr);
+        CHECK(owner.load(error));
+        CHECK(owner.applySettings(a, error));
+        CHECK(owner.clearLearning(error).applied);
+    }
+    const auto queue = readText(box.profile() + ".sync.pending");
+    auto parked = fs::path(box.path("sync.scopes")) / scopeId(a);
+    fs::create_directories(parked);
+    fs::rename(box.profile() + ".sync.pending", parked / "pending");
+    // The owner exited between renames. The next process wants B in both cases.
+    std::ofstream(box.profile() + ".sync.scope") << (restoring ? "+" : "-") << scopeId(a);
+    Settings b = a;
+    b.directory = "other";
+    CHECK(saveSettings(box.path("sync.conf"), b, error));
+    Host successor(box.profile(), nullptr);
+    CHECK(successor.load(error));
+    CHECK(!successor.syncState().pendingClear);
+    CHECK(readText((parked / "pending").string()) == queue);
+    CHECK(successor.applySettings(a, error));
+    CHECK(successor.syncState().pendingClear);
+}
+
+void testUnboundLegacyQueue() {
+    Sandbox box;
+    std::string error;
+    Settings a;
+    a.account = "fixture";
+    a.serverUrl = "https://127.0.0.1:9";
+    a.enabled = true;
+    {
+        Host owner(box.profile(), nullptr);
+        CHECK(owner.load(error));
+        CHECK(owner.applySettings(a, error));
+        CHECK(owner.clearLearning(error).applied);
+    }
+    const auto pending = readText(box.profile() + ".sync.pending");
+    CHECK(fs::remove(box.profile() + ".sync.scope"));
+    a.directory = "another";
+    CHECK(saveSettings(box.path("sync.conf"), a, error));
+    Host observer(box.profile(), nullptr);
+    CHECK(observer.load(error, Host::Access::Observe));
+    CHECK(!observer.syncState().pendingClear);
+    CHECK(!fs::exists(box.profile() + ".sync.scope"));
+    CHECK(readText(box.profile() + ".sync.pending") == pending);
+    Host owner(box.profile(), nullptr);
+    CHECK(owner.load(error));
+    CHECK(!owner.syncState().pendingClear);
+    CHECK(readText(box.path("sync.scopes/legacy/pending")) == pending);
+}
+
+void testOwnerHandoff(bool reload) {
+    Sandbox box;
+    std::string error;
+    Settings a;
+    a.account = "fixture";
+    a.serverUrl = "https://127.0.0.1:9";
+    a.enabled = true;
+    CHECK(saveSettings(box.path("sync.conf"), a, error));
+    Settings b = a;
+    b.directory = "other";
+    {
+        Host owner(box.profile(), nullptr);
+        CHECK(owner.load(error));
+        CHECK(owner.clearLearning(error).applied);
+        Host observer(box.profile(), nullptr);
+        CHECK(observer.load(error));
+        CHECK(!observer.owner());
+        CHECK(observer.applySettings(b, error));
+        CHECK(!observer.syncState().pendingClear);
+        CHECK(!observer.syncState().ran);
+        if (reload) { CHECK(owner.reloadFromDisk(error)); }
+    }
+    Host successor(box.profile(), nullptr);
+    CHECK(successor.load(error));
+    CHECK(!successor.syncState().pendingClear);
+    CHECK(successor.applySettings(a, error));
+    CHECK(successor.syncState().pendingClear);
+    CHECK(successor.syncState().pendingUpload);
+}
+
 // The third review's second case: directory A syncs successfully, sync is switched off, the directory
 // is changed to a B that has never run, and then the account changes as well. An independent
 // `chengyin-sync state` reported A's `ok`/converged/uploaded for B and for the new account.
@@ -2149,6 +2237,11 @@ int main() {
     testForeignIdentityStillRefused();
     testRoundStateSurvivesProcesses();
     testUpgradeFromCandidateWithoutIdentityFile();
+    testInterruptedScopeMove(false);
+    testInterruptedScopeMove(true);
+    testUnboundLegacyQueue();
+    testOwnerHandoff(false);
+    testOwnerHandoff(true);
     testRoundStateIsScoped();
     testScopeOwnRoundReplacesTheRecord();
     // MYS-3186: a status read must not recover a clear over learning made after it.
