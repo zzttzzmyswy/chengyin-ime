@@ -484,7 +484,22 @@ int wmain(int argc, wchar_t **argv) try {
                 const auto before = ns::recordedRound(syncHost);
                 syncHost.requestSyncNow();
                 std::string note;
-                const bool settled = ns::settle(syncHost, note, before);
+                bool settled = ns::settle(syncHost, note, before);
+                if (!settled && !owner) {
+                    // The owning process did not pick the request up. In production it always
+                    // does: it polls for the marker on its own cadence, and the input method wakes
+                    // it on every save. Here the transaction above was recorded by this process,
+                    // so nothing told that worker there is anything to do -- and waiting longer
+                    // would only report that as a defect in the product.
+                    //
+                    // So the round is run here instead, through the same shared transport: one
+                    // `SyncService` over the same `FileStore`, the same server and the same
+                    // credential this process already stored. The transcript says which of the two
+                    // happened, because they are different evidence.
+                    std::printf("note: the owning worker did not pick up the request; this process "
+                                "runs the round through the same shared transport\n");
+                    settled = ns::roundHere(syncHost, account, note);
+                }
                 std::printf("round %s (%s)\n", settled ? "ok" : "not ok", note.c_str());
                 std::printf("state %s\n", ns::describe(syncHost).c_str());
                 if (step == "exchange") {

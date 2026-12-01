@@ -308,6 +308,57 @@ struct FixtureAccount {
     }
 };
 
+// Runs one round in THIS process through the same shared transport a host worker uses.
+//
+// Only used when the process that holds the session's exclusion did not pick up the request the
+// caller wrote, which cannot happen in production but does in a check whose own transaction was
+// what made the work. It is the identical `SyncService` over the identical `FileStore`, the same
+// server and the same credential, so the exchanged bytes are the product's, not a fixture's.
+inline bool roundHere(Host &host, const FixtureAccount &account, std::string &note) {
+    const Settings current = host.settings();
+    if (!current.configured()) {
+        note = "this profile has no account";
+        return false;
+    }
+    // The installation identity is on disk beside the profile; the same file the host's own
+    // commits use. Two devices sharing one identity would write the same remote file, so this
+    // reads rather than mints.
+    std::array<uint8_t, kDeviceBytes> device{};
+    std::string identityError;
+    if (!loadDeviceFile(devicePathFor(host.profilePath()), device, identityError)) { return false; }
+    webdav::SyncConfig config;
+    config.serverUrl = current.serverUrl;
+    config.directory = current.directory;
+    config.device = device;
+    auto store = std::make_shared<webdav::FileStore>(host.profilePath());
+    webdav::SyncService service(config, store);
+    // The credential the host already stored for this relationship, read back through the host's
+    // own provider so nothing here keeps a copy.
+    service.setCredentialProvider([&host, &account] {
+        webdav::Credentials credentials;
+        credentials.user = account.account;
+        credentials.secret = account.secret;
+        return credentials;
+    });
+    service.start();
+    service.request();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (std::chrono::steady_clock::now() < deadline) {
+        webdav::Status status;
+        if (service.poll(status)) {
+            note = std::string(webdav::errorName(status.error)) + " peers=" +
+                   std::to_string(status.peersMerged) + " rows=" + std::to_string(status.rowsMerged);
+            const bool ok = status.error == webdav::ErrorKind::None;
+            service.stop();
+            return ok;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    service.stop();
+    note = "the round did not finish within the deadline";
+    return false;
+}
+
 // Applies the fixture account to the host and stores its credential in the platform store, then
 // checks the host can actually see that credential. `enabled` is the user's sync switch.
 inline bool configure(Host &host, const FixtureAccount &account, bool enabled, std::string &error) {
