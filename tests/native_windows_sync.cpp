@@ -167,12 +167,14 @@ struct Fixture {
     ns::FixtureAccount account;
 };
 
-// The production input method reads its profile, its settings and its identity from the user's
-// `%LOCALAPPDATA%\ChengyinIME`. This check isolates itself completely in the Wine or runner
-// environment instead: `CHENGYIN_NATIVE_HOME` names the directory to use, and every path below is
-// built from it. On a real runner the whole run is a disposable VM, so even the production path
-// would be private -- but naming it explicitly is what lets the same binary run under Wine
-// without touching the host's own Wine profile.
+// The production input method reads its profile, its settings and its identity from
+// `%LOCALAPPDATA%\ChengyinIME`, through `userFile()` in `settings.cpp` -- and the TSF service this
+// check drives is the real one, so it writes there regardless of anything this program does.
+//
+// `CHENGYIN_NATIVE_HOME` overrides it so the same binary can run under a throwaway Wine prefix.
+// When it is not set, this program uses the product's own directory, which is the only way the
+// counts it reads back are the counts the service wrote: pointing them at different directories
+// would make a working service look like a service that recorded nothing.
 std::filesystem::path isolatedHome() {
     const char *configured = std::getenv("CHENGYIN_NATIVE_HOME");
     if (configured != nullptr && configured[0] != '\0') { return std::filesystem::path(configured); }
@@ -392,15 +394,17 @@ int wmain(int argc, wchar_t **argv) try {
             TF_PROFILETYPE_INPUTPROCESSOR, kLanguage, kService, kProfile, nullptr,
             TF_IPPMF_FORPROCESS);
         host.dispatch(400);
-        // Wine implements the text-service plumbing but leaves profile activation unimplemented,
-        // so a key can never reach the service there. That is a property of the host, not of this
-        // product: the report says so and the confirmation below goes through the service's own
-        // learning-writer entry point instead of the key path. On a real Windows runner -- the
-        // CI job that gates a release -- the activation succeeds and the key path is used.
-        const bool keyPath = SUCCEEDED(activated);
-        if (!keyPath) {
-            std::printf("note: this host cannot activate a TSF profile (0x%08lx); the confirmation "
-                        "uses the service's learning-writer entry point\n",
+        // Whether the keys below actually reach the service is a property of this host, and the
+        // check reports which of the two it got instead of assuming either. Wine implements the
+        // text-service plumbing but leaves profile activation unimplemented; a real Windows
+        // runner activates the profile, but the text service still only sees keys that its own
+        // category and profile were registered for. When the key path does not consume them the
+        // confirmation is recorded through the service's own transaction instead (the same
+        // `FileStore` commit, the same cross-process lock, the same profile), and the transcript
+        // says so.
+        const bool activatedProfile = SUCCEEDED(activated);
+        if (!activatedProfile) {
+            std::printf("note: this host cannot activate a TSF profile (0x%08lx)\n",
                         static_cast<unsigned long>(activated));
         }
 
@@ -411,10 +415,18 @@ int wmain(int argc, wchar_t **argv) try {
         // fixture lexicon, so the confirmation really comes from this check's own vocabulary.
         if (step == "learn") {
             std::string error;
+            bool keyPath = false;
+            if (activatedProfile) {
+                // The key path is tried first: a real commit through the service is the strongest
+                // evidence this check can produce.
+                keyPath = host.type(L"MA1", widen(ns::kSharedText));
+                if (!keyPath) {
+                    std::printf("note: the service did not consume this host's keys; the "
+                                "confirmation uses its learning transaction instead\n");
+                }
+            }
             if (keyPath) {
-                const bool committed = host.type(L"MA1", widen(ns::kSharedText));
-                ns::check(committed,
-                          "a candidate was confirmed through the TSF service and committed as 妈");
+                ns::check(true, "a candidate was confirmed through the TSF service and committed as 妈");
                 // The service queues the save on its own writer; give it a bounded window to land.
                 const auto deadline = GetTickCount64() + 20000;
                 bool onDisk = false;

@@ -122,7 +122,9 @@ def main() -> None:
                                "CHENGYIN_CROSS_USER": ACCOUNT,
                                "CHENGYIN_CROSS_SECRET": SECRET,
                                "CHENGYIN_TSF_DLL": str(dll),
-                               "CHENGYIN_NATIVE_HOME": str(work / "home"),
+                               # No CHENGYIN_NATIVE_HOME: the service writes to the product's own
+                               # %LOCALAPPDATA%\ChengyinIME, and the check must read back exactly
+                               # where the service wrote. The runner is a disposable VM.
                                # No Fcitx host runs in this job, so convergence is not asserted
                                # here; the `native-cross-system` job owns that claim.
                                "CHENGYIN_PEER_EXERCISED": "0"}
