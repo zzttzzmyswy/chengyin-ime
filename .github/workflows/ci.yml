@@ -127,7 +127,7 @@ jobs:
           fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev libcurl4-openssl-dev
           libsecret-1-dev gnome-keyring dbus dbus-x11
           extra-cmake-modules cmake ninja-build
-          g++-mingw-w64-x86-64-posix mingw-w64-tools wine64 wine32 xvfb openssl
+          g++-mingw-w64-x86-64-posix mingw-w64-tools wine64 xvfb openssl
       - name: Build the Rust core for both hosts
         run: |
           cargo build --release -p chengyin-ffi --locked

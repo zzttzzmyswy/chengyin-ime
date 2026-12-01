@@ -259,7 +259,27 @@ int wmain(int argc, wchar_t **argv) try {
     std::filesystem::create_directories(work);
 
     // The real DLL. `CHENGYIN_TSF_DLL` is set by the runner to the built or installed module.
-    const std::filesystem::path dll = environmentRequired("CHENGYIN_TSF_DLL");
+    //
+    // A POSIX shell -- the MSYS one on a Windows runner -- hands over `/d/a/...` while the Windows
+    // API wants `D:\\a\\...`, and `LoadLibrary` does not translate. `cygpath` is the tool that
+    // shell ships for exactly this, and its absence is the same as "already a Windows path".
+    std::string dllSetting = environmentRequired("CHENGYIN_TSF_DLL");
+    if (!dllSetting.empty() && (dllSetting[0] == '/' || dllSetting.find('/') != std::string::npos)) {
+        std::string command = "cygpath -w \"" + dllSetting + "\"";
+        if (FILE *pipe = _popen(command.c_str(), "r")) {
+            char buffer[4096]{};
+            if (std::fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+                std::string converted(buffer);
+                while (!converted.empty() &&
+                       (converted.back() == '\n' || converted.back() == '\r')) {
+                    converted.pop_back();
+                }
+                if (!converted.empty()) { dllSetting = converted; }
+            }
+            _pclose(pipe);
+        }
+    }
+    const std::filesystem::path dll = dllSetting;
     const auto home = isolatedHome();
     require(!home.empty(), "a private profile directory");
     std::filesystem::create_directories(home);
