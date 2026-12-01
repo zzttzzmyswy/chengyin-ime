@@ -1,0 +1,32 @@
+name: Android development APK
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: platforms/android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - name: Install build tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+      - name: Build both ABIs and run unit tests
+        run: ./gradlew assembleDebug testDebugUnitTest assembleDebugAndroidTest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chengyin-android-debug
+          path: platforms/android/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

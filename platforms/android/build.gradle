@@ -1,0 +1,45 @@
+plugins {
+    id 'com.android.application' version '8.12.0'
+    id 'org.jetbrains.kotlin.android' version '2.2.10'
+}
+
+def versionInfo = new groovy.json.JsonSlurper().parse(file('../../version.json'))
+android {
+    androidResources { noCompress += 'mswydict' }
+    namespace 'org.chengyin.ime'
+    compileSdk 35
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    ndkVersion '28.2.13676358'
+    defaultConfig {
+        applicationId 'org.chengyin.ime'
+        minSdk 26
+        targetSdk 35
+        versionCode versionInfo.preview
+        versionName "${versionInfo.version}-preview${versionInfo.preview}"
+        testInstrumentationRunner 'android.test.InstrumentationTestRunner'
+    }
+    sourceSets.main.assets.srcDir layout.buildDirectory.dir('generated/assets')
+    sourceSets.main.jniLibs.srcDir layout.buildDirectory.dir('generated/native')
+}
+dependencies { testImplementation 'junit:junit:4.13.2' }
+def assets = tasks.register('dictionaryAssets', Copy) {
+    from '../../data'
+    include 'daily.mswydict', 'dictionary-notices.txt', 'README.md', 'dictionary-release.json', 'sources/*/LICENSE', 'sources/*/SOURCE.json', 'sources/*/README.md'
+    into layout.buildDirectory.dir('generated/assets')
+}
+def nativeBuild = tasks.register('nativeLibraries', Exec) {
+    environment 'NDK', new File(android.sdkDirectory, "ndk/${android.ndkVersion}")
+    commandLine 'bash', 'build-native.sh'
+}
+tasks.named('preBuild') { dependsOn assets, nativeBuild }
+
+// Legacy instrumentation classes live in the API 26 system image.
+dependencies {
+    androidTestCompileOnly files(['base', 'runner'].collect {
+        new File(android.sdkDirectory, "platforms/android-35/optional/android.test.${it}.jar")
+    })
+}
+tasks.register('isolatedImeTest', Exec) {
+    dependsOn 'assembleDebug', 'assembleDebugAndroidTest'
+    commandLine 'bash', 'test-emulator.sh'
+}

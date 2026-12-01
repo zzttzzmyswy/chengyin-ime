@@ -1,5 +1,9 @@
 # 项目状态
 
+## Android 首个开发 APK（preview44）
+
+Android 端通过 Kotlin InputMethodService 和 JNI 调用共享 Rust 解码器。开发包内置完整 r5 词库，支持全拼、点选候选、删除与取消，编辑框分别持有独立会话。构建和 API 26 模拟器验收入口见 [Android 说明](../platforms/android/README.md)。Pixel 5 / API 36、持久学习和 WebDAV 互通留待后续验收。
+
 ## 桌面同步目录切换（preview43 候选，MYS-3197）
 
 持锁宿主将活动同步档案的标识保存到 `<profile>.sync.scope`。切换服务、目录或账户时，
