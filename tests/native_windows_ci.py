@@ -95,6 +95,14 @@ def main() -> None:
     if os.name != "nt":
         parser.error("the Windows role needs Windows: use tests/native_sync_check.sh --windows")
 
+    print(f"workspace={Path.cwd()} build={args.build} platforms={args.platforms_dir}", flush=True)
+    if args.artifacts:
+        args.artifacts = args.artifacts.resolve()
+        print(f"artefacts will be written to {args.artifacts}", flush=True)
+    if args.peer_envelope:
+        args.peer_envelope = args.peer_envelope.resolve()
+        print(f"peer envelope: {args.peer_envelope} "
+              f"(exists={args.peer_envelope.is_file()})", flush=True)
     driver = args.platforms_dir / "windows_native_sync.exe"
     dll = args.platforms_dir / "chengyin_tsf.dll"
     for required in (driver, dll):
