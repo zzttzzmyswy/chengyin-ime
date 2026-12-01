@@ -105,13 +105,21 @@ def main() -> None:
             # The ephemeral runner is elevated, so its machine root store accepts an unattended
             # import; the CA is removed in the same `finally` that stops the server.
             run("certutil", "-f", "-addstore", "Root", work / "ca.cer")
+            # The TSF profile cannot be activated until the DLL is registered, and the installer
+            # lifecycle test that runs later in this job requires an unregistered machine. So this
+            # registers for the length of the check and removes the registration in the same
+            # `finally` -- `DllUnregisterServer` reverses exactly what it wrote.
+            run("regsvr32", "/s", dll)
             try:
                 environment = {**os.environ,
                                "CHENGYIN_CROSS_SERVER": url,
                                "CHENGYIN_CROSS_USER": ACCOUNT,
                                "CHENGYIN_CROSS_SECRET": SECRET,
                                "CHENGYIN_TSF_DLL": str(dll),
-                               "CHENGYIN_NATIVE_HOME": str(work / "home")}
+                               "CHENGYIN_NATIVE_HOME": str(work / "home"),
+                               # No Fcitx host runs in this job, so convergence is not asserted
+                               # here; the `native-cross-system` job owns that claim.
+                               "CHENGYIN_PEER_EXERCISED": "0"}
                 failures = 0
                 for step in ("introduce", "learn", "exchange", "exchange", "verify"):
                     print(f"--- windows {step}", flush=True)
@@ -123,6 +131,7 @@ def main() -> None:
                 counts = (work / "state/counts-windows-verify.json").read_text()
                 print(counts, flush=True)
             finally:
+                run("regsvr32", "/s", "/u", dll, check=False)
                 run("certutil", "-delstore", "Root", thumbprint, check=False)
         finally:
             server.terminate()
