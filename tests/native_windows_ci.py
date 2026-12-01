@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import shutil
 from pathlib import Path
 import ssl
 import subprocess
@@ -141,6 +142,12 @@ def main() -> None:
             finally:
                 run("regsvr32", "/s", "/u", dll, check=False)
                 run("certutil", "-delstore", "Root", thumbprint, check=False)
+                # This step runs before the installer-lifecycle checks, and those require a runner
+                # with no existing product or personal-data directory. The service wrote into the
+                # product's own `%LOCALAPPDATA%\ChengyinIME` (that is the only directory whose
+                # counts are the service's), so it has to go again here.
+                profile = Path(os.environ["LOCALAPPDATA"]) / "ChengyinIME"
+                shutil.rmtree(profile, ignore_errors=True)
         finally:
             server.terminate()
             server.wait(timeout=10)
