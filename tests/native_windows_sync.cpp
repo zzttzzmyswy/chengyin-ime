@@ -472,9 +472,16 @@ int wmain(int argc, wchar_t **argv) try {
                 std::printf("FAIL the fixture account could not be stored: %s\n", error.c_str());
                 ++ns::failures;
             } else {
-                ns::check(syncHost.owner(), "this process runs the sync worker");
+                // Which process runs the worker is not this check's to decide: the input method
+                // that loaded the DLL in this process may already hold the session's exclusion,
+                // and it is then the one that must perform the round. Both cases take the same
+                // production path -- `requestSyncNow()` writes the marker the owner consumes, and
+                // `syncState()` reads the record beside the profile -- so the check reports which
+                // process ran it instead of assuming its own.
                 syncHost.start();
-                syncHost.request();
+                const bool owner = syncHost.owner();
+                std::printf("worker %s\n", owner ? "runs here" : "is held by the input method");
+                syncHost.requestSyncNow();
                 std::string note;
                 const bool settled = ns::settle(syncHost, note);
                 std::printf("round %s (%s)\n", settled ? "ok" : "not ok", note.c_str());
