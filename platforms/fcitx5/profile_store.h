@@ -39,6 +39,14 @@ struct ProfileStoreStats {
 // file, fsync, rename, directory fsync). The input thread only copies bytes into
 // the queue -- reading, serialization, fsync and rename never run there.
 //
+// The sync worker writes the same file through `FileStore` (webdav_sync), so this
+// store is also its transaction seam: `adoptExternal` tells the worker's own view
+// of the disk what the sync layer just published, and `publish`/`readBack` let the
+// sync layer write through the writer that owns this file instead of beside it.
+// Without that handover the writer's own "the file changed under me" guard fires
+// on every save after a sync round, and the selections of that whole session are
+// lost -- which is exactly what a clear followed by another selection showed.
+//
 // Linux runs one plugin process, so unlike Windows this class needs no
 // cross-process lock and no destructive-generation or revision channels: the
 // engine that owns this store is its only writer, and reload() is how a clear or
@@ -62,6 +70,9 @@ public:
     // False when there is nowhere to persist to. That is not the same as the file
     // being damaged; `warning()` says which.
     bool available() const { return !path_.empty(); }
+    // The file this store owns. The sync host keeps its settings, installation identity and
+    // parked per-account queues beside it, so one directory describes one installation.
+    const std::string &path() const { return path_; }
     // The file's own bytes when they were usable, empty when it was absent or
     // unusable. Hand this to chengyin_profile_new.
     const std::vector<uint8_t> &initialBytes() const { return adopted_; }
@@ -85,6 +96,21 @@ public:
     // by timeoutMs. False means the bound was reached, not that data was lost: the
     // caller's own in-memory profile still has every selection.
     bool flush(uint64_t timeoutMs);
+
+    // ---- the sync layer's transaction seam ----
+    //
+    // The WebDAV worker commits through `FileStore`, which publishes this very
+    // file. Telling this store what landed is what keeps its own external-change
+    // guard meaningful: the guard exists to refuse publishing over an edit this
+    // store did not make, and a sync commit is an edit it has now been told about.
+    // Called with `bytes` as published (the complete new profile). The master copy
+    // and its `adopted_` baseline move to those bytes, so a selection queued after
+    // the sync result is recorded on top of it rather than on the pre-sync copy.
+    void adoptExternal(const std::vector<uint8_t> &bytes);
+    // The bytes this store would write for the batch it holds. Used by the sync
+    // layer when it has to publish a profile: it goes through this store, so the
+    // result and an ordinary save share one queue and one baseline.
+    void publish(const std::vector<uint8_t> &bytes);
 
 private:
     // CHENGYIN_MAX_INPUT_BYTES and CHENGYIN_MAX_TEXT_BYTES, plus the NUL the ABI
@@ -116,6 +142,10 @@ private:
     // joins the thread before any member is destroyed, so it may safely touch
     // `shared_`, `path_` and `policy_`.
     void run();
+    // Rebase the worker's master and its disk baseline on what the file now holds,
+    // when something other than this store published it (the sync worker's
+    // `FileStore`). A no-op for an unchanged file.
+    void refreshFromDisk();
     // Publishes one serialized profile as a temporary file plus fsync plus rename
     // plus directory fsync. `generation` is the value the batch was collected
     // under; a mismatch means reload() replaced the file meanwhile, so the batch is

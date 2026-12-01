@@ -3,6 +3,7 @@
 #include "common.h"
 #include "preferences.h"
 #include <algorithm>
+#include <functional>
 #include <vector>
 #include <condition_variable>
 #include <mutex>
@@ -17,7 +18,8 @@ class LearningWriter {
   public:
     // The retry budget is injectable so regressions exercise recovery and
     // exhaustion deterministically instead of waiting out the production budget.
-    explicit LearningWriter(std::wstring path, LearningRetryPolicy policy = {});
+    explicit LearningWriter(std::wstring path, LearningRetryPolicy policy = {},
+                            std::function<void()> saved = {});
     ~LearningWriter();
     bool enqueue(const uint8_t *, size_t, const uint8_t *, size_t, uint32_t matchingFlags = 0);
     DWORD generation() const { return epoch_.current(); }
@@ -46,6 +48,7 @@ class LearningWriter {
     std::wstring path_;
     LearningEpoch epoch_;
     LearningRetryPolicy policy_;
+    std::function<void()> saved_;
     mutable std::mutex mutex_;
     std::condition_variable wake_;
     // Fixed-size ring allocated once before the worker starts, outside the

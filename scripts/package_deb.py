@@ -61,9 +61,13 @@ def build(args):
             f"Package: {PACKAGE}\nArchitecture: any\nDescription: Chengyin pinyin development preview\n"
         )
         command = ["dpkg-shlibdeps", "-O", "--warnings=0", "-e" + str(modules[0])]
-        validator = stage / "usr/libexec/chengyin-dictionary-validate"
-        if validator.is_file():
-            command.append("-e" + str(validator))
+        # Every shipped executable is resolved, so the package's Depends cover what the sync
+        # password entry point links (libsecret) as well as the module itself.
+        for extra in ("usr/libexec/chengyin-dictionary-validate", "usr/bin/chengyin-dictionary",
+                      "usr/bin/chengyin-sync"):
+            candidate = stage / extra
+            if candidate.is_file():
+                command.append("-e" + str(candidate))
         command.extend("-l" + str(path.resolve()) for path in args.library_dir)
         if args.shlibs_local:
             command.append("-L" + str(args.shlibs_local.resolve()))
@@ -100,10 +104,10 @@ def build(args):
         # readable by the non-root Fcitx process after installation.
         for directory in [stage, *[p for p in stage.rglob("*") if p.is_dir()]]:
             directory.chmod(0o755)
+        executables = {modules[0], stage / "usr/libexec/chengyin-dictionary-validate",
+                       stage / "usr/bin/chengyin-dictionary", stage / "usr/bin/chengyin-sync"}
         for path in files + list(control_dir.iterdir()):
-            executable = path == modules[0] or path in (stage / "usr/bin/chengyin-dictionary",
-                                                        stage / "usr/libexec/chengyin-dictionary-validate")
-            path.chmod(0o755 if executable else 0o644)
+            path.chmod(0o755 if path in executables else 0o644)
         run(["dpkg-deb", "--root-owner-group", "-Zxz", "--build", str(stage), str(output)])
     print(output)
     return output

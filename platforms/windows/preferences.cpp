@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "preferences.h"
+#include "../common/windows_profile_lock.h"
 #include "settings.h"
 #include <algorithm>
 #include <cstring>
@@ -9,24 +10,6 @@
 #include <array>
 #include <bcrypt.h>
 namespace chengyin {
-namespace {
-struct Lock {
-    HANDLE handle = CreateMutexW(nullptr, FALSE, L"Local\\ChengyinIME.UserPreferences");
-    bool held = false;
-    Lock() {
-        if (handle) {
-            DWORD result = WaitForSingleObject(handle, 5000);
-            held = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
-        }
-    }
-    ~Lock() {
-        if (held)
-            ReleaseMutex(handle);
-        if (handle)
-            CloseHandle(handle);
-    }
-};
-}
 std::wstring userFile(const wchar_t *name, bool create) {
     auto path = customDictionaryPath(create);
     const auto slash = path.find_last_of(L'\\');
@@ -191,7 +174,7 @@ bool savePreferences(const std::wstring &path, const Preferences &p) {
     bytes[0] = 0xff;
     bytes[1] = 0xfe;
     std::memcpy(bytes.data() + 2, text.data(), text.size()*sizeof(wchar_t));
-    Lock lock;
+    WindowsProfileLock lock;
     const bool ok = lock.held && atomicWrite(path, bytes);
     if (ok)
         notifyConfiguration();
@@ -295,7 +278,7 @@ ProfileUpdate updateProfile(const std::wstring &path, const uint8_t *key, size_t
 }
 ProfileUpdate updateProfile(const std::wstring &path, const LearningSelection &selection, const DWORD *expectedEpoch,
                             uint32_t matchingFlags, DWORD &writtenRevision) {
-    Lock lock;
+    WindowsProfileLock lock;
     if (!lock.held)
         return ProfileUpdate::retry;
     LearningEpoch epoch(profileEpochName(path).c_str());
@@ -331,7 +314,7 @@ bool importProfile(const std::wstring &source, const std::wstring &target) {
     auto *profile = chengyin_profile_new(bytes.data(), bytes.size());
     if (!profile)
         return false;
-    Lock lock;
+    WindowsProfileLock lock;
     LearningEpoch epoch(profileEpochName(target).c_str());
     bool ok = lock.held && epoch.valid() && saveProfile(target, profile);
     if (ok) {
@@ -342,7 +325,7 @@ bool importProfile(const std::wstring &source, const std::wstring &target) {
     return ok;
 }
 bool clearProfile(const std::wstring &path) {
-    Lock lock;
+    WindowsProfileLock lock;
     if (!lock.held)
         return false;
     LearningEpoch epoch(profileEpochName(path).c_str());

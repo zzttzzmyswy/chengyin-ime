@@ -14,7 +14,7 @@
 # Before publishing stable, require vercmp(stable, highest published preview) > 0
 # (e.g. a higher base version, or a retained epoch on the same base).
 pkgname=fcitx5-chengyin
-pkgver=0.1.0.preview42
+pkgver=0.1.0.preview43
 pkgrel=1
 pkgdesc="Chengyin IME (preview) - Fcitx 5 full-pinyin input method with a bundled lexicon"
 arch=('x86_64')
@@ -22,21 +22,23 @@ url="https://github.com/zzttzzmyswy/chengyin-ime"
 # Code is GPL-3.0-or-later; the bundled lexicon is built from Apache-2.0 (Rime
 # pinyin-simp) and MIT (jieba, THUOCL, phrase-pinyin-data) sources.
 license=('GPL-3.0-or-later' 'Apache-2.0' 'MIT')
-# Runtime links come from the built module: libFcitx5{Core,Config,Utils} belongs
-# to fcitx5, libstdc++/libgcc_s to gcc-libs, and libc/libm to glibc. The Rust
-# core is linked statically, so no separate chengyin shared library is required.
-depends=('fcitx5' 'gcc-libs' 'glibc' 'glib2' 'python' 'ca-certificates')
+# Runtime links come from the built module and `chengyin-sync`: libFcitx5{Core,Config,Utils}
+# belongs to fcitx5, libstdc++/libgcc_s to gcc-libs, libc/libm to glibc. Both link libsecret for the
+# Secret Service, and both link libcurl for the WebDAV transport. The Rust core is linked
+# statically, so no separate chengyin shared library is required.
+depends=('fcitx5' 'gcc-libs' 'glibc' 'glib2' 'libsecret' 'curl' 'python' 'ca-certificates')
 optdepends=('systemd: daily user timer for opt-in dictionary subscriptions')
-# The updater uses Python and the addon uses GLib to verify cached data.
-makedepends=('cargo' 'cmake')
-checkdepends=('dbus' 'curl' 'openssl')
+# The updater uses Python and the addon uses GLib to verify cached data. libsecret and curl are
+# build-time requirements as well: the module and `chengyin-sync` link them.
+makedepends=('cargo' 'cmake' 'pkgconf')
+checkdepends=('dbus' 'curl' 'openssl' 'gnome-keyring')
 options=('!debug')
-# Pin the reviewed preview42 candidate even before its release tag exists, at the
+# Pin the reviewed preview43 candidate even before its release tag exists, at the
 # commit that carries this cycle's final implementation.
 # README.arch is part of this outer recipe and is shipped with the PKGBUILD.
-_commit=d44fe0d903d79227734ea5f67fd7f4ed738c257d
+_commit=ff7f3c20791a5413ffb2bd59dcd2fd05d403d1a4
 source=("$pkgname-$_commit.tar.gz::$url/archive/$_commit.tar.gz" 'README.arch')
-sha256sums=('e944a9188cee670614cfcf3e919411c7a9a52c026a22304f2c2b42dc4eec7042'
+sha256sums=('1be88f5b9903c0e1638c93d876393fb8ec38e849cfdc1607e479deb3ef5a3c8a'
             'c5fa816da5b4fa349a78cfe311934577529811e34fc42ab5387ef7c1d562ed66')
 
 prepare() {

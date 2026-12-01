@@ -12,6 +12,7 @@
 #include "dictionary_loader.h"
 #include "profile_store.h"
 #include "punctuation.h"
+#include "sync_host.h"
 #include "chengyin_ime.h"
 
 namespace fcitx {
@@ -147,10 +148,17 @@ public:
     // uiManager is where the two status-area actions are registered. It stays
     // optional so a test can build an Engine without a framework Instance; the
     // actions are then still created and driven, only not published to a UI.
+    //
+    // caBundlePath is empty in the plugin, which means the system trust store. It exists for the
+    // same reason the shared host has one: the cross-system check talks to an isolated loopback
+    // server with a throwaway certificate, and the card forbids pointing a test at a real service.
+    // It is a constructor argument, never read from a file the user can edit, so a shipped build
+    // cannot be talked into trusting something else.
     explicit Engine(fcitx::InputContextManager &manager, fcitx::EventLoop &loop,
                     std::string defaultDictionaryPath = CHENGYIN_DEFAULT_DICTIONARY_PATH,
                     std::string profilePath = DefaultProfilePath(),
-                    LearningRetryPolicy policy = {}, fcitx::UserInterfaceManager *uiManager = nullptr);
+                    LearningRetryPolicy policy = {}, fcitx::UserInterfaceManager *uiManager = nullptr,
+                    std::string caBundlePath = {});
     ~Engine() override;
     void reloadConfig() override;
     void initializeConfig(const std::string &packagedBinary);
@@ -207,6 +215,38 @@ public:
     // Blocks until everything confirmed so far has reached the disk, bounded by
     // timeoutMs. Only a test needs this: the input path never waits for the store.
     bool flushLearning(uint64_t timeoutMs);
+    // ---- Multi-device learning sync (stage 2, MYS-3170) ----
+    //
+    // The WebDAV sync this addon runs is the shared desktop one: `sync::Host` owns the settings,
+    // the installation identity, the session-wide worker election and the parked per-account
+    // queues, and `webdav::SyncService` does the transport. What the adapter adds is the two
+    // things only it can do — it feeds the sync a credential read from the Secret Service on
+    // demand, and it adopts a merged profile only between compositions.
+    //
+    // `sync_` is null when a profile could not be located: with nowhere to persist, a merged
+    // profile would have nowhere to live either, and learning is already off in that case.
+    sync::Host *syncHost() { return sync_.get(); }
+    // Reads the sync options out of the configuration just loaded and hands them to the host.
+    // Never touches the network and never reads the credential store.
+    void adoptSyncSettings();
+    // Asks the owning process for a round because learning advanced. Non-blocking; a session
+    // that is not the elected owner simply records nothing here and relies on its own reload
+    // path, which is how two applications share one merged profile without two workers.
+    void requestSync();
+    // Takes a finished round's merged profile and publishes it to idle sessions. Called on the
+    // event loop, never on a key event.
+    void pollSync();
+    // True while the owning process is running a round. A test asserts the engine never blocks
+    // a key event on it.
+    bool syncBusy() const;
+    // The last round's status, for the settings page and for tests.
+    bool lastSyncStatus(webdav::Status &out) const;
+    // "清除学习记录", the one operation the product decision on MYS-3145 defines: with sync off it
+    // empties this copy only, with it on it also queues the same clear for the synced history of
+    // this account. Purely local work — the network part is finished by the owning process — so
+    // this is safe to call from a settings action while offline. The new (empty) profile is
+    // published to every idle session before this returns.
+    webdav::ClearOutcome clearLearning(std::string &error);
     void keyEvent(const fcitx::InputMethodEntry &, fcitx::KeyEvent &event) override;
     void reset(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) override;
     // Where learning is persisted: the package's own Fcitx data directory followed
@@ -289,6 +329,9 @@ private:
     // where no framework Instance exists; the actions still exist and still work,
     // they are just not published to a UI.
     fcitx::UserInterfaceManager *uiManager_ = nullptr;
+    // Empty in the plugin (the system trust store). Non-empty only for the cross-system check,
+    // whose isolated server presents a throwaway certificate.
+    std::string caBundlePath_;
     // The status-area actions. They are engine-wide objects, not per-context: the
     // text and icon they carry describe the CURRENT context, which is the one the
     // status area is asking about, and the click handler reads that context back
@@ -326,8 +369,18 @@ private:
     // Empty until the store has been constructed. Constructed in the initializer
     // list so a damaged stored file is known before the first key arrives.
     std::string profileWarning_;
+    // The desktop sync host (stage 2, MYS-3170). Null when there is no profile path to sync:
+    // with nowhere to persist there is nothing a merged profile could be published to, and
+    // learning is already off in that case. Declared before `dispatcher_` because the host is
+    // stopped in the destructor body before the dispatcher detaches.
+    std::unique_ptr<sync::Host> sync_;
+    // Bumped by every request, so a poll that finds a newer round than the one this process
+    // already adopted can tell whether there is anything to publish.
+    uint64_t syncAdopted_ = 0;
     fcitx::EventDispatcher dispatcher_;
     std::unique_ptr<fcitx::EventSourceTime> subscriptionTimer_;
+    // Publishes a finished sync round on the event loop (stage 2, MYS-3170).
+    std::unique_ptr<fcitx::EventSourceTime> syncTimer_;
     std::string subscriptionMarker_;
     std::unique_ptr<DictionaryLoader> loader_;
     fcitx::FactoryFor<State> factory_;

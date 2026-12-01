@@ -21,6 +21,10 @@ BASE_FILES = {
     "usr/share/fcitx5/inputmethod/chengyin.conf",
     "usr/share/doc/fcitx5-chengyin/copyright",
     "usr/share/doc/fcitx5-chengyin/README.Debian",
+    # The sync password entry point (stage 2, MYS-3170). It is part of the base payload rather
+    # than the lexicon's: it exists whenever the module does, and it is what puts a WebDAV
+    # password into the Secret Service without it ever reaching conf/chengyin.conf.
+    "usr/bin/chengyin-sync",
 }
 LEXICON_FILES = {
     "usr/share/chengyin/daily.tsv",

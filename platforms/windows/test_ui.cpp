@@ -16,11 +16,17 @@
 #include <vector>
 namespace chengyin {
 HINSTANCE module = nullptr;
+// Defined by settings_ui.cpp: the number of settings pages this build offers.
+extern const size_t kSettingsPageCount;
+
 LONG objects = 0;
 }
 namespace {
 std::wstring captureDirectory;
 int stage = 0;
+// The page sweep is sized from the count the window itself uses, so adding a page cannot leave this
+// fixture silently testing one fewer than the UI offers.
+const int kPages = static_cast<int>(chengyin::kSettingsPageCount);
 void require(bool ok, const char *why) {
     if (!ok) {
         std::fprintf(stderr, "UI FAIL: %s\n", why);
@@ -99,7 +105,7 @@ void capture(HWND window, const wchar_t *name) {
 HWND embedded[3] {};
 void choosePage(HWND window, int page) {
     HWND tab = GetDlgItem(window, 10);
-    require(tab && SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 8, "eight native tabs accessible");
+    require(tab && SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 9, "nine native tabs accessible");
     SendMessageW(tab, TCM_SETCURSEL, page, 0);
     NMHDR note{tab, 10, TCN_SELCHANGE};
     SendMessageW(window, WM_NOTIFY, 10, reinterpret_cast<LPARAM>(&note));
@@ -179,7 +185,7 @@ void CALLBACK inspect(HWND, UINT, UINT_PTR timer, DWORD) {
     ScreenToClient(window, &point);
     require(ChildWindowFromPointEx(window, point, CWP_SKIPINVISIBLE) == pane,
             "content pane stays above tab background");
-    if (stage < 8) {
+    if (stage < kPages) {
         if (stage == 6) {
             const auto index = chengyin::userFile(L"official-index", true);
             const auto missing = std::to_string(CHENGYIN_DATA_REVISION + 2);
@@ -189,7 +195,7 @@ void CALLBACK inspect(HWND, UINT, UINT_PTR timer, DWORD) {
         choosePage(window, stage);
         SendMessageW(window, WM_THEMECHANGED, 0, 0);
         checkFonts(window);
-        const int expected[] {204, 301, 303, 401, 501, 701, 601, 801};
+        const int expected[] {204, 301, 303, 401, 501, 701, 601, 801, 901};
         require(GetDlgItem(pane, expected[stage]), "all settings groups available");
         if (stage == 6) {
             const auto fallback = L"新开应用使用基础词库 r" + std::to_wstring(CHENGYIN_DATA_REVISION) + L"（内置）";
@@ -232,6 +238,54 @@ void CALLBACK inspect(HWND, UINT, UINT_PTR timer, DWORD) {
                 SendMessageW(pane,WM_COMMAND,MAKEWPARAM(id,BN_CLICKED),reinterpret_cast<LPARAM>(check));
             }
         }
+        if (stage == 8) {
+            // The sync page is structural only here: every control exists, the password field is
+            // masked and starts empty, and the switch is off for a fresh profile. Behaviour that
+            // needs a credential store is asserted by `windows_sync_test`, which does not depend
+            // on this window at all.
+            require(GetDlgItem(pane, 901) && GetDlgItem(pane, 902) && GetDlgItem(pane, 903) &&
+                        GetDlgItem(pane, 904) && GetDlgItem(pane, 905) && GetDlgItem(pane, 906) &&
+                        GetDlgItem(pane, 907) && GetDlgItem(pane, 908) && GetDlgItem(pane, 909),
+                    "sync page exposes the switch, four fields, three actions and the clear button");
+            HWND password = GetDlgItem(pane, 905);
+            require((GetWindowLongPtrW(password, GWL_STYLE) & ES_PASSWORD) != 0,
+                    "the password field is masked");
+            require(GetWindowTextLengthW(password) == 0,
+                    "the password field is never filled from a stored secret");
+            require(SendMessageW(GetDlgItem(pane, 901), BM_GETCHECK, 0, 0) == BST_UNCHECKED,
+                    "sync defaults to off for a fresh profile");
+            // The fields start from the saved settings, which for a fresh profile is the shipped
+            // directory and no account: nothing here invents an address the user never typed.
+            wchar_t account[64]{};
+            GetWindowTextW(GetDlgItem(pane, 904), account, static_cast<int>(std::size(account)));
+            require(account[0] == 0, "no account is shown before one is configured");
+            // The page is longer than one viewport, like the learning page: the fields and the
+            // three actions have to be reachable by scrolling, and the layout check above already
+            // proved they do not overlap.
+            SendMessageW(pane, WM_VSCROLL, SB_BOTTOM, 0);
+            checkLayout(pane);
+            capture(window, L"settings-sync-fields");
+            SendMessageW(pane, WM_VSCROLL, SB_TOP, 0);
+            // A real Nextcloud/Davfs-style root is far longer than the field; it must stay a
+            // single line the user can scroll inside, not wrap or push the layout around.
+            const std::wstring longAddress =
+                L"https://dav.example.com/remote.php/dav/files/zzt18920306863/"
+                L"ChengyinIm/Learning/Devices/Primary";
+            SetWindowTextW(GetDlgItem(pane, 902), longAddress.c_str());
+            wchar_t typed[512]{};
+            GetWindowTextW(GetDlgItem(pane, 902), typed, static_cast<int>(std::size(typed)));
+            require(longAddress == typed, "a long service root survives the field");
+            checkLayout(pane);
+            capture(window, L"settings-sync-long-address");
+            SetWindowTextW(GetDlgItem(pane, 902), L"");
+            // The theme machinery has to keep working while this page is the visible one: a
+            // re-theme rebuilds every child, and `checkFonts` asserts each control still owns a
+            // live font afterwards.
+            SendMessageW(window, WM_THEMECHANGED, 0, 0);
+            checkFonts(window);
+            checkLayout(pane);
+            capture(window, L"settings-sync-themed");
+        }
         if (stage == 5) {
             for (int i = 0; i < 3; ++i)
                 embedded[i] = GetDlgItem(pane, 701 + i);
@@ -245,7 +299,7 @@ void CALLBACK inspect(HWND, UINT, UINT_PTR timer, DWORD) {
         require(GetPixel(dc, 18, 66) == GetSysColor(COLOR_BTNFACE),
                 "native group interiors repaint with dialog background");
         ReleaseDC(pane, dc);
-        const wchar_t *names[] {L"settings-input", L"settings-candidates", L"settings-themes", L"settings-dictionary", L"settings-learning", L"settings-input-test", L"settings-about", L"settings-fuzzy"};
+        const wchar_t *names[] {L"settings-input", L"settings-candidates", L"settings-themes", L"settings-dictionary", L"settings-learning", L"settings-input-test", L"settings-about", L"settings-fuzzy", L"settings-sync"};
         capture(window, names[stage]);
         if (stage == 2) {
             require(SendMessageW(GetDlgItem(pane,303),CB_GETCOUNT,0,0) >= 6,
@@ -270,13 +324,16 @@ void CALLBACK inspect(HWND, UINT, UINT_PTR timer, DWORD) {
             HWND combo = GetDlgItem(pane,303); SendMessageW(combo,CB_SETCURSEL,original,0);
             SendMessageW(pane,WM_COMMAND,MAKEWPARAM(303,CBN_SELCHANGE),reinterpret_cast<LPARAM>(combo));
         }
-    } else if (stage < 40) {
-        // All pages at 125/150/200/300%, narrow work areas and both scroll axes.
+    } else if (stage < kPages * (1 + 4)) {
+        // All pages at 125/150/200/300%, narrow work areas and both scroll axes. The upper bound
+        // and the index arithmetic come from the page count, so adding a page cannot leave the
+        // sweep silently testing one fewer than it claims.
         const UINT dpis[]{120,144,192,288};
-        const UINT dpi = dpis[(stage - 8) / 8];
+        const int index = stage - kPages;
+        const UINT dpi = dpis[index / kPages];
         RECT next{10, 10, 1090, 850};
         SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&next));
-        const int page = (stage - 8) % 8;
+        const int page = index % kPages;
         choosePage(window, page);
         if (page==7) for (int id : {801,811,820,823})
             require(SendMessageW(GetDlgItem(pane,id),BM_GETCHECK,0,0)==BST_CHECKED,"fuzzy draft survives tab and DPI recreation");
@@ -298,7 +355,7 @@ void CALLBACK inspect(HWND, UINT, UINT_PTR timer, DWORD) {
     } else
         DestroyWindow(window);
     ++stage;
-    if (stage < 41)
+    if (stage < kPages * (1 + 4) + 1)
         require(SetTimer(nullptr, timer, 100, inspect) != 0, "next UI inspection");
 }
 void inspectTestpad() {
@@ -430,7 +487,14 @@ int wmain(int argc, wchar_t **argv) {
     }
     HMODULE richEdit = LoadLibraryW(L"Msftedit.dll");
     require(SetTimer(nullptr, 0, 100, inspect) != 0, "UI inspection timer");
-    require(chengyin::runSettings(chengyin::module, SW_SHOW, nullptr, nullptr, 0, false) == 0 && stage == 41, "all settings pages painted");
+    const int settingsResult = chengyin::runSettings(chengyin::module, SW_SHOW, nullptr, nullptr, 0, false);
+    if (settingsResult != 0 || stage != kPages * (1 + 4) + 1) {
+        // Name the stage that did not finish, so a failure on a machine this project cannot inspect
+        // says which page and which DPI it stopped at instead of only "pages painted".
+        std::fprintf(stderr, "UI stages: %d of %d completed (result %d)\n", stage,
+                     kPages * (1 + 4) + 1, settingsResult);
+    }
+    require(settingsResult == 0 && stage == kPages * (1 + 4) + 1, "all settings pages painted");
     HWND owner = CreateWindowW(L"STATIC", L"澄音 visual regression", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                10, 10, 400, 200, nullptr, nullptr, chengyin::module, nullptr);
     ChengyinSession *session = chengyin_session_new();
@@ -699,6 +763,8 @@ int wmain(int argc, wchar_t **argv) {
     CoUninitialize();
     FreeLibrary(fixtureModule);
     require(chengyin::objects == 0, "UI lifetimes released");
-    std::puts("PASS: eight tabs, live fonts after hover/theme recreation, 96/120/144/192/288 DPI, narrow viewport/scroll, six candidate themes, letter correction marks, compact geometry and embedded test lifetime; no user settings written.");
+    std::printf("PASS: %d tabs (including the WebDAV sync page), live fonts after hover/theme recreation, "
+                "96/120/144/192/288 DPI, narrow viewport/scroll, six candidate themes, letter correction "
+                "marks, compact geometry and embedded test lifetime; no user settings written.\n", kPages);
     return 0;
 }

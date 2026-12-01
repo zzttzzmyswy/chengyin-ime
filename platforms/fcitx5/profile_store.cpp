@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "profile_store.h"
+// Relative on purpose: the record format belongs to `platforms/common` (the transport owns it), and
+// this file has to compile in builds that do not put that directory on the include path -- a host
+// writer must not need libcurl, or the common include directory, to save a keystroke.
+#include "../common/sync_record.h"
+#include "../common/posix_profile_lock.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -22,6 +27,90 @@ constexpr size_t MaxQueuedEvents = 128;
 // Learning data is the user's own text, so the directory and the file are private.
 constexpr mode_t DirectoryMode = 0700;
 constexpr mode_t FileMode = 0600;
+// The sync transaction record is a profile plus its metadata plus a small header, so this bound is
+// the two file ceilings the transport itself uses. A record past it is not one this build wrote.
+constexpr uint64_t kMaxRecordBytes = chengyin::webdav::record::kPayloadAt + 2 * MaxProfileBytes + 64 * 1024;
+// A record's receipt fields: magic(8) version(2) reserved(2) crc(4) device(16) flags(1). Enough to
+// answer "does this record claim a pending clear?" without reading the payload behind it.
+constexpr uint64_t kRecordPrefixBytes = 8 + 2 + 2 + 4 + 16 + 1;
+
+// One bounded read of a file that may legitimately be absent. False means "no usable bytes"; the
+// caller treats that as nothing to settle rather than as a failure, because the record is only ever
+// an additional thing to check before the profile itself.
+bool readRecordBytes(const std::string &path, uint64_t limit, std::vector<uint8_t> &out,
+                     bool prefixOnly = false) {
+    out.clear();
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) { return false; }
+    struct stat info {};
+    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0 ||
+        static_cast<uint64_t>(info.st_size) > limit) {
+        ::close(fd);
+        return false;
+    }
+    if (prefixOnly) {
+        std::array<char, 64> head{};
+        const auto want = static_cast<size_t>(
+            std::min<uint64_t>({static_cast<uint64_t>(info.st_size), kRecordPrefixBytes, head.size()}));
+        size_t got = 0;
+        while (got < want) {
+            const auto count = ::read(fd, head.data() + got, want - got);
+            if (count <= 0) {
+                if (count < 0 && errno == EINTR) { continue; }
+                break;
+            }
+            got += static_cast<size_t>(count);
+        }
+        ::close(fd);
+        out.assign(head.begin(), head.begin() + static_cast<std::ptrdiff_t>(got));
+        return true;
+    }
+    out.reserve(static_cast<size_t>(info.st_size));
+    std::array<char, 32768> buffer{};
+    for (;;) {
+        const auto count = ::read(fd, buffer.data(), buffer.size());
+        if (count == 0) { break; }
+        if (count < 0) {
+            if (errno == EINTR) { continue; }
+            ::close(fd);
+            out.clear();
+            return false;
+        }
+        if (static_cast<size_t>(count) > limit - out.size()) {
+            ::close(fd);
+            out.clear();
+            return false;
+        }
+        out.insert(out.end(), buffer.data(), buffer.data() + count);
+    }
+    ::close(fd);
+    return true;
+}
+
+bool recordedClearProfile(const std::string &path, const std::vector<uint8_t> &current,
+                          std::vector<uint8_t> &recovered) {
+    namespace record = chengyin::webdav::record;
+    const auto queue = path + ".sync.pending";
+    std::vector<uint8_t> bytes;
+    if (!readRecordBytes(queue, kMaxRecordBytes, bytes, true) ||
+        !record::prefixClaimsClearPending(bytes)) { return false; }
+    record::Record transaction;
+    if (!readRecordBytes(queue, kMaxRecordBytes, bytes) || !record::parse(bytes, transaction) ||
+        !transaction.clearPending() || !record::clockBelowMark(current, transaction.sync)) {
+        return false;
+    }
+    // Legacy directories can lack an installation identity. When present, it
+    // selects the only installation whose pending clear this writer can apply.
+    const auto identity = std::filesystem::path(path).parent_path() / "sync.device";
+    struct stat info {};
+    if (::lstat(identity.c_str(), &info) == 0) {
+        if (!readRecordBytes(identity.string(), transaction.device.size(), bytes) ||
+            bytes.size() != transaction.device.size() ||
+            !std::equal(bytes.begin(), bytes.end(), transaction.device.begin())) { return false; }
+    } else if (errno != ENOENT) { return false; }
+    recovered = std::move(transaction.profile);
+    return true;
+}
 } // namespace
 
 // State shared with the worker. Held through a shared_ptr because the owner's
@@ -400,6 +489,90 @@ ProfileStore::SaveOutcome ProfileStore::save(const std::vector<uint8_t> &bytes, 
     return SaveOutcome::Saved;
 }
 
+void ProfileStore::adoptExternal(const std::vector<uint8_t> &bytes) {
+    if (!shared_) { return; }
+    // The sync worker published this file through `FileStore`. Two views have to
+    // move together, or the next save is refused:
+    //
+    //  * `shared_->disk` is what `save()` compares the file against. Leaving it at
+    //    the pre-sync bytes makes every later save report "changed externally".
+    //  * the master profile is what queued selections are applied to. Leading it at
+    //    the old copy would drop everything the sync round merged in.
+    //
+    // No generation bump and no queue drop: unlike `reload()`, this is not an edit
+    // the user made behind the writer's back -- it is the writer's own file being
+    // advanced, and selections confirmed before the round are still meaningful on
+    // top of it.
+    ChengyinProfile *replacement =
+        chengyin_profile_new(bytes.empty() ? nullptr : bytes.data(), bytes.size());
+    if (replacement == nullptr) {
+        // Nothing usable arrived. Keep the master and stop writing over it, which is
+        // what `reload()` does with an unreadable file as well.
+        std::lock_guard<std::mutex> lock(shared_->state);
+        shared_->writable = false;
+        warning_ = "同步写入的学习档案内容无效，本次运行停止写入";
+        return;
+    }
+    std::lock_guard<std::mutex> ioLock(shared_->io);
+    chengyin_profile_free(shared_->profile);
+    shared_->profile = replacement;
+    shared_->disk = {FileState::Ready, bytes};
+    adopted_ = bytes;
+    {
+        std::lock_guard<std::mutex> lock(shared_->state);
+        shared_->writable = true;
+        shared_->lastError.clear();
+        warning_.clear();
+    }
+    shared_->changed.notify_all();
+}
+
+void ProfileStore::publish(const std::vector<uint8_t> &bytes) {
+    if (!shared_) { return; }
+    // The sync layer has a profile to publish and this store owns the file. It goes
+    // through the same baseline check and the same atomic replace an ordinary save
+    // uses, so a sync commit and a queued selection cannot publish over each other.
+    std::lock_guard<std::mutex> ioLock(shared_->io);
+    uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> lock(shared_->state);
+        generation = shared_->generation;
+    }
+    std::string error;
+    const auto outcome = save(bytes, generation, error);
+    {
+        std::lock_guard<std::mutex> lock(shared_->state);
+        if (outcome == SaveOutcome::Saved) {
+            shared_->lastError.clear();
+        } else if (outcome == SaveOutcome::Failed) {
+            ++shared_->stats.exhausted;
+            if (!error.empty()) { shared_->lastError = std::move(error); }
+        }
+    }
+    shared_->changed.notify_all();
+}
+
+// Called under the writer's I/O lock. The disk snapshot is the compare-and-replace
+// baseline; a pending clear can supply a different starting profile for the batch.
+void ProfileStore::refreshFromDisk() {
+    auto current = read(path_, false);
+    if (current.state != FileState::Ready && current.state != FileState::Absent) { return; }
+
+    std::vector<uint8_t> recovered;
+    const bool useRecord = recordedClearProfile(path_, current.bytes, recovered);
+    if (!useRecord && (current.state != FileState::Ready ||
+                       (current.state == shared_->disk.state && current.bytes == shared_->disk.bytes))) {
+        return;
+    }
+    const auto &base = useRecord ? recovered : current.bytes;
+    ChengyinProfile *replacement = chengyin_profile_new(base.empty() ? nullptr : base.data(), base.size());
+    if (!replacement) { return; }
+    chengyin_profile_free(shared_->profile);
+    shared_->profile = replacement;
+    adopted_ = base;
+    shared_->disk = std::move(current);
+}
+
 void ProfileStore::run() {
     const std::shared_ptr<Shared> &shared = shared_;
     for (;;) {
@@ -412,6 +585,28 @@ void ProfileStore::run() {
         }
         // Lock order matches reload(): no old-generation event can be applied to
         // the replacement master between dequeuing the batch and serializing it.
+        //
+        // Before the batch is applied, pick up a file that arrived from outside this
+        // store. The sync worker publishes through `FileStore`, and the engine's
+        // periodic poll may not have run yet when the user's next selection lands --
+        // a clear in a CLI process followed immediately by typing is exactly that
+        // case. Without this, the batch is recorded on the pre-sync copy and then
+        // refused by `save()`'s external-change guard, losing every selection of the
+        // session. Rebasing on the bytes actually on disk keeps the guard's purpose
+        // (never overwrite an edit this store did not make) while making this store's
+        // own next write possible.
+        // A sync reader can also recover this clear. Keep both writers on the
+        // same transaction from baseline selection through the final rename.
+        PosixProfileLock transaction;
+        if (!transaction.acquire(path_ + ".sync.lock", false)) {
+            std::lock_guard<std::mutex> guard(shared->state);
+            shared->stats.dropped += shared->queue.size();
+            ++shared->stats.exhausted;
+            shared->queue.clear();
+            shared->lastError = "无法锁定同步中的学习档案";
+            shared->changed.notify_all();
+            continue;
+        }
         std::vector<uint8_t> bytes;
         SaveOutcome outcome = SaveOutcome::Superseded;
         std::string error;
@@ -429,6 +624,7 @@ void ProfileStore::run() {
                 generation = shared->generation;
                 shared->saving = true;
             }
+            refreshFromDisk();
             for (const auto &event : batch) {
                 chengyin_profile_record_selection(shared->profile, event.key.data(), event.keySize,
                                                   event.text.data(), event.textSize, event.flags);

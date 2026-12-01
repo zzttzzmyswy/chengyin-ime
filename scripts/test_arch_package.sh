@@ -74,10 +74,23 @@ pacman -Qkk "$name"
 for path in /usr/lib/fcitx5/chengyin.so /usr/share/fcitx5/addon/chengyin.conf \
             /usr/share/fcitx5/inputmethod/chengyin.conf /usr/share/doc/"$name"/README.arch \
             /usr/share/chengyin/daily.mswydict /usr/bin/chengyin-dictionary \
+            /usr/bin/chengyin-sync \
             /usr/libexec/chengyin-dictionary-validate /usr/lib/systemd/user/chengyin-dictionary-update.timer \
             /usr/lib/systemd/user/chengyin-dictionary-update.service /usr/share/chengyin/licenses/LICENSE.rime-pinyin-simp; do
   [[ -f $path && $(pacman -Qoq "$path") == "$name" ]]
 done
+# The sync entry point ships with the package, is executable, and links the Secret Service: a
+# package that installed the file but not its library would fail only when a user first saved a
+# password, which is exactly the kind of breakage this test exists to catch.
+[[ -x /usr/bin/chengyin-sync ]]
+ldd /usr/bin/chengyin-sync | grep -q 'libsecret-1\.so'
+ldd /usr/lib/fcitx5/chengyin.so | grep -q 'libsecret-1\.so'
+# Its own help must run on a bare system: no keyring, no configuration, no network. The usage exit
+# status is 2 by design, so it is captured rather than allowed to fail the pipeline under `pipefail`.
+usage=$(/usr/bin/chengyin-sync 2>&1) && usage_status=0 || usage_status=$?
+[[ $usage_status -eq 2 ]]
+grep -q '密码' <<<"$usage"
+[[ ! -e /usr/bin/chengyin-sync.tmp ]]
 export XDG_CONFIG_HOME="$home/.config" XDG_CACHE_HOME="$home/.cache"
 cli=/usr/bin/chengyin-dictionary
 "$cli" check

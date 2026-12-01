@@ -1,5 +1,91 @@
 # 项目状态
 
+## 桌面同步目录切换（preview43 候选，MYS-3197）
+
+持锁宿主将活动同步档案的标识保存到 `<profile>.sync.scope`。切换服务、目录或账户时，
+队列、同步元数据和上一轮结果随原档案停放；宿主退出后，下一进程可继续未完成的停放或恢复。
+设置页按所选档案查看待办，Fcitx 的 `chengyin-sync state` 以只读方式查询。
+升级时，缺少归属标记的活动文件保存在 `sync.scopes/legacy/`，其待清除需在确认原档案后重新发起。
+此前已经按档案停放的文件在切回时照常恢复。
+
+## 桌面同步凭据读取（preview43 候选，MYS-3196）
+
+Windows TSF 与 Fcitx 5 加载同步设置时只读取本机配置与档案信息。启用后，每轮由后台按服务、目录与账户读取凭据。
+切换档案或停用同步时，宿主取消旧轮次对密钥环的等待；迟到的结果会被丢弃。显式凭据管理仍可在关闭同步时使用。
+用延时 350 ms 的合成提供器重放未配置、已配置关闭和已配置开启三组启动，宿主线程的读取次数均为 0。
+阻塞提供器用例在释放旧查询前确认本地学习落盘及配置切换；真实密钥环与安装版 TSF 的覆盖见原生接棒门禁。
+
+公开的 `chengyin-sync password/status/forget` 与宿主共用服务、目录和账户组成的凭据键。
+`--account` 只替换当前服务和目录下的账户，密码仍从标准输入读取。Windows 设置按钮将请求交给持锁进程；
+切换档案时通知该进程重新加载，关闭同步时显示提示。关闭设置窗口或停用输入法会取消对结果的等待，
+系统凭据调用完成后自行释放提供器。隔离接棒用公开 CLI 配置 Fcitx 凭据，Windows 另从正式设置窗口检验跨进程请求。
+
+## 桌面同步：原生宿主跨系统往返（preview43 候选，MYS-3179）
+
+PR #71 在一次性 Windows runner 的 NSIS 安装生命周期内验证学习。Edit 控件通过 `SendInput` 确认“微信”，
+同一实例的写入器落盘后通知后台上传。Windows 同步事务与既有 TSF 保存、导入及清除共用学习档案锁。
+锁回归在修复前失败 1/81，修复后在 MinGW/Wine 的宿主测试通过 81/81。
+
+在 Linux 隔离总线与 Secret Service 上，Fcitx 通过按键两次选中“微信”，直接读取 Profile 与回环 HTTPS 导出均为 2。
+关闭服务后再选“吴”，该词磁盘计数从 1 到 2，同地址重连后欠传完成。[原生往返校验](https://github.com/zzttzzmyswy/chengyin-ime/actions/runs/46599940563/job/142483436307)
+已通过：Windows 学 1 次，Fcitx 学 2 次，交换后双方磁盘档案与各自远端导出均为 3。
+Arch 配方固定到同一产品提交 `527d0131`。真实桌面与真实账户的兼容性留待实机验收。
+
+## 桌面同步：第三轮复验的两个缺陷（preview43 候选，MYS-3178）
+
+- **从旧候选升级的档案**：`fdf0ac14` 在从未配置同步的安装上清除时记录了临时身份却不写 `sync.device`。
+  新版另行铸造身份，便把上一轮自己的队列判为「另一台设备」，首次清除返回 `config`、新词留在盘上，随后首次
+  启用也不上传。现在没有身份文件时**采纳事务中已记录的身份**并持久化；有身份文件时仍以文件为准，真正异设备
+  的档案照旧拒绝。
+- **轮次记录按同步档案归属**：`.sync.round` 原来只按安装身份读取且不随作用域停放，于是目录 B 或新账户会读到
+  目录 A 的 `ok/已收敛/上传完成`。现在它与元数据、待办一起由 `adoptScope` 停放/恢复，记录内写入 `Scope=`，
+  读取时同时核对档案与身份；未运行过的档案报告「未运行」，切回 A 时 A 的轮次随档案回来。`syncState` 的队列
+  摘要也先经 `adoptScope`，否则切换目录后仍读旧档案的待办。
+- 顺带修正测试夹具 `tests/webdav_test_server.py`：URL 根无路径前缀时 MKCOL 会二次创建集合，`FileExistsError`
+  未被捕获而中断请求；按 RFC 4918 回答 405。
+
+## 桌面同步：第二轮复验的两个缺陷（preview43 候选，MYS-3178）
+
+- **重复本机清除与首次启用**：未配置同步的安装原来每次清除都临时铸造一个新设备身份，第二次清除便被
+  `openLocal` 当成「另一个已存在的身份」整份拒绝（返回 `config`，本机学习原样保留），随后首次配置也因身份
+  不一致而报 `config`。现在清除提交时使用本安装的**持久身份**（首次清除经 `loadDeviceFile` 创建
+  `sync.device`），重启、重复清除、随后首次配置账户都用同一份；真正属于另一台安装的档案仍被拒绝。
+  用例逐步实读磁盘：旧词 1 → 清除后 0 → 新词 1 → 再清除后 0 → 再次学习后 1（`tests/sync_loopback.sh`
+  的三个独立进程与 `tests/sync_host_unit.cpp` 的五组新用例）。
+- **同步开启时的清除范围**：`Host::clearLearning` 原来把清除服务的开关置为关闭，使 `clearLocalLearning()`
+  退化为仅本机清除——本机词频归零而该同步档案已同步的记录仍在，与 MYSWY 确认的单一操作决定不符。现按当前
+  `Enabled` 构造，开启时同一次操作也排入远端清除义务（`clearPending`，断网先清本机、重连补传）。
+- **跨进程轮次状态**：worker 每完成一轮就把计数与固定词形式的错误类写入档案旁的 `<profile>.sync.round`，
+  `Host::syncState()` 再与 `<profile>.sync.pending` 合并，因此设置进程、`chengyin-sync state` 与持有
+  worker 的宿主报告同一结论，可区分未运行 / 成功 / 断网待传 / 有待补传 / 尚未配置，不再出现「由另一个进程
+  持有任务」这种无信息答复。Fcitx `state` 与 Windows 设置页都改为读它。
+
+## 桌面同步：Windows 与 Fcitx 5 设置入口（preview43 候选）
+
+首轮验收退回后修正：清除学习记录（或收到合并结果）之后的第一次上屏不再被「档案已被外部更改」
+拒绝——同步 worker 经 `FileStore` 发布的档案由 `ProfileStore` 采纳（`adoptExternal`，以及 worker 应用
+新一批选择前的 `refreshFromDisk`）。凭据改为按同步档案（服务根 + 目录 + 账户）存放，两个服务共用登录名
+时互不串用。新增 `chengyin-sync now/state` 与 Windows 设置进程 → 已激活宿主的配置重载，跨系统收敛由
+`tests/sync_cross_system.sh` 在隔离服务上验证，两端各自从磁盘读出 1+2=3。
+
+两端接入同一个宿主层（`platforms/common/sync_host.*`、`sync_settings.*`）：设置与 16 字节安装身份、
+同一用户会话内只跑一个 worker（Windows 命名互斥量、Linux `flock`）、账户/服务器/目录各自的作用域，
+以及 MYSWY 确认为单一操作的「清除学习记录」。凭据分别存在 Windows Credential Manager 与 Secret Service，
+密码不进配置文件、日志、命令行或截图。[宿主导入契约](PROFILE_SYNC_TRANSPORT.md)
+
+- **Windows**：设置新增「同步」页，提供开关、HTTPS 服务根、目录、账户、保存/删除凭据、立即同步、状态与清除；
+  密码框为只写，留空表示保持已保存凭据。同步只在设置页与凭据库读写时不阻塞按键：学习保存后仅通知后台。
+  合并结果通过既有 `LearningEpoch` 通道发布，其他应用按原规则重载。
+- **Fcitx 5**：`conf/chengyin.conf` 新增 `[Sync]` 分组（`Enabled`/`Server`/`Directory`/`Account`），
+  密码用 `chengyin-sync` 存进 Secret Service；引擎构造宿主、学习后请求一轮，事件循环定时把完成的一轮
+  通过 `ProfileStore::reload` 发布给空闲会话。
+- **验证**：共享宿主层 140 项断言；Windows 原生 68 项（含 Credential Manager 真实写入/更新/删除/双账户隔离）；
+  Fcitx 集成 27 项，在私有 D-Bus 会话加真实 gnome-keyring 时 46 项（含 Secret Service 往返与账户隔离）；
+  Fcitx CTest 14/14；Windows 原生 CTest 13/13；PR 检查 8/8 加 arch-package 通过。学习路径首页与基线逐字节
+  一致（本卡未改排序或学习格式）。同步关闭、或学习开关关闭时，宿主不写任何文件、不取锁、不起 worker。
+
+待真机确认：Windows 11 实机设置页外观与凭据管理器条目、Fcitx 真实桌面（X11/Wayland）下关闭再启用同步的续传表现。
+
 ## 桌面 WebDAV 传输（宿主接入前）
 
 preview41 发布的 Rust 核心和 C ABI 可交换设备快照，合并离线确认并传播清除。已覆盖首次空同步、三端转发、重启、重放和容量拒绝。[格式与持久化契约](PROFILE_SYNC.md)
