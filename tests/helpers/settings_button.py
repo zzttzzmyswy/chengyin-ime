@@ -3,6 +3,7 @@ import ctypes
 from ctypes import wintypes
 import hashlib
 import msvcrt
+import os
 import subprocess
 import time
 
@@ -32,10 +33,13 @@ def exercise_button(exe, profile, server, account):
     def round_for(directory, outcome):
         scope = hashlib.sha256(f"{server}\n{directory}\n{account}".encode()).hexdigest()[:32]
         try:
-            fields = dict(line.split("=", 1) for line in record.read_text().splitlines())
-            if fields.get("Scope") == scope and fields.get("Error") == outcome:
-                return record.stat().st_mtime_ns
-        except FileNotFoundError:
+            with record.open(encoding="ascii") as stream:
+                fields = dict(line.split("=", 1) for line in stream.read().splitlines())
+                if fields.get("Scope") == scope and fields.get("Error") == outcome:
+                    return os.fstat(stream.fileno()).st_mtime_ns
+        except (FileNotFoundError, PermissionError):
+            # The owner's atomic replacement can briefly deny a Windows reader.
+            # wait_for still requires a matching record before its deadline.
             pass
         return 0
 
@@ -71,7 +75,7 @@ def exercise_button(exe, profile, server, account):
                     raise RuntimeError("missing owner lock")
             wait_for(lambda: round_for(directory, "ok"), "missing initial owner round")
             time.sleep(1.2)
-            before = round_for(directory, "ok")
+            before = wait_for(lambda: round_for(directory, "ok"), "missing pre-click round")
             send(field(908), 0xF5, 0, 0)  # BM_CLICK
             wait_for(lambda: round_for(directory, "ok") > before, "Now did not wake the owner")
             directory = "chengyin/button-scope"
