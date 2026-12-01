@@ -3,6 +3,7 @@ package org.chengyin.ime
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
@@ -117,7 +118,12 @@ class ChengyinIme : InputMethodService() {
             if (commit.isNotEmpty()) connection.commitText(commit, 1)
         }
         if (result and 1 == 0) when (code) {
-            BACKSPACE -> connection.deleteSurroundingTextInCodePoints(1, 0)
+            BACKSPACE -> when {
+                // Let password and other direct-input editors handle their own selection.
+                !composingAllowed -> sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+                !connection.getSelectedText(0).isNullOrEmpty() -> connection.commitText("", 1)
+                else -> connection.deleteSurroundingTextInCodePoints(1, 0)
+            }
             SPACE -> connection.commitText(" ", 1)
             in 'a'.code..'z'.code -> connection.commitText(code.toChar().toString(), 1)
         }

@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.os.SystemClock
 import android.test.InstrumentationTestCase
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.EditText
 import java.io.File
 
 class KeyboardTest : InstrumentationTestCase() {
@@ -73,17 +74,65 @@ class KeyboardTest : InstrumentationTestCase() {
         image.recycle()
     }
 
-    fun testSelectDeleteCancelAndChangeEditor() {
+    private fun openEditor(): EditorFixture {
         val service = ui.serviceInfo
         service.flags = service.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
         ui.serviceInfo = service
         val context = instrumentation.targetContext
-        context.startActivity(Intent(context, EditorFixture::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        val intent = Intent(context, EditorFixture::class.java).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        val activity = instrumentation.startActivitySync(intent) as EditorFixture
         val first = editor("first", "")
         tap(first)
         awaitNode { it.text?.toString() == "n" }
         // The first opening also loads the production r5 asset.
         composition("")
+        return activity
+    }
+
+    fun testDeleteEditorSelectionAndCodePoint() {
+        val activity = openEditor()
+        try {
+            val field = activity.currentFocus as EditText
+            fun select(text: String, start: Int, end: Int) {
+                instrumentation.runOnMainSync {
+                    field.setText(text)
+                    field.setSelection(start, end)
+                }
+            }
+            fun assertBody(expected: String) {
+                var actual = ""
+                instrumentation.runOnMainSync { actual = field.text.toString() }
+                assertEquals(expected, actual)
+            }
+
+            select("甲乙丙丁", 1, 3)
+            press("删除")
+            assertBody("甲丁")
+            editor("first", "甲丁")
+            screenshot("selection")
+            select("甲乙丙丁", 0, 4)
+            press("删除")
+            assertBody("")
+            select("甲乙丙丁", 4, 4)
+            press("删除")
+            assertBody("甲乙丙")
+            select("甲😀丁", 3, 3)
+            press("删除")
+            assertBody("甲丁")
+            select("甲乙丙丁", 1, 3)
+            press("n")
+            composition("n")
+            press("删除")
+            composition("")
+            assertBody("甲乙丙丁")
+        } finally {
+            instrumentation.runOnMainSync { activity.finish() }
+        }
+    }
+
+    fun testSelectDeleteCancelAndChangeEditor() {
+        openEditor()
         "nihao".forEach { press(it.toString()) }
         awaitNode { it.text?.toString() == "你好" }
         screenshot("candidate")
