@@ -2,6 +2,7 @@
 import ctypes
 from ctypes import wintypes
 import hashlib
+import msvcrt
 import subprocess
 import time
 
@@ -58,7 +59,19 @@ def exercise_button(exe, profile, server, account):
                 return handle
 
             directory = "chengyin/v1"
-            before = wait_for(lambda: round_for(directory, "ok"), "missing initial owner round")
+            # This lock belongs to the installed TSF client; the settings window
+            # must stay a non-owner. Allow its startup round to settle first.
+            with (profile / "learning.profile.sync.owner").open("r+b") as owner_lock:
+                try:
+                    msvcrt.locking(owner_lock.fileno(), msvcrt.LK_NBLCK, 1)
+                except PermissionError:
+                    pass
+                else:
+                    msvcrt.locking(owner_lock.fileno(), msvcrt.LK_UNLCK, 1)
+                    raise RuntimeError("missing owner lock")
+            wait_for(lambda: round_for(directory, "ok"), "missing initial owner round")
+            time.sleep(1.2)
+            before = round_for(directory, "ok")
             send(field(908), 0xF5, 0, 0)  # BM_CLICK
             wait_for(lambda: round_for(directory, "ok") > before, "Now did not wake the owner")
             directory = "chengyin/button-scope"
@@ -68,11 +81,13 @@ def exercise_button(exe, profile, server, account):
             # This directory has no credential. Only an owner that adopted the new
             # relationship can publish an Auth record with its digest.
             wait_for(lambda: round_for(directory, "auth"), "owner did not adopt the edited directory")
+            marker = profile / "learning.profile.sync.request"
+            wait_for(lambda: not marker.exists(), "owner did not consume the changed-scope request")
             send(field(901), 0xF5, 0, 0)
             send(field(908), 0xF5, 0, 0)
             if not user.FindWindowExW(pane, None, "Static", "请先配置账户并开启同步。"):
                 raise RuntimeError("missing sync-disabled feedback")
-            if (profile / "learning.profile.sync.request").exists():
+            if marker.exists():
                 raise RuntimeError("disabled button left a sync request")
             print("installed button: owner round=1 changed-scope auth=1 disabled request=0", flush=True)
             # Apply commits the draft and clears the unsaved-changes prompt.
