@@ -30,6 +30,7 @@ namespace {
 constexpr UINT kImported = WM_APP + 31;
 constexpr UINT kUpdateReady = WM_APP + 32, kUpdateDownloaded = WM_APP + 33;
 constexpr UINT kDictionaryUpdated = WM_APP + 56;
+constexpr UINT_PTR kSyncCredentialTimer = 2;
 constexpr UINT kDictionaryInspected = WM_APP + 57;
 constexpr UINT_PTR kInspectDictionaryTimer = 1;
 constexpr int kSave = 100, kDefaults = 101;
@@ -131,6 +132,9 @@ class Settings {
     // election; this page only edits a draft and hands it over on Apply. It is created on first
     // use, so opening the settings window never touches the network or the credential store.
     std::unique_ptr<sync::Host> syncHost_;
+    HWND credentialLabel_ = nullptr, assessmentLabel_ = nullptr;
+    void inspectSyncCredential();
+    void showSyncCredential();
     sync::Settings syncDraft_{};
     // The three non-secret field values, kept so a page rebuild (a tab switch, a DPI change) does
     // not lose what was typed. The password is deliberately absent: it lives only in its own
@@ -333,6 +337,23 @@ void Settings::ensureSyncHost() {
     syncAccount_ = widenUtf8(settings.account);
 }
 
+// A settings-only process can inspect the store without owning the sync worker.
+void Settings::inspectSyncCredential() {
+    syncHost_->inspectCredential();
+    if (syncHost_->credentialPending()) {
+        SetTimer(window_, kSyncCredentialTimer, 100, nullptr);
+    } else {
+        showSyncCredential();
+    }
+}
+
+void Settings::showSyncCredential() {
+    const auto assessment = syncHost_->assessment();
+    SetWindowTextW(credentialLabel_, widenUtf8(syncHost_->credentialState().headline()).c_str());
+    SetWindowTextW(assessmentLabel_, (std::wstring(L"当前状态：") + conditionText(assessment.condition) +
+                   L"。" + widenUtf8(assessment.headline)).c_str());
+}
+
 void Settings::setSyncMessage(const std::wstring &text, bool error) {
     syncMessage_ = text;
     syncMessageError_ = error;
@@ -381,11 +402,10 @@ void Settings::buildSyncPage(int &y, const PageHelpers &page) {
     page.end();
     return;
 #endif
-    const auto assessment = host->assessment();
     page.begin(L"多设备同步（WebDAV）");
     page.paragraph(L"开启后，本机学习记录会与其他设备通过你的 WebDAV 服务双向合并：各设备的确认计数相加，"
               L"清除操作同步生效，断网期间照常在本机学习，恢复后自动续传。默认关闭，关闭时学习只保存在本机。");
-    page.checkbox(901, L"通过 WebDAV 在多设备之间同步学习记录", host->settings().enabled);
+    page.checkbox(901, L"通过 WebDAV 在多设备之间同步学习记录", syncDraft_.enabled);
     page.paragraph(L"密码保存在 Windows 凭据管理器，不写入配置文件、日志或命令行；服务地址只接受 HTTPS。");
     page.label(L"服务根：", 20, y, 100, 24);
     control(L"EDIT", syncServer_.c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 902, 130, y, paneWidth_ - 158, 28);
@@ -406,10 +426,11 @@ void Settings::buildSyncPage(int &y, const PageHelpers &page) {
     control(L"BUTTON", L"删除凭据", WS_TABSTOP | BS_PUSHBUTTON, 907, 30 + width, y, width, 30);
     control(L"BUTTON", L"立即同步", WS_TABSTOP | BS_PUSHBUTTON, 908, 40 + 2 * width, y, width, 30);
     y += 40;
-    const auto credentials = host->credentialState();
-    page.paragraph(widenUtf8(credentials.headline()).c_str());
-    page.paragraph((std::wstring(L"当前状态：") + conditionText(assessment.condition) +
-               (assessment.headline.empty() ? L"" : L"。") + widenUtf8(assessment.headline)).c_str());
+    page.paragraph(L"正在检查系统凭据库。");
+    credentialLabel_ = controls_.back().window;
+    page.paragraph(L"当前状态：正在读取同步设置。");
+    assessmentLabel_ = controls_.back().window;
+    inspectSyncCredential();
     // The last round is the profile's, not this process's: the TSF service usually owns the worker
     // while this window asks, so the answer comes from the record that owner leaves beside the
     // profile. Without that, a configured and working installation would read "no round yet" here
@@ -468,10 +489,12 @@ bool Settings::applySyncSettings() {
     next.directory = narrowUtf8(syncDirectory_);
     next.account = narrowUtf8(syncAccount_);
     std::string error;
+    const bool changed = !(next == syncHost_->settings());
     if (!syncHost_->applySettings(next, error)) {
         setSyncMessage(L"无法保存同步设置：" + widenUtf8(error), true);
         return false;
     }
+    if (changed) notifyConfiguration();
     syncDraft_ = next;
     setSyncMessage(L"同步设置已保存。");
     return true;
@@ -548,9 +571,12 @@ void Settings::syncNow() {
     // configuration is reported and no round is asked for: syncing with the previous settings after
     // the user just changed the address would be the wrong thing to do silently.
     if (!applySyncSettings()) { return; }
-    syncHost_->request();
-    setSyncMessage(syncHost_->owner() ? L"已请求同步；进度见下方状态。"
-                                      : L"另一个应用正在作为同步主进程运行；本机学习已保存，稍后自动同步。");
+    if (!syncHost_->settings().enabled || !syncHost_->settings().configured()) {
+        setSyncMessage(L"请先配置账户并开启同步。", true);
+        return;
+    }
+    syncHost_->requestSyncNow();
+    setSyncMessage(L"已请求同步；进度见下方状态。");
 }
 
 void Settings::buildPage() {
@@ -1205,6 +1231,7 @@ void Settings::command(int id, int event) {
     // The sync page's checkbox is a draft field like the rest; its edits do not take effect until
     // Apply, so a half-typed server address is never handed to a running worker.
     if (event == BN_CLICKED && id == 901) {
+        readSyncFields();
         syncDraft_.enabled = SendMessageW(GetDlgItem(pane_, id), BM_GETCHECK, 0, 0) == BST_CHECKED;
         dirty_ = true;
         buildPage();
@@ -1658,6 +1685,11 @@ LRESULT Settings::message(HWND hwnd, UINT message, WPARAM w, LPARAM l, bool pane
         return 0;
     case WM_TIMER:
         if (!pane && w == kInspectDictionaryTimer) inspectDictionary();
+        if (!pane && w == kSyncCredentialTimer &&
+            (page_ != 8 || !syncHost_ || !syncHost_->credentialPending())) {
+            KillTimer(hwnd, kSyncCredentialTimer);
+            if (page_ == 8 && syncHost_ && !closing_) showSyncCredential();
+        }
         return 0;
     case kDictionaryInspected: {
         if (statusWorker_.joinable()) statusWorker_.join();

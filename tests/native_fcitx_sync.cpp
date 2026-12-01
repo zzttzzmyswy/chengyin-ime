@@ -244,17 +244,6 @@ int main(int argc, char **argv) {
     if (!localOnly) {
         account.serverUrl = environmentRequired("CHENGYIN_CROSS_SERVER");
         account.account = environmentRequired("CHENGYIN_CROSS_USER");
-        account.secret = environmentRequired("CHENGYIN_CROSS_SECRET");
-    }
-    // `offline` points at a port nothing listens on, so its round really cannot reach a server;
-    // `reconnect` points back at the running fixture, with the same directory and account, which is
-    // what makes it a reconnection rather than a different relationship. Every other stage uses the
-    // fixture the runner started.
-    if (step == "offline") {
-        if (const char *offline = std::getenv("CHENGYIN_OFFLINE_SERVER")) { account.serverUrl = offline; }
-    }
-    if (step == "reconnect") {
-        if (const char *server = std::getenv("CHENGYIN_CROSS_SERVER")) { account.serverUrl = server; }
     }
     // ---- the CI handoff: publish this installation's envelope, and fold a peer's in ----------
     //
@@ -346,19 +335,10 @@ int main(int argc, char **argv) {
         ns::check(host->settings().account == account.account, "the account reached the host");
         // The configuration save is the user's "apply": the plugin starts the worker here, on
         // whichever process won the session's exclusion.
+        if (step == "reconnect") { return; } // use the saved credential and automatic startup round
         host->start();
         ns::check(host->owner(), "this process runs the session's sync worker");
-        // The credential goes into the platform store through the host's own entry point -- the
-        // same call the settings surface and the localised `password` subcommand make -- and is
-        // read back by the host's own provider. On this platform that store is the Secret Service
-        // on the private session bus this process was started on.
-        std::string error;
-        std::string secret = account.secret;
-        const bool stored = host->storeCredential(host->settings(), secret, error);
-        std::memset(secret.data(), 0, secret.size());
-        ns::check(stored, "the fixture credential is in the Secret Service (" + error + ")");
-        ns::check(host->refreshCredential() && host->credentialState().ready(),
-                  "the host reads it back through its own provider");
+        ns::check(host->hasCredential(host->settings()), "the public password command provisioned this scope");
     }});
 
     // 3. The platform's own confirmation, through the real key path.
@@ -429,6 +409,7 @@ int main(int argc, char **argv) {
 
     // 4. One round on the host's own worker, published the way the plugin publishes it.
     steps.push_back({{}, [&] {
+        if (step == "reconnect") { return; }
         if (auto *host = engine.syncHost()) {
             host->start();
             host->request();

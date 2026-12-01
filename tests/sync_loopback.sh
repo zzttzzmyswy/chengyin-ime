@@ -100,6 +100,37 @@ export CHENGYIN_LOOPBACK_SECRET="loopback fixture"
 installation="$work/installation"
 server="https://127.0.0.1:$port"
 
+# Each role runs in its own process. The seed is a CI-generated peer export
+# containing two synthetic selections of 微信.
+for order in exit reload; do
+    trial="$work/$order"
+    devices="$work/server/$order/b/devices"
+    mkdir -p "$trial" "$devices"
+    cp tests/fixtures/scope/*.sync "$devices/"
+    driver=("$work/sync-loopback" "$trial" "$server" "$work/cert.pem")
+    "${driver[@]}" "queue-$order" &
+    queued=$!
+    for _ in $(seq 1 300); do
+        [[ -e "$trial/ready" ]] && break
+        sleep 0.05
+    done
+    "${driver[@]}" select-b
+    touch "$trial/release"
+    wait "$queued"
+    for _ in 1 2; do
+        "${driver[@]}" sync-b
+        PYTHONPATH=tests/helpers python3 - "$devices" <<'PYHITS'
+from pathlib import Path
+import sys
+from native_evidence import exported_hits
+counts = [exported_hits(path) for path in Path(sys.argv[1]).glob("*.sync")]
+assert counts == [2, 2], counts
+print("B peer and device hits:", counts)
+PYHITS
+    done
+    "${driver[@]}" return-a
+done
+
 # The enable role is a long-lived owner: it holds the session's worker exclusion while the reporting
 # role runs, which is the state the review cared about -- a settings program or a status command
 # asking while the input method is the one syncing. Each role is a separate process.

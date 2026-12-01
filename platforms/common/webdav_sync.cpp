@@ -175,7 +175,7 @@ bool replaceFile(const std::string &path, const uint8_t *data, size_t size, std:
         }
     }
 #ifdef _WIN32
-    const auto tmp = fs::path(temporary).wstring();
+    const auto tmp = filePath(temporary).wstring();
     HANDLE handle = CreateFileW(tmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     bool flushed = handle != INVALID_HANDLE_VALUE && FlushFileBuffers(handle);
@@ -598,10 +598,108 @@ bool readRoundRecord(const std::string &path, const std::string &scope, RoundRec
 
 // ---------------------------------------------------------------- FileStore
 
-FileStore::FileStore(std::string profilePath)
-    : profilePath_(std::move(profilePath)),
+FileStore::FileStore(std::string profilePath, std::string scope)
+    : scope_(std::move(scope)), profilePath_(std::move(profilePath)),
       syncPath_(profilePath_ + ".sync"),
       pendingPath_(profilePath_ + ".sync.pending") {}
+
+namespace {
+bool readScopeMarker(const std::string &profile, std::string &marker, std::string &error) {
+    std::vector<uint8_t> bytes;
+    if (!readFile(profile + ".sync.scope", bytes, error, 64)) { return false; }
+    marker.assign(bytes.begin(), bytes.end());
+    return true;
+}
+
+bool validScope(const std::string &id) {
+    return id.size() == 32 && id.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+std::string scopeDirectory(const std::string &profile, const std::string &id) {
+    return profile.substr(0, profile.find_last_of("/\\") + 1) + "sync.scopes/" + id + "/";
+}
+}
+
+std::string FileStore::parkedPath(const std::string &name) const {
+    return scopeDirectory(profilePath_, scope_) + name;
+}
+
+bool FileStore::resolveScope(bool reading, std::string &error) {
+    if (scope_.empty()) { return true; }
+    std::string marker;
+    if (!readScopeMarker(profilePath_, marker, error)) { return false; }
+    if (marker == scope_) {
+        syncPath_ = profilePath_ + ".sync";
+        pendingPath_ = profilePath_ + ".sync.pending";
+    } else if (reading && validScope(scope_) && (marker.empty() || validScope(marker))) {
+        syncPath_ = parkedPath("state");
+        pendingPath_ = parkedPath("pending");
+    } else {
+        error = "sync scope is not active";
+        return false;
+    }
+    return true;
+}
+
+bool FileStore::activateScope(std::string &error) {
+    StoreLock transaction;
+    if (!transaction.acquire(profilePath_ + ".sync.lock", error)) { return false; }
+    std::string marker;
+    if (!readScopeMarker(profilePath_, marker, error)) { return false; }
+    auto publish = [&](const std::string &value) {
+        return replaceFile(profilePath_ + ".sync.scope",
+                           reinterpret_cast<const uint8_t *>(value.data()), value.size(), error);
+    };
+    // A phase is published before its first rename. A missing source means that
+    // file was absent or already moved. Never overwrite a conflicting copy.
+    auto transfer = [&](const std::string &id, bool park) {
+        namespace fs = std::filesystem;
+        const auto directory = filePath(scopeDirectory(profilePath_, id));
+        for (const auto &entry : {std::make_pair(".sync", "state"),
+                                  std::make_pair(".sync.pending", "pending"),
+                                  std::make_pair(".sync.round", "round")}) {
+            const auto active = filePath(profilePath_ + entry.first);
+            const auto parked = directory / entry.second;
+            const auto &from = park ? active : parked;
+            const auto &to = park ? parked : active;
+            std::error_code ec;
+            bool exists = fs::exists(from, ec);
+            if (!ec && !exists) { continue; }
+            if (!ec && !fs::exists(to, ec) && !ec) {
+                if (park) { fs::create_directories(directory, ec); }
+                if (!ec) { fs::rename(from, to, ec); }
+                if (!ec) { continue; }
+            }
+            error = "cannot move sync files between scopes";
+            return false;
+        }
+        return true;
+    };
+    if (!validScope(scope_)) { error = "invalid sync scope"; return false; }
+    if (marker == scope_) { return true; }
+    if (marker.empty()) {
+        // Legacy active files have no binding. Even the settings may already
+        // have been changed by a different process. Retain them for recovery.
+        marker = "-legacy";
+        if (!publish(marker)) { return false; }
+    }
+    if (marker.front() == '+') {
+        const auto target = marker.substr(1);
+        if (!validScope(target) || !transfer(target, false) || !publish(target)) { return false; }
+        marker = target;
+        if (marker == scope_) { return true; }
+    }
+    if (validScope(marker)) {
+        marker = "-" + marker;
+        if (!publish(marker)) { return false; }
+    }
+    if (marker.front() != '-' || (!validScope(marker.substr(1)) && marker != "-legacy")) {
+        error = "invalid sync scope marker";
+        return false;
+    }
+    return transfer(marker.substr(1), true) && publish("+" + scope_) &&
+           transfer(scope_, false) && publish(scope_);
+}
 
 size_t FileStore::commits() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -617,6 +715,7 @@ bool FileStore::load(LocalState &state, std::string &error, Opening opening) {
     std::lock_guard<std::mutex> lock(mutex_);
     StoreLock transaction;
     if (!transaction.acquire(profilePath_ + ".sync.lock", error)) { return false; }
+    if (!resolveScope(opening == Opening::Read, error)) { return false; }
     // The identity an `Identity` caller asserts. It is read before anything else so the gate below
     // can run before the first write.
     const std::array<uint8_t, kDeviceBytes> asserted = state.device;
@@ -771,6 +870,7 @@ bool FileStore::commit(const LocalState &state, std::string &error) {
     std::lock_guard<std::mutex> lock(mutex_);
     StoreLock transaction;
     if (!transaction.acquire(profilePath_ + ".sync.lock", error)) { return false; }
+    if (!resolveScope(false, error)) { return false; }
     std::vector<uint8_t> current, previousQueue;
     if (!readFile(profilePath_, current, error) ||
         !readFile(pendingPath_, previousQueue, error, kTransactionLimit)) { return false; }
@@ -1471,6 +1571,7 @@ Status SyncService::round() {
         credentials = credentials_;
     }
     if (provider) { credentials = provider(); }
+    if (cancelling_) { credentials.wipe(); return cancelled(); }
     if (!credentials.usable()) { status.error = ErrorKind::Auth; return status; }
     struct Wipe {
         Credentials &value;
@@ -1748,7 +1849,7 @@ ClearOutcome SyncService::clear(bool synchronized) {
     return outcome;
 }
 
-RoundSummary SyncService::summarize(const std::array<uint8_t, kDeviceBytes> &device) {
+RoundSummary SyncService::summarize(const std::array<uint8_t, kDeviceBytes> &device, bool recover) {
     RoundSummary summary;
     LocalState state;
     Core core;
@@ -1757,12 +1858,9 @@ RoundSummary SyncService::summarize(const std::array<uint8_t, kDeviceBytes> &dev
     // The same entry point the clear uses, so a status command reports on the transaction this
     // device actually wrote and refuses to summarise another installation's.
     //
-    // It opens under the identity gate, not read-only: a status command is where an interrupted
-    // publish is normally finished, and the queue it reports on has to be the finished one or the
-    // answer is stale. The gate is what makes that safe -- a snapshot whose transaction records
-    // another installation is refused before the first write, so the copy the second review pointed
-    // at keeps every byte of all three files.
-    if (!openLocal(store_, device, state, core, error, detail)) { return summary; }
+    // Host status observers use a read-only snapshot. Explicit recovery callers
+    // may finish an interrupted publish under the installation identity gate.
+    if (!openLocal(store_, device, state, core, error, detail, recover)) { return summary; }
     summary.recorded = state.hasDevice;
     summary.device = state.device;
     summary.clearPending = state.pending.clearPending;

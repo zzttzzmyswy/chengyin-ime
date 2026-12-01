@@ -150,7 +150,7 @@ export CHENGYIN_TEST_CA="$work/cert.pem"
 echo "== building the Fcitx driver"
 cmake -S platforms/fcitx5 -B "$work/fcitx-build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release >/dev/null
-cmake --build "$work/fcitx-build" --target chengyin-native-fcitx >/dev/null
+cmake --build "$work/fcitx-build" --target chengyin-native-fcitx chengyin-sync >/dev/null
 fcitx_driver="$work/fcitx-build/chengyin-native-fcitx"
 
 # The Fcitx role runs inside one private session bus with its own keyring: that is what makes the
@@ -178,7 +178,19 @@ eval "$(gnome-keyring-daemon --start --components=secrets)" >/dev/null 2>&1 || t
 sleep 1
 for step in "$@"; do
     echo "--- fcitx $step"
-    "$fcitx_driver" "$work/fcitx" fcitx "$step" | sed 's/^/    /'
+    if [[ "$step" == introduce ]]; then
+        # Prepare the credential through the shipped command, with the password only on stdin.
+        install_data="$work/fcitx/data"
+        conf="$install_data/fcitx5/chengyin/sync.conf"
+        mkdir -p "$(dirname "$conf")"
+        if [[ ! -f "$conf" ]]; then
+            printf 'Version=1\nEnabled=0\nServer=%s\nDirectory=chengyin/v1\nAccount=%s\n' \
+                "$CHENGYIN_CROSS_SERVER" "$CHENGYIN_CROSS_USER" > "$conf"
+        fi
+        printf '%s\n' "$CHENGYIN_CROSS_SECRET" | env -u CHENGYIN_CROSS_SECRET XDG_DATA_HOME="$install_data" \
+            "${CHENGYIN_SYNC_TOOL:-$work/fcitx-build/chengyin-sync}" password
+    fi
+    env -u CHENGYIN_CROSS_SECRET "$fcitx_driver" "$work/fcitx" fcitx "$step" | sed 's/^/    /'
 done
 INSIDE
 
@@ -341,14 +353,13 @@ if [[ "$with_windows" == 1 ]]; then
     fi
 fi
 
-# The card's "断网继续上屏" and reconnection, on the host that can run them headless. The `offline`
-# stage is given an address nothing listens on, so "unreachable" is a property of the run rather
-# than of the fixture's luck; it makes a NEW confirmation while unreachable, which is what makes the
-# stage meaningful. `reconnect` points back at the same server, directory and account, with nothing
-# new learned, so the only thing that can change is that the owed upload completes.
-export CHENGYIN_OFFLINE_SERVER="https://127.0.0.1:9"
 echo "== Fcitx role: an offline confirmation, then reconnection, then a restart"
-run_fcitx offline reconnect reload
+kill "$server_pid"
+wait "$server_pid" || true
+server_pid=""
+run_fcitx offline
+start_server "$port"
+run_fcitx reconnect reload
 
 # Each side reads its own persisted profile last, once both have exchanged. The Fcitx side is told
 # whether the other platform was actually driven, so its `verify` asserts convergence only when a

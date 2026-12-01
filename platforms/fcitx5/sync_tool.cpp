@@ -159,7 +159,7 @@ int main(int argc, char **argv) {
     if (command == "state") {
         auto credentials = std::make_shared<chengyin::sync::SecretServiceCredentialStore>();
         chengyin::sync::Host host(profile, credentials);
-        if (!host.load(error)) {
+        if (!host.load(error, chengyin::sync::Host::Access::Observe)) {
             std::fprintf(stderr, "同步状态无法载入：%s\n", error.c_str());
             return 1;
         }
@@ -214,6 +214,12 @@ int main(int argc, char **argv) {
                    stderr);
         return 1;
     }
+    settings.account = account;
+    if (!settings.configured()) {
+        std::fputs("请先在 Fcitx 配置工具里填写同步服务地址。\n", stderr);
+        return 1;
+    }
+    const auto target = chengyin::sync::credentialTarget(settings);
     chengyin::sync::SecretServiceCredentialStore store;
     if (command == "password") {
         std::string secret = readPassword();
@@ -228,7 +234,7 @@ int main(int argc, char **argv) {
                 value.clear();
             }
         } wipe{secret};
-        if (!store.store(account, secret, error)) {
+        if (!store.store(target, secret, error)) {
             std::fprintf(stderr, "保存失败：%s\n", error.c_str());
             return 1;
         }
@@ -237,7 +243,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (command == "forget") {
-        if (!store.erase(account, error)) {
+        if (!store.erase(target, error)) {
             std::fprintf(stderr, "删除失败：%s\n", error.c_str());
             return 1;
         }
@@ -246,7 +252,7 @@ int main(int argc, char **argv) {
     }
     if (command == "status") {
         std::string secret;
-        const auto result = store.load(account, secret, error);
+        const auto result = store.load(target, secret, error);
         if (!secret.empty()) {
             std::fill(secret.begin(), secret.end(), '\0');
         }

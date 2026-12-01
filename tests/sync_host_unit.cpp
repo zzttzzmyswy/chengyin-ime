@@ -73,10 +73,10 @@ class FakeCredentials final : public CredentialStore {
   public:
     std::map<std::string, std::string> secrets;
     Result answer = Result::Stored;
-    int loads = 0;
+    std::mutex mutex;
 
     Result load(const std::string &account, std::string &secret, std::string &error) override {
-        ++loads;
+        std::lock_guard<std::mutex> lock(mutex);
         if (answer != Result::Stored) {
             error = "injected";
             return answer;
@@ -87,11 +87,13 @@ class FakeCredentials final : public CredentialStore {
         return Result::Stored;
     }
     bool store(const std::string &account, const std::string &secret, std::string &) override {
+        std::lock_guard<std::mutex> lock(mutex);
         secrets[account] = secret;
         answer = Result::Stored;
         return true;
     }
     bool erase(const std::string &account, std::string &) override {
+        std::lock_guard<std::mutex> lock(mutex);
         secrets.erase(account);
         return true;
     }
@@ -501,6 +503,7 @@ void testCredentialScoping() {
     CHECK(saveSettings(box.path("sync.conf"), settings, error));
     Host host(box.profile(), credentials);
     CHECK(host.load(error));
+    CHECK(host.refreshCredential());
     CHECK(host.credentialState().ready());
 
     // Switching the account must not keep reusing A's secret: until the page stores one for
@@ -516,7 +519,10 @@ void testCredentialScoping() {
     std::string secret = "b-secret";
     CHECK(host.storeCredential(other, secret, error));
     CHECK(secret.empty());
-    CHECK(credentials->secrets[credentialTarget(other)] == "b-secret");
+    {
+        std::lock_guard<std::mutex> lock(credentials->mutex);
+        CHECK(credentials->secrets.at(credentialTarget(other)) == "b-secret");
+    }
     CHECK(host.credentialState().ready());
 
     // Forgetting removes only the stored secret; the address the user typed stays.
@@ -636,6 +642,135 @@ void testCredentialScopingByRelationship() {
     CHECK(host.hasCredential(original));
     CHECK(host.hasCredential(otherServer));
     CHECK(!host.hasCredential(otherDirectory));
+}
+
+// Hold the old provider until the caller has saved a selection and switched
+// directory. A bounded fallback turns a blocking regression into an assertion.
+void testBackgroundCredentialSwitch() {
+    class Gate final : public CredentialStore {
+      public:
+        const std::thread::id caller = std::this_thread::get_id();
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::vector<std::string> targets;
+        bool release = false;
+        bool releaseSecond = false;
+        bool timedOut = false;
+        bool onCaller = false;
+
+        Result load(const std::string &target, std::string &, std::string &) override {
+            std::unique_lock<std::mutex> lock(mutex);
+            onCaller |= std::this_thread::get_id() == caller;
+            targets.push_back(target);
+            wake.notify_all();
+            if (targets.size() == 1) {
+                timedOut = !wake.wait_for(lock, std::chrono::seconds(4), [&] { return release; });
+                return Result::Locked;
+            }
+            timedOut |= !wake.wait_for(lock, std::chrono::seconds(4), [&] { return releaseSecond; });
+            return Result::Locked;
+        }
+        bool store(const std::string &, const std::string &, std::string &) override { return false; }
+        bool erase(const std::string &, std::string &) override { return false; }
+    };
+    Sandbox box;
+    auto gate = std::make_shared<Gate>();
+    Settings scope;
+    scope.account = "test";
+    scope.serverUrl = "https://127.0.0.1:9";
+    scope.enabled = false;
+    std::string error;
+    CHECK(saveSettings(box.path("sync.conf"), scope, error));
+    Host host(box.profile(), gate);
+    CHECK(host.load(error));
+    host.start();
+    {
+        std::lock_guard<std::mutex> lock(gate->mutex);
+        CHECK(gate->targets.empty());
+    }
+    scope.enabled = true;
+    CHECK(host.applySettings(scope, error));
+    {
+        std::unique_lock<std::mutex> lock(gate->mutex);
+        CHECK(gate->wake.wait_for(lock, std::chrono::seconds(4), [&] { return !gate->targets.empty(); }));
+    }
+    CHECK(seedProfile(box.profile(), "wu", "吴"));
+    host.notifyLearningSaved();
+    CHECK(!profileIsEmpty(box.profile()));
+    Settings other = scope;
+    other.directory = "other";
+    CHECK(host.applySettings(other, error));
+    {
+        std::unique_lock<std::mutex> lock(gate->mutex);
+        gate->release = true;
+        gate->wake.notify_all();
+        CHECK(gate->wake.wait_for(lock, std::chrono::seconds(4), [&] { return gate->targets.size() >= 2; }));
+        CHECK(!gate->timedOut && !gate->onCaller);
+        CHECK(gate->targets.front() == credentialTarget(scope));
+        CHECK(gate->targets.back() == credentialTarget(other));
+    }
+    CHECK(host.credentialState().result == CredentialStore::Result::Missing);
+    other.enabled = false;
+    CHECK(host.applySettings(other, error));
+    {
+        std::lock_guard<std::mutex> lock(gate->mutex);
+        CHECK(!gate->timedOut);
+        gate->releaseSecond = true;
+        gate->wake.notify_all();
+    }
+    CHECK(host.credentialState().result == CredentialStore::Result::Missing);
+}
+
+// Test both the transport and a settings-only inspection. The provider is the
+// last owner of its gate; the test observes its destruction after late return.
+void testDestroyDuringCredentialRead(bool settingsPage) {
+    struct Gate {
+        std::mutex mutex;
+        std::condition_variable wake;
+        bool entered = false, release = false, timedOut = false, destroyed = false;
+    };
+    struct Store final : CredentialStore {
+        explicit Store(std::shared_ptr<Gate> value) : gate(std::move(value)) {}
+        std::shared_ptr<Gate> gate;
+        ~Store() override {
+            std::lock_guard<std::mutex> lock(gate->mutex);
+            gate->destroyed = true;
+            gate->wake.notify_all();
+        }
+        Result load(const std::string &, std::string &secret, std::string &) override {
+            std::unique_lock<std::mutex> lock(gate->mutex);
+            gate->entered = true;
+            gate->wake.notify_all();
+            gate->timedOut = !gate->wake.wait_for(lock, std::chrono::seconds(3), [&] { return gate->release; });
+            secret = "fixture";
+            return Result::Stored;
+        }
+        bool store(const std::string &, const std::string &, std::string &) override { return false; }
+        bool erase(const std::string &, std::string &) override { return false; }
+    };
+    Sandbox box;
+    Settings scope;
+    scope.account = "fixture";
+    scope.serverUrl = "https://127.0.0.1:9";
+    scope.enabled = !settingsPage;
+    std::string error;
+    CHECK(saveSettings(box.path("sync.conf"), scope, error));
+    auto gate = std::make_shared<Gate>();
+    auto host = std::make_unique<Host>(box.profile(), std::make_shared<Store>(gate));
+    CHECK(host->load(error));
+    if (settingsPage) { host->inspectCredential(); } else { host->start(); }
+    {
+        std::unique_lock<std::mutex> lock(gate->mutex);
+        CHECK(gate->wake.wait_for(lock, std::chrono::seconds(3), [&] { return gate->entered; }));
+    }
+    host->stop();
+    host.reset();
+    std::unique_lock<std::mutex> lock(gate->mutex);
+    CHECK(!gate->timedOut && !gate->destroyed);
+    gate->release = true;
+    gate->wake.notify_all();
+    CHECK(gate->wake.wait_for(lock, std::chrono::seconds(3), [&] { return gate->destroyed; }));
+    CHECK(!fs::exists(box.profile() + ".sync.round"));
 }
 
 void testLockedStore() {
@@ -1090,6 +1225,7 @@ void testRoundStateSurvivesProcesses() {
     ok.converged = true;
     ok.uploaded = true;
     ok.httpStatus = 207;
+    ok.summary = "fixture-summary-119";
     ok.peersListed = 1;
     ok.peersMerged = 1;
     ok.rowsMerged = 3;
@@ -1109,7 +1245,11 @@ void testRoundStateSurvivesProcesses() {
     const std::string text = readText(recordPath);
     CHECK(text.find("Device=") != std::string::npos);
     CHECK(text.find("Scope=") != std::string::npos);
-    CHECK(text.find("119") == std::string::npos);
+    // A random public device identifier can contain "119" in its hex digits.
+    // Check the actual user-supplied values rather than a substring of the ID.
+    CHECK(text.find(here.account) == std::string::npos);
+    CHECK(text.find(here.serverUrl) == std::string::npos);
+    CHECK(text.find(ok.summary) == std::string::npos);
 
     // The same record asked about ANOTHER relationship is "no round": that is the cross-scope leak
     // the first review found, where directory B reported directory A's success.
@@ -1157,6 +1297,94 @@ void testRoundStateSurvivesProcesses() {
 // The queue half of the same answer: `SyncState` has to distinguish "nothing owed" from "an upload
 // is owed" and from "a clear is owed", reading the transaction rather than any process's memory.
 // ---------------------------------------------------------------- scope isolation (3rd review)
+
+void testInterruptedScopeMove(bool restoring) {
+    Sandbox box;
+    std::string error;
+    Settings a;
+    a.account = "fixture";
+    a.serverUrl = "https://127.0.0.1:9";
+    a.enabled = true;
+    {
+        Host owner(box.profile(), nullptr);
+        CHECK(owner.load(error));
+        CHECK(owner.applySettings(a, error));
+        CHECK(owner.clearLearning(error).applied);
+    }
+    const auto queue = readText(box.profile() + ".sync.pending");
+    auto parked = fs::path(box.path("sync.scopes")) / scopeId(a);
+    fs::create_directories(parked);
+    fs::rename(box.profile() + ".sync.pending", parked / "pending");
+    // The owner exited between renames. The next process wants B in both cases.
+    std::ofstream(box.profile() + ".sync.scope") << (restoring ? "+" : "-") << scopeId(a);
+    Settings b = a;
+    b.directory = "other";
+    CHECK(saveSettings(box.path("sync.conf"), b, error));
+    Host successor(box.profile(), nullptr);
+    CHECK(successor.load(error));
+    CHECK(!successor.syncState().pendingClear);
+    CHECK(readText((parked / "pending").string()) == queue);
+    CHECK(successor.applySettings(a, error));
+    CHECK(successor.syncState().pendingClear);
+}
+
+void testUnboundLegacyQueue() {
+    Sandbox box;
+    std::string error;
+    Settings a;
+    a.account = "fixture";
+    a.serverUrl = "https://127.0.0.1:9";
+    a.enabled = true;
+    {
+        Host owner(box.profile(), nullptr);
+        CHECK(owner.load(error));
+        CHECK(owner.applySettings(a, error));
+        CHECK(owner.clearLearning(error).applied);
+    }
+    const auto pending = readText(box.profile() + ".sync.pending");
+    CHECK(fs::remove(box.profile() + ".sync.scope"));
+    a.directory = "another";
+    CHECK(saveSettings(box.path("sync.conf"), a, error));
+    Host observer(box.profile(), nullptr);
+    CHECK(observer.load(error, Host::Access::Observe));
+    CHECK(!observer.syncState().pendingClear);
+    CHECK(!fs::exists(box.profile() + ".sync.scope"));
+    CHECK(readText(box.profile() + ".sync.pending") == pending);
+    Host owner(box.profile(), nullptr);
+    CHECK(owner.load(error));
+    CHECK(!owner.syncState().pendingClear);
+    CHECK(readText(box.path("sync.scopes/legacy/pending")) == pending);
+}
+
+void testOwnerHandoff(bool reload) {
+    Sandbox box;
+    std::string error;
+    Settings a;
+    a.account = "fixture";
+    a.serverUrl = "https://127.0.0.1:9";
+    a.enabled = true;
+    CHECK(saveSettings(box.path("sync.conf"), a, error));
+    Settings b = a;
+    b.directory = "other";
+    {
+        Host owner(box.profile(), nullptr);
+        CHECK(owner.load(error));
+        CHECK(owner.clearLearning(error).applied);
+        Host observer(box.profile(), nullptr);
+        CHECK(observer.load(error));
+        CHECK(!observer.owner());
+        CHECK(observer.applySettings(b, error));
+        CHECK(!observer.syncState().pendingClear);
+        CHECK(!observer.syncState().ran);
+        if (reload) { CHECK(owner.reloadFromDisk(error)); }
+    }
+    Host successor(box.profile(), nullptr);
+    CHECK(successor.load(error));
+    CHECK(!successor.syncState().pendingClear);
+    CHECK(successor.applySettings(a, error));
+    CHECK(successor.syncState().pendingClear);
+    CHECK(successor.syncState().pendingUpload);
+}
 
 // The third review's second case: directory A syncs successfully, sync is switched off, the directory
 // is changed to a B that has never run, and then the account changes as well. An independent
@@ -1994,6 +2222,9 @@ int main() {
     testCredentialScoping();
     testCrossProcessSettingsAndRequest();
     testCredentialScopingByRelationship();
+    testBackgroundCredentialSwitch();
+    testDestroyDuringCredentialRead(false);
+    testDestroyDuringCredentialRead(true);
     testLockedStore();
     testClearSemantics();
     testClearWithNoServer();
@@ -2006,6 +2237,11 @@ int main() {
     testForeignIdentityStillRefused();
     testRoundStateSurvivesProcesses();
     testUpgradeFromCandidateWithoutIdentityFile();
+    testInterruptedScopeMove(false);
+    testInterruptedScopeMove(true);
+    testUnboundLegacyQueue();
+    testOwnerHandoff(false);
+    testOwnerHandoff(true);
     testRoundStateIsScoped();
     testScopeOwnRoundReplacesTheRecord();
     // MYS-3186: a status read must not recover a clear over learning made after it.

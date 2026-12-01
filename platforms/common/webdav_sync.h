@@ -236,7 +236,11 @@ class LocalStore {
 // materializes the profile and .sync mirrors before returning them to a host.
 class FileStore final : public LocalStore {
   public:
-    explicit FileStore(std::string profilePath);
+    explicit FileStore(std::string profilePath, std::string scope = {});
+    // Only the elected host moves the active files. Transactions and readers use
+    // the same profile lock as this restartable switch.
+    bool activateScope(std::string &error);
+    std::string parkedPath(const std::string &name) const;
     bool load(LocalState &, std::string &error, Opening opening = Opening::Commit) override;
     bool commit(const LocalState &, std::string &error) override;
     const std::string &profilePath() const { return profilePath_; }
@@ -247,6 +251,8 @@ class FileStore final : public LocalStore {
     size_t conflicts() const;
 
   private:
+    bool resolveScope(bool reading, std::string &error);
+    std::string scope_;
     std::string profilePath_;
     std::string syncPath_;
     std::string pendingPath_;
@@ -486,7 +492,7 @@ class SyncService {
     // under this device's identity. It is what turns "the queue is empty" into "the queue is empty
     // because a round just succeeded" or "because no round has run yet". `remoteReached` is the
     // one thing no queue can prove: it is true only when a recorded round reached the server.
-    RoundSummary summarize(const std::array<uint8_t, kDeviceBytes> &device);
+    RoundSummary summarize(const std::array<uint8_t, kDeviceBytes> &device, bool recover = true);
 
     void setEnabled(bool);
     bool enabled() const;
