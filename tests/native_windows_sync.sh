@@ -150,6 +150,21 @@ if ! wine regsvr32 /s "$dll_windows" >/dev/null 2>&1; then
 fi
 
 mkdir -p "$work/windows-home" "$work/windows"
+
+# Can this host's WinHTTP actually validate the fixture's certificate? Some Wine builds do not
+# consult the root store for WinHTTP at all, and every round would then report `transient` for a
+# reason that has nothing to do with the code under test. Asking once, up front, is what lets the
+# transcript say "this runner cannot do TLS" instead of turning it into a false failure -- or, worse,
+# into a pass by skipping the assertion silently.
+probe="$(CHENGYIN_NATIVE_HOME="$home_windows" CHENGYIN_TSF_DLL="$dll_windows" \
+    wine "$driver_windows" "$work_windows" windows probe 2>&1 | tr -d '\r')"
+printf '%s\n' "$probe" | sed 's/^/    /'
+if ! grep -q 'probe reachable=1' <<<"$probe"; then
+    echo "SKIP: this host's HTTPS transport cannot validate the fixture certificate" >&2
+    echo "    (Wine's WinHTTP does not use the imported root store; the real Windows runner does)" >&2
+    exit 77
+fi
+
 for step in "${steps[@]}"; do
     echo "--- windows $step"
     CHENGYIN_NATIVE_HOME="$home_windows" CHENGYIN_TSF_DLL="$dll_windows" \

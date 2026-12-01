@@ -53,6 +53,14 @@
 #include <string>
 #include <vector>
 
+// `common.h` declares these as the loaded module's handle and its COM object count; every
+// executable that includes it defines them (see `settings_main.cpp`, `test_skin.cpp`). This check
+// loads the real DLL rather than being it, so the DLL keeps its own.
+namespace chengyin {
+HINSTANCE module = nullptr;
+LONG objects = 0;
+} // namespace chengyin
+
 namespace {
 
 namespace ns = chengyin::nativesync;
@@ -215,10 +223,33 @@ int wmain(int argc, wchar_t **argv) try {
         return 2;
     }
     const std::string step = utf8(argv[3]);
-    if (step != "introduce" && step != "learn" && step != "exchange" && step != "offline" &&
-        step != "reload" && step != "verify") {
+    if (step != "probe" && step != "introduce" && step != "learn" && step != "exchange" &&
+        step != "offline" && step != "reload" && step != "verify") {
         std::fprintf(stderr, "unknown step %s\n", step.c_str());
         return 2;
+    }
+    // `probe` answers one question before any of the others run: can this host's own HTTPS
+    // transport reach the fixture server at all? A Wine build whose WinHTTP does not consult the
+    // root store this script imported will answer no, and every round afterwards would report
+    // `transient` for a reason that has nothing to do with the code under test. The runner uses the
+    // answer to decide whether the exchange assertions are meaningful here.
+    if (step == "probe") {
+        require(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "COM apartment");
+        auto transport = chengyin::webdav::makePlatformTransport({});
+        require(transport != nullptr, "this build has an HTTPS transport");
+        chengyin::webdav::HttpRequest request;
+        request.method = "PROPFIND";
+        request.url = environmentRequired("CHENGYIN_CROSS_SERVER");
+        request.headers.push_back({"Depth", "0"});
+        request.timeoutMs = 10000;
+        const auto response = transport->perform(request);
+        // Any answer at all means the TLS chain and the host name were accepted: the fixture
+        // answers 401 without credentials and 404 for a path it does not have.
+        const bool reachable = response.status != 0 && !response.transportError;
+        std::printf("probe reachable=%d status=%ld error=%s\n", reachable ? 1 : 0, response.status,
+                    response.error.c_str());
+        CoUninitialize();
+        return 0;
     }
     ns::FixtureAccount account;
     account.serverUrl = environmentRequired("CHENGYIN_CROSS_SERVER");
