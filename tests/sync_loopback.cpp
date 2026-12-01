@@ -224,9 +224,6 @@ int main(int argc, char **argv) {
               webdav::errorName(status.error));
         check(status.uploaded, "2.8 the envelope reached the server");
         check(status.converged, "2.9 and the round converged");
-        check(fs::exists(root + "/profile.bin.sync.round"),
-              "2.10 and the owner wrote the round down for other processes");
-
         // Keep holding the worker while the reporting process runs. A real installation's owner
         // is a long-lived process; if this one exited, the reporter would simply be elected in its
         // place and the "another process owns it" property under test would evaporate.
@@ -235,6 +232,10 @@ int main(int argc, char **argv) {
             if (fs::exists(release)) { break; }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
+        // lastStatus can precede the worker's disk write. The reporter releases the owner
+        // after reading that record, so check persistence on this side of the handoff.
+        check(fs::exists(root + "/profile.bin.sync.round"),
+              "2.10 and the owner wrote the round down for other processes");
     } else if (role == "report") {
         // A separate process, with no worker: exactly where `chengyin-sync state` stands.
         Host host(profile, credentials, caBundle);
