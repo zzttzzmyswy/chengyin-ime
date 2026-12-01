@@ -11,12 +11,32 @@ actual=$("${device[@]}" emu avd name | tr -d '\r' | head -1)
 [[ "$("${device[@]}" shell getprop ro.product.cpu.abi | tr -d '\r')" == x86_64 ]]
 "${device[@]}" install -r build/outputs/apk/debug/*-debug.apk
 "${device[@]}" install -r build/outputs/apk/androidTest/debug/*-androidTest.apk
-"${device[@]}" shell ime enable org.chengyin.ime/.ChengyinIme
-"${device[@]}" shell ime set org.chengyin.ime/.ChengyinIme
+# Starting instrumentation force-stops its target. Bind the IME after the
+# fixture is foreground, so Android cannot disconnect it at test startup.
+ime=org.chengyin.ime/.ChengyinIme
+fallback=$("${device[@]}" shell ime list -s | tr -d '\r' | awk -v ime="$ime" '$0 != ime && !found {print; found=1}')
+[[ -n "$fallback" ]]
+"${device[@]}" shell ime set "$fallback"
+"${device[@]}" shell ime enable "$ime"
 "${device[@]}" shell settings put secure show_ime_with_hard_keyboard 1
 mkdir -p build/evidence
-"${device[@]}" shell am instrument -w org.chengyin.ime.test/android.test.InstrumentationTestRunner | tee build/evidence/instrumentation.txt
-grep -Eq '^OK \(2 tests\)' build/evidence/instrumentation.txt
+report=build/evidence/instrumentation.txt
+"${device[@]}" shell am instrument -w org.chengyin.ime.test/android.test.InstrumentationTestRunner > "$report" &
+test_pid=$!
+for attempt in {1..100}; do
+    if "${device[@]}" shell dumpsys window windows | grep 'mCurrentFocus=' | grep -q 'org[.]chengyin[.]ime/.*EditorFixture'; then
+        "${device[@]}" shell ime set "$ime"
+        break
+    fi
+    kill -0 "$test_pid" 2>/dev/null || break
+    sleep 0.2
+done
+wait "$test_pid"
+cat "$report"
+if ! grep -Eq '^OK \(2 tests\)' "$report"; then
+    "${device[@]}" exec-out run-as org.chengyin.ime cat files/timeout.png > build/evidence/timeout.png || true
+    exit 1
+fi
 for name in candidate editors; do
     "${device[@]}" exec-out run-as org.chengyin.ime cat "files/$name.png" > "build/evidence/$name.png"
     test -s "build/evidence/$name.png"

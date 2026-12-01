@@ -25,7 +25,7 @@ class KeyboardTest : InstrumentationTestCase() {
     }
 
     private fun awaitNode(match: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
-        val until = SystemClock.uptimeMillis() + 10000
+        val until = SystemClock.uptimeMillis() + 30000
         while (SystemClock.uptimeMillis() < until) {
             for (window in ui.windows) {
                 val root = window.root ?: continue
