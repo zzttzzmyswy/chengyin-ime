@@ -152,7 +152,7 @@ def exercise(profile, host, dll, driver, peer, output, type_with_profile):
                                 record["route"] = "SendInput"
                                 record["committed"] = (stage / "committed").read_text(encoding="utf-8")
                             (output / f"counts-windows-{phase}.json").write_text(json.dumps(record))
-                            print(record, flush=True)
+                            print(json.dumps(record, ensure_ascii=True), flush=True)
                         finally:
                             (stage / "observed").touch()
                         task.result()
