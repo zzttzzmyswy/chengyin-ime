@@ -41,14 +41,14 @@ jobs:
           extra-cmake-modules cmake ninja-build openssl python3
       - run: cargo build --release -p chengyin-ffi --locked
       - name: Fcitx host - two confirmations, an offline one, and a reconnection
+        env:
+          CHENGYIN_PUBLISH_DIR: build/native-cross/fcitx
         run: bash tests/native_sync_check.sh --handoff --platform=fcitx
       - name: Publish this side's envelope and counts
         uses: actions/upload-artifact@v4
         with:
           name: fcitx-stage
-          path: |
-            /tmp/chengyin-native-sync.*/publish/**
-            /tmp/chengyin-native-sync.*/counts-*.json
+          path: build/native-cross/fcitx/
           if-no-files-found: error
 
   windows:

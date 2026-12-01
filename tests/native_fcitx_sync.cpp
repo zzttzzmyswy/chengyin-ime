@@ -398,18 +398,22 @@ int main(int argc, char **argv) {
     if (step == "offline") {
         steps.push_back({{}, [&] {
             auto before = ns::readCounts(fixture.profile, "offline-before");
-            std::printf("fcitx offline before: shared=%d\n", before.shared);
-            const auto committed = typist.compose("ma", ns::kSharedText);
-            ns::check(committed == ns::kSharedText,
+            std::printf("fcitx offline before: peer=%d\n", before.peer);
+            // The offline confirmation is made on THIS side's own row, not on the shared one: the
+            // shared row's count is what the 1 + 2 = 3 convergence asserts, and adding to it here
+            // would make the cross-system number 4 for a reason that has nothing to do with the
+            // merge. This row's only job is to show that a confirmation made while the server is
+            // unreachable is recorded locally and its upload stays owed.
+            const auto committed = typist.compose("wu", ns::kPeerText);
+            ns::check(committed == ns::kPeerText,
                       "a candidate was committed while the server is unreachable (" + committed + ")");
             ns::check(engine.flushLearning(15000), "the store's queue reached the disk");
             auto after = ns::readCounts(fixture.profile, "offline-after");
-            ns::check(after.shared == before.shared + 1,
-                      "the offline confirmation raised the profile's own count (" +
-                          std::to_string(before.shared) + " -> " + std::to_string(after.shared) + ")");
-            // Written down for the next stage: the reconnection has to end up above this.
-            std::ofstream(engine.syncHost()->profilePath() + ".offline-count")
-                << after.shared << "\n";
+            ns::check(after.peer == before.peer + 1,
+                      "the offline confirmation raised that row's own count (" +
+                          std::to_string(before.peer) + " -> " + std::to_string(after.peer) + ")");
+            ns::check(after.shared == before.shared,
+                      "the shared row was not touched (" + std::to_string(after.shared) + ")");
         }});
     }
     // The reconnection stage: the server is reachable again, nothing new is learned, and the owed
@@ -417,9 +421,9 @@ int main(int argc, char **argv) {
     if (step == "reconnect") {
         steps.push_back({{}, [&] {
             const auto counts = ns::readCounts(fixture.profile, "reconnect");
-            std::printf("fcitx reconnect: shared=%d\n", counts.shared);
-            ns::check(counts.shared > 0, "the offline confirmation is still on disk (" +
-                                              std::to_string(counts.shared) + ")");
+            std::printf("fcitx reconnect: shared=%d peer=%d\n", counts.shared, counts.peer);
+            ns::check(counts.peer >= 2, "the offline confirmation is still on disk (" +
+                                            std::to_string(counts.peer) + ")");
         }});
     }
 

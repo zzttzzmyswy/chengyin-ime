@@ -229,13 +229,21 @@ if [[ "$handoff" == 1 ]]; then
             # device identity are what let the next stage fold a peer envelope into these exact
             # bytes. Copying only the profile would leave nothing to merge into.
             install_dir="$work/fcitx/data/fcitx5/chengyin"
-            mkdir -p "$work/publish"
-            cp -a "$install_dir/." "$work/publish/" 2>/dev/null || true
+            # Outside `$work`: the cleanup trap removes that directory on success, which is
+            # exactly when these files are needed by the next job.
+            publish="${CHENGYIN_PUBLISH_DIR:-$root/build/native-cross/fcitx}"
+            rm -rf "$publish"
+            mkdir -p "$publish"
+            cp -a "$install_dir/." "$publish/" 2>/dev/null || true
+            # The counters every stage wrote, alongside the profile they describe.
+            cp "$work"/counts-*.json "$publish/" 2>/dev/null || true
+            echo "published to $publish" >&2
             # The snapshot stage reads `XDG_DATA_HOME/fcitx5/chengyin/profile.bin`, the engine's own
             # location, so it is pointed at the copy by making the copy the data home.
             mkdir -p "$work/publish-data/fcitx5"
-            cp -a "$work/publish" "$work/publish-data/fcitx5/chengyin"
-            XDG_DATA_HOME="$work/publish-data" "$fcitx_driver" "$work/publish" fcitx snapshot
+            cp -a "$publish" "$work/publish-data/fcitx5/chengyin"
+            XDG_DATA_HOME="$work/publish-data" "$fcitx_driver" "$publish" fcitx snapshot
+            cp "$publish"/counts-fcitx-snapshot.json "$publish/" 2>/dev/null || true
             ;;
         windows)
             echo "== Windows: first meeting, one confirmation, then its own round"

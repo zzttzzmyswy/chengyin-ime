@@ -119,12 +119,32 @@ print(json.load(open(sys.argv[1]))["shared"])
 PY
 ) || { echo "FAIL: the Fcitx profile did not report a count" >&2; failures=$((failures + 1)); }
 
-windows_shared=$(python3 - "$cross/windows/counts-windows-verify.json" <<'PY'
-import json, sys
-print(json.load(open(sys.argv[1]))["shared"])
-PY
-) || { echo "FAIL: the Windows profile did not report a count" >&2; failures=$((failures + 1)); }
-
+# The Windows installation folds the Fcitx envelope back, so both sides end up having seen each
+# other -- which is what a real pair of desktops does, and what makes "both profiles hold 3" the
+# right assertion rather than "one side holds 3". Its profile is decoded with the same row reader,
+# from the file the windows job published, not from its own report.
+windows_shared=""
+if [[ -s "$cross/windows/learning.profile" ]]; then
+    echo "== folding the Fcitx envelope into the Windows installation"
+    windows_profile="$work/windows/learning.profile"
+    mkdir -p "$work/windows"
+    cp "$cross/windows/learning.profile" "$windows_profile"
+    for suffix in .sync .sync.pending; do
+        if [[ -e "$cross/windows/learning.profile$suffix" ]]; then
+            cp "$cross/windows/learning.profile$suffix" "$windows_profile$suffix"
+        fi
+    done
+    if [[ -e "$cross/windows/sync.device" ]]; then cp "$cross/windows/sync.device" "$work/windows/"; fi
+    CHENGYIN_PROFILE="$windows_profile" \
+        CHENGYIN_PEER_ENVELOPE="$cross/fcitx/envelope.bin" \
+        "$driver" "$work/fold-win" windows merge | sed 's/^/    /' || failures=$((failures + 1))
+    windows_shared=$(python3 tests/helpers/profile_row.py "$windows_profile" ma 妈) ||
+        { echo "FAIL: the Windows profile could not be decoded" >&2; failures=$((failures + 1)); }
+else
+    echo "note: the windows job published no profile; asserting its own reported count" >&2
+    windows_shared=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["shared"])' \
+        "$cross/windows/counts-windows-verify.json")
+fi
 echo "== both persisted profiles, for the shared word"
 echo "    fcitx/profile.bin      shared=${fcitx_shared:-?}"
 echo "    windows/learning.profile shared=${windows_shared:-?}"
