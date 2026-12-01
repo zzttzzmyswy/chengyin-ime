@@ -87,10 +87,20 @@ jobs:
       - name: Two devices through an isolated HTTPS WebDAV server
         run: bash tests/webdav_sync_e2e.sh
       - name: Windows and Fcitx roles converge through one server
-        # The card allows the two desktops to be joined by handing a synthetic snapshot between CI
-        # jobs. This is the single-job form: the same driver runs both roles against one isolated
-        # server, then each side reads 1 + 2 = 3 back from its OWN persisted profile.
+        # The protocol layer: the same shared-library driver runs both roles against one isolated
+        # server, then each side reads 1 + 2 = 3 back from its own persisted profile.
         run: bash tests/sync_cross_system.sh
+      - name: The Fcitx host's own key path and stored credential
+        # The native half (MYS-3179). This job has no Secret Service, so the Fcitx role reports the
+        # credential path as unexercised with exit 77; `fcitx5-sync-credentials` runs the real
+        # keyring suite. The Windows role is the `windows-tsf` job's own step.
+        run: |
+          set +e
+          bash tests/native_sync_check.sh
+          status=$?
+          # 77 is the documented "this runner cannot host that half" answer.
+          if [ "$status" -eq 77 ]; then echo "the Fcitx credential half needs a keyring; see fcitx5-sync-credentials"; exit 0; fi
+          exit "$status"
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -161,6 +171,17 @@ jobs:
         run: python tests/webdav_winhttp_tls.py build/windows-msvc/Release/windows_webdav_sync_test.exe
       - name: Windows sync host and Credential Manager round trips
         run: build/windows-msvc/Release/windows_sync_test.exe
+      - name: Native cross-system sync through this platform's own TSF service
+        # MYS-3179: the real chengyin_tsf.dll commits a candidate through TSF, its learning writer
+        # persists it, and its sync host exchanges it with the Fcitx role over the isolated server
+        # -- the actual Windows half of the round trip. The Fcitx role below runs against the same
+        # server in the `fcitx5` job's form; here only this platform's side is driven, and the
+        # card's 1 + 2 = 3 is asserted by the Linux job that has both halves.
+        if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
+        run: >-
+          python tests/native_windows_ci.py
+          --build build/windows-msvc
+          --platforms-dir build/windows-msvc/Release
       - name: Install, upgrade, rollback and uninstall in this isolated runner
         if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
         shell: powershell

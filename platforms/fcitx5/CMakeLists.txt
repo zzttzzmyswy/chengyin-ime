@@ -272,6 +272,14 @@ if(BUILD_TESTING)
   add_test(NAME fcitx5-sync COMMAND chengyin-sync-test)
   set_tests_properties(fcitx5-sync PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 
+  # The Fcitx half of the native cross-system check (MYS-3179). It is not a CTest of its own: the
+  # two desktops have to run against one server and hand their persisted profiles to each other,
+  # which the driver script does. Built here so the engine, its real key path and its own sync host
+  # are the ones under test, with the same compiler and flags as the plugin.
+  add_executable(chengyin-native-fcitx "${CHENGYIN_ROOT}/tests/native_fcitx_sync.cpp")
+  target_link_libraries(chengyin-native-fcitx PRIVATE chengyin-engine)
+  target_compile_options(chengyin-native-fcitx PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+
   add_executable(chengyin-reload-test test_dictionary_reload.cpp)
   target_link_libraries(chengyin-reload-test PRIVATE chengyin-engine)
   target_compile_options(chengyin-reload-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)

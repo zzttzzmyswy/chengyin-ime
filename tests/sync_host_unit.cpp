@@ -738,6 +738,18 @@ void testNoFilesUntilConfigured() {
     CHECK(!fs::exists(box.profile() + ".sync.owner"));
     CHECK(!fs::exists(box.path("sync.scopes")));
 
+    // Saving an ordinary selection asks the host for a round on every commit (`request()` is the
+    // one call the key path makes). That must not be what creates the exclusion, either: the
+    // reported defect was exactly this -- an upgraded installation had no sync configuration and
+    // still gained `<profile>.sync.owner` the first time a word was learned.
+    host.start();
+    host.request();
+    host.requestSyncNow();
+    CHECK(!host.owner());
+    CHECK(!fs::exists(box.profile() + ".sync.owner"));
+    CHECK(!fs::exists(box.path("sync.device")));
+    CHECK(!fs::exists(box.path("sync.scopes")));
+
     // Saving an account is what creates them, and only then.
     Settings settings;
     settings.account = "alice";

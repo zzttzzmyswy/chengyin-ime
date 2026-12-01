@@ -148,10 +148,17 @@ public:
     // uiManager is where the two status-area actions are registered. It stays
     // optional so a test can build an Engine without a framework Instance; the
     // actions are then still created and driven, only not published to a UI.
+    //
+    // caBundlePath is empty in the plugin, which means the system trust store. It exists for the
+    // same reason the shared host has one: the cross-system check talks to an isolated loopback
+    // server with a throwaway certificate, and the card forbids pointing a test at a real service.
+    // It is a constructor argument, never read from a file the user can edit, so a shipped build
+    // cannot be talked into trusting something else.
     explicit Engine(fcitx::InputContextManager &manager, fcitx::EventLoop &loop,
                     std::string defaultDictionaryPath = CHENGYIN_DEFAULT_DICTIONARY_PATH,
                     std::string profilePath = DefaultProfilePath(),
-                    LearningRetryPolicy policy = {}, fcitx::UserInterfaceManager *uiManager = nullptr);
+                    LearningRetryPolicy policy = {}, fcitx::UserInterfaceManager *uiManager = nullptr,
+                    std::string caBundlePath = {});
     ~Engine() override;
     void reloadConfig() override;
     void initializeConfig(const std::string &packagedBinary);
@@ -322,6 +329,9 @@ private:
     // where no framework Instance exists; the actions still exist and still work,
     // they are just not published to a UI.
     fcitx::UserInterfaceManager *uiManager_ = nullptr;
+    // Empty in the plugin (the system trust store). Non-empty only for the cross-system check,
+    // whose isolated server presents a throwaway certificate.
+    std::string caBundlePath_;
     // The status-area actions. They are engine-wide objects, not per-context: the
     // text and icon they carry describe the CURRENT context, which is the one the
     // status area is asking about, and the click handler reads that context back

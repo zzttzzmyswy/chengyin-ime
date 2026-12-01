@@ -191,6 +191,16 @@ if(BUILD_TESTING)
   add_executable(windows_sync_test test_sync.cpp)
   target_link_libraries(windows_sync_test PRIVATE windows_options windows_sync chengyin_core advapi32)
   add_test(NAME windows_sync_test COMMAND windows_sync_test)
+  # The Windows half of the native cross-system check (MYS-3179). It is not a CTest of its own:
+  # the two desktops have to run against one server and hand their persisted profiles to each
+  # other, which the driver script does. Built here so the real TSF service, its learning writer
+  # and Credential Manager are the ones under test.
+  add_executable(windows_native_sync "${CHENGYIN_ROOT}/tests/native_windows_sync.cpp")
+  target_link_libraries(windows_native_sync PRIVATE windows_options windows_sync chengyin_core
+    ole32 oleaut32 uuid user32 gdi32 shell32 advapi32 comdlg32 imm32)
+  if(MINGW)
+    target_link_options(windows_native_sync PRIVATE -municode)
+  endif()
 endif()
 foreach(theme_target IN ITEMS chengyin_tsf chengyin_settings chengyin_registration_failure windows_key_test chengyin_tsf_fixture windows_ui_test windows_desktop_test windows_settings_test windows_live_test windows_update_test)
   if(TARGET ${theme_target})

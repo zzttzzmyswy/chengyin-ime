@@ -670,6 +670,15 @@ bool Host::forgetCredential(std::string &error) {
 }
 
 void Host::start() {
+    // Nothing to start before an account exists. Checking this first is what keeps the promise
+    // `load()` makes for every installation that has never switched sync on: no lock file, no
+    // worker. Taking the exclusion to answer "is there a service yet?" would leave a
+    // `<profile>.sync.owner` in a directory that is supposed to stay untouched, and an ordinary
+    // selection calls this through `request()` on every save.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!settings_.configured()) { return; }
+    }
     // See `takeOwnership`: the previous owner may have exited since this host was built.
     if (!owner_) { takeOwnership(); }
     if (started_ || !owner_) { return; }

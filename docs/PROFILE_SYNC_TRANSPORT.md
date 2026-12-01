@@ -192,3 +192,35 @@ build/windows-msvc/Release/windows_sync_test.exe
 最后由第三个进程在读不到 worker 内存的情况下报告该轮结果。
 
 Windows CI 在临时 runner 上使用 `tests/webdav_winhttp_tls.py` 验证未知 CA、受信任 CA 及主机名错误。它只导入当次生成的测试根证书，并按指纹移除。此阶段的验证范围为共享模块和隔离服务。
+
+## 原生宿主的跨系统往返（MYS-3179）
+
+上面几条都在共享库层面验证协议。原生宿主的那一半由 `tests/native_sync_check.sh` 覆盖：它启动同一个隔离
+HTTPS 服务，然后让两端各自的**真实宿主**参与交换，而不是同一个驱动跑两遍。
+
+| 角色 | 实际经过的入口 | 凭据 | 读盘来源 |
+| --- | --- | --- | --- |
+| Fcitx 5 | `chengyin::Engine` 的真实按键路径：输入拼音、按数字选词、`ProfileStore` 队列、引擎自己的 `pollSync` 发布 | 私有会话总线上的真实 Secret Service | 该引擎写出的 `profile.bin` |
+| Windows | 真实 `chengyin_tsf.dll` 的 TSF 服务：`ActivateProfile` → 一次确认 → 服务自己的学习写入器；同步由同一个 `sync::Host` 完成 | 真实 Credential Manager | 该服务写出的 `learning.profile` |
+
+```bash
+# 两端（Linux 上 Windows 角色跑在一次性 Wine 前缀里）
+CHENGYIN_WINDOWS_BUILD=build/windows-mingw bash tests/native_sync_check.sh --windows
+# 只有 Fcitx 角色
+bash tests/native_sync_check.sh
+```
+
+每一步都从**各自磁盘上的持久档案**解码该行计数并打印，顺序与共享库脚本一致：两端先以空档案相遇，然后
+Fcitx 确认 2 次、Windows 确认 1 次，各自交换两轮，最后两端分别读出 3；Windows 独有的行在 Fcitx 档案里出现，
+反之亦然。随后 Fcitx 角色再跑一次断网确认（词仍在盘上、上传仍待补）和一次重启（身份沿用、词仍在）。
+
+**证据边界。**
+- Wine 实现了 TSF 的大部分管道，但 `ITfInputProcessorProfileMgr::ActivateProfile` 返回 `E_NOTIMPL`，
+  按键到不了服务。此时驱动会打印该事实，并改用服务自己的学习写入入口（同一个 `FileStore` 事务、同一把
+  跨进程锁、同一个档案）完成那次确认；真正的按键确认由 `windows-tsf` 作业在真实 Windows runner 上执行
+  （`tests/native_windows_ci.py`，`ActivateProfile` 成功、`MA1` 真的提交“妈”）。
+- Fcitx 角色所用的回环服务证书通过 `Engine` 构造参数注入（`caBundlePath`，生产恒为空 = 系统信任库）；
+  Windows 角色的 WinHTTP 一律用机器证书库，因此脚本把一次性证书导入**一次性 Wine 前缀**的根存储，真实
+  runner 上则是导入后按指纹删除。
+- 两个宿主没有跑在同一台物理桌面/真机上：Windows 侧运行在 Wine 或一次性 CI runner，Fcitx 侧运行在
+  Linux 隔离环境。真实 Windows 桌面与真实 Fcitx 桌面的外观和续传仍待 MYSWY 实机确认。

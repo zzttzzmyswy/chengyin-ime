@@ -1,5 +1,21 @@
 # 项目状态
 
+## 桌面同步：原生宿主跨系统往返（preview43 候选，MYS-3179）
+
+`tests/native_sync_check.sh` 让两端的**真实宿主**经同一个隔离 WebDAV 服务交换学习，而不是同一个共享库驱动跑
+两遍：Fcitx 侧走引擎的真实按键路径（拼音 → 数字选词 → `ProfileStore` → 引擎 `pollSync`），凭据在私有会话总线
+的 Secret Service 里；Windows 侧加载真实 `chengyin_tsf.dll`，凭据在 Credential Manager 里，同步由同一个
+`sync::Host` 完成。两端先以空档案相遇，Fcitx 确认 2 次、Windows 确认 1 次，各自交换两轮后**两端都从自己的磁盘
+档案读出 3**，并各自拿到对方独有的行。其后 Fcitx 角色再验证断网确认（词在盘上、上传待补）与重启（身份沿用）。
+
+顺带修正一处与本项目自己的承诺矛盾的缺陷：同步从未配置过的安装在学习第一次上屏时会因为 `Host::request()`
+调用 `start()` 而创建 `<profile>.sync.owner`，与「未配置时零文件、零锁、零 worker」不符。`Host::start()` 现在
+在账户未配置时直接返回，`testNoFilesUntilConfigured` 增加了三条断言固定它（回退修复即失败）。
+
+**证据边界**：Wine 的 `ActivateProfile` 返回 `E_NOTIMPL`，按键到不了服务；该环境下那次确认改由服务自己的学习
+写入入口完成并打印说明。真实按键确认由 `windows-tsf` 作业的 `tests/native_windows_ci.py` 执行。两端未在同一台
+真实桌面上互连，实机外观与续传仍需 MYSWY 确认。
+
 ## 桌面同步：第三轮复验的两个缺陷（preview43 候选，MYS-3178）
 
 - **从旧候选升级的档案**：`fdf0ac14` 在从未配置同步的安装上清除时记录了临时身份却不写 `sync.device`。
