@@ -238,24 +238,56 @@ if [[ "$handoff" == 1 ]]; then
             mkdir -p "$publish"
             run_fcitx introduce
             cp -r "$work/server" "$publish/empty"
+            cp -r "$install_dir" "$publish/empty-installation"
             run_fcitx learn exchange
             cp "$install_dir/profile.bin" "$publish/learn.profile"
+            cp -r "$work/server" "$publish/learn"
             cp "$work/port" "$publish/port"
+            kill "$server_pid"
+            wait "$server_pid" || true
+            server_pid=""
+            run_fcitx offline
+            cp "$install_dir/profile.bin" "$publish/offline.profile"
+            cp -r "$work/server" "$publish/offline"
+            start_server "$port"
+            run_fcitx reconnect
+            cp "$install_dir/profile.bin" "$publish/reconnect.profile"
+            cp -r "$work/server" "$publish/remote"
+            cp "$work/fcitx"/counts-*.json "$publish/"
+            ;;
+        verify)
+            cp -r "$CHENGYIN_PEER_STAGE/introduce/." "$work/server/"
+            install_dir="$work/fcitx/data/fcitx5/chengyin"
+            mkdir -p "$install_dir"
+            cp -r "$CHENGYIN_FCITX_STAGE/empty-installation/." "$install_dir/"
+            run_fcitx introduce learn exchange
             kill "$server_pid"
             wait "$server_pid" || true
             server_pid=""
             run_fcitx offline
             start_server "$port"
             run_fcitx reconnect
-            cp -r "$work/server" "$publish/remote"
-            cp -r "$install_dir" "$publish/installation"
-            cp "$work/fcitx"/counts-*.json "$publish/"
-            ;;
-        verify)
-            cp -r "$CHENGYIN_PEER_STAGE/remote/." "$work/server/"
-            install_dir="$work/fcitx/data/fcitx5/chengyin"
-            mkdir -p "$install_dir"
-            cp -r "$CHENGYIN_FCITX_STAGE/installation/." "$install_dir/"
+            # Replay on the original identity after receiving the real Windows empty snapshot.
+            # An extra empty meeting advances the publication counter at offset 48.
+            # Identity, clock, generations, every contributor and the body CRC must match.
+            devices=("$CHENGYIN_FCITX_STAGE"/remote/chengyin/v1/devices/*.sync)
+            [[ ${#devices[@]} == 1 ]]
+            own_file=$(basename "${devices[0]}")
+            python3 - "${devices[0]}" "$work/server/chengyin/v1/devices/$own_file" <<'PYTHON'
+from pathlib import Path
+import sys
+actual, replay = [Path(name).read_bytes() for name in sys.argv[1:]]
+assert actual[:48] == replay[:48] and actual[52:] == replay[52:], "Fcitx replay changed learning history"
+PYTHON
+            peers=("$CHENGYIN_PEER_STAGE"/remote/chengyin/v1/devices/*.sync)
+            [[ ${#peers[@]} == 2 ]]
+            for peer in "${peers[@]}"; do
+                if [[ $(basename "$peer") != "$own_file" ]]; then peer_file=$(basename "$peer"); fi
+            done
+            transfer_peer() {
+                cp "$CHENGYIN_PEER_STAGE/$1/chengyin/v1/devices/$peer_file" "$work/server/chengyin/v1/devices/"
+            }
+            transfer_peer remote
             cp "$control" "$work/healthy"
             printf 'stall_ms=2000\n' >> "$control"
             CHENGYIN_PUT_INFLIGHT="$control.inflight" run_fcitx interleave
@@ -265,7 +297,7 @@ if [[ "$handoff" == 1 ]]; then
             cp "$install_dir/profile.bin" "$CHENGYIN_PUBLISH_DIR/final.profile"
             cp -r "$work/server" "$CHENGYIN_PUBLISH_DIR/remote"
             for stage in clear-upload relearn; do
-                cp -r "$CHENGYIN_PEER_STAGE/$stage/." "$work/server/"
+                transfer_peer "$stage"
                 run_fcitx exchange
                 cp "$install_dir/profile.bin" "$CHENGYIN_PUBLISH_DIR/$stage.profile"
                 cp -r "$work/server" "$CHENGYIN_PUBLISH_DIR/$stage"

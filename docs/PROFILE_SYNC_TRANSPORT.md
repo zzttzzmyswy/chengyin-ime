@@ -195,32 +195,27 @@ Windows CI 在临时 runner 上使用 `tests/webdav_winhttp_tls.py` 验证未知
 
 ## 原生宿主的跨系统往返（MYS-3179）
 
-上面几条都在共享库层面验证协议。原生宿主的那一半由 `tests/native_sync_check.sh` 覆盖：它启动同一个隔离
-HTTPS 服务，然后让两端各自的**真实宿主**参与交换，而不是同一个驱动跑两遍。
+同一次 `checks` 工作流在隔离 runner 间传递回环 HTTPS 服务的合成设备快照。每份阶段记录含宿主、阶段、
+检出提交及磁盘词频。必跑作业先检查两个前置作业成功，再解码双方 Profile 和服务端各设备的导出。
 
-| 角色 | 实际经过的入口 | 凭据 | 读盘来源 |
-| --- | --- | --- | --- |
-| Fcitx 5 | `chengyin::Engine` 的真实按键路径：输入拼音、按数字选词、`ProfileStore` 队列、引擎自己的 `pollSync` 发布 | 私有会话总线上的真实 Secret Service | 该引擎写出的 `profile.bin` |
-| Windows | 真实 `chengyin_tsf.dll` 的 TSF 服务：`ActivateProfile` → 一次确认 → 服务自己的学习写入器；同步由同一个 `sync::Host` 完成 | 真实 Credential Manager | 该服务写出的 `learning.profile` |
+| 作业 | 用户输入和凭据 | 核对的文件 |
+| --- | --- | --- |
+| fcitx-native | 引擎按键和数字选词、ProfileStore、私有 Secret Service | 空档案、“微信”两次确认、断网时新增“吴”、同地址重连后的服务端快照 |
+| windows-tsf | NSIS 安装后的 TSF、前台 Edit、SendInput、Credential Manager | “微信”一次的磁盘及服务端记录、交换后的 3、断网新增与续传、两种清除和重学 |
+| native-cross-system | Fcitx 从同一身份和回环服务快照恢复，经引擎后台执行交换 | 两端的 `MSWYUSR2`、服务端每设备 `MSWYSYN1` 及各阶段的提交标识 |
+
+Windows 用例先拒绝已有产品和个人数据目录，再创建独占的测试目录。原有关闭学习时的文件保护检查先运行，
+随后开启学习。用例读取控件文本并发送 Escape，确认文本已上屏。按键确认后的上传由学习写入通知触发，
+此阶段没有额外的立即同步请求。两端的交错用例在服务端正在接收后台 PUT 时新增确认，再从磁盘核对计数。
+
+本地可运行 Fcitx 阶段，或下载同一提交的两个原生作业附件，恢复到 `cross/fcitx`、`cross/windows` 后复验。
 
 ```bash
-# 两端（Linux 上 Windows 角色跑在一次性 Wine 前缀里）
-CHENGYIN_WINDOWS_BUILD=build/windows-mingw bash tests/native_sync_check.sh --windows
-# 只有 Fcitx 角色
-bash tests/native_sync_check.sh
+CHENGYIN_PUBLISH_DIR="$PWD/cross/fcitx" bash tests/native_sync_check.sh --required --handoff --platform=fcitx
+bash tests/native_cross_verify.sh cross
 ```
 
-每一步都从**各自磁盘上的持久档案**解码该行计数并打印，顺序与共享库脚本一致：两端先以空档案相遇，然后
-Fcitx 确认 2 次、Windows 确认 1 次，各自交换两轮，最后两端分别读出 3；Windows 独有的行在 Fcitx 档案里出现，
-反之亦然。随后 Fcitx 角色再跑一次断网确认（词仍在盘上、上传仍待补）和一次重启（身份沿用、词仍在）。
+复验从 Fcitx 的空档案和原设备身份开始，先接收 Windows 空导出，再重放两次确认。它将实际上传与首个
+runner 移交给 Windows 的导出比较；除发布轮次计数外，标识、行数据、贡献者和 CRC 都须一致。
 
-**证据边界。**
-- Wine 实现了 TSF 的大部分管道，但 `ITfInputProcessorProfileMgr::ActivateProfile` 返回 `E_NOTIMPL`，
-  按键到不了服务。此时驱动会打印该事实，并改用服务自己的学习写入入口（同一个 `FileStore` 事务、同一把
-  跨进程锁、同一个档案）完成那次确认；真正的按键确认由 `windows-tsf` 作业在真实 Windows runner 上执行
-  （`tests/native_windows_ci.py`，`ActivateProfile` 成功、`MA1` 真的提交“妈”）。
-- Fcitx 角色所用的回环服务证书通过 `Engine` 构造参数注入（`caBundlePath`，生产恒为空 = 系统信任库）；
-  Windows 角色的 WinHTTP 一律用机器证书库，因此脚本把一次性证书导入**一次性 Wine 前缀**的根存储，真实
-  runner 上则是导入后按指纹删除。
-- 两个宿主没有跑在同一台物理桌面/真机上：Windows 侧运行在 Wine 或一次性 CI runner，Fcitx 侧运行在
-  Linux 隔离环境。真实 Windows 桌面与真实 Fcitx 桌面的外观和续传仍待 MYSWY 实机确认。
+CI 使用合成数据和一次性凭据。真实 Windows 用户会话及 Linux 桌面的外观和实际网络环境仍需实机验收。

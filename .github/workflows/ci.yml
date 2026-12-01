@@ -141,11 +141,34 @@ jobs:
           path: build/sync-ui/
           if-no-files-found: warn
 
+  fcitx-native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: >-
+          sudo apt-get update && sudo apt-get install -y
+          fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev libcurl4-openssl-dev
+          libsecret-1-dev gnome-keyring dbus dbus-x11 extra-cmake-modules cmake ninja-build openssl
+      - name: Confirm and upload through the Fcitx host
+        env:
+          CHENGYIN_PUBLISH_DIR: build/native-cross/fcitx
+        run: bash tests/native_sync_check.sh --required --handoff --platform=fcitx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fcitx-native-stage
+          path: build/native-cross/fcitx/
+          if-no-files-found: error
+
   windows-tsf:
-    needs: fcitx5
+    needs: fcitx-native
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -218,20 +241,6 @@ jobs:
           for name in ('fcitx5-instance', 'fcitx5-e2e'):
               assert name in tests and tests[name].find('skipped') is None, name
           PY
-      - name: Fcitx 5 host's own key path and stored credential (MYS-3179)
-        # This job owns the Fcitx half only: the real Engine takes two confirmations through key
-        # events, persists them, and completes an offline confirmation and a reconnection. The
-        # Windows half is `native cross-system`'s job, so this runs the handoff form and publishes
-        # its envelope and per-stage counts as the review asked for.
-        env:
-          CHENGYIN_PUBLISH_DIR: build/native-cross/fcitx
-        run: bash tests/native_sync_check.sh --handoff --platform=fcitx
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: fcitx-native-stage
-          path: build/native-cross/fcitx/
-          if-no-files-found: error
       - run: DESTDIR="$PWD/build/stage" cmake --install build/fcitx5
       - run: python3 scripts/test_package_versions.py
       - run: python3 scripts/package_deb.py
@@ -286,14 +295,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     if: always()
-    needs: [fcitx5, windows-tsf]
+    needs: [fcitx-native, windows-tsf]
     steps:
       - name: Require both native host jobs
         env:
-          FCITX_RESULT: ${{ needs.fcitx5.result }}
+          FCITX_RESULT: ${{ needs.fcitx-native.result }}
           WINDOWS_RESULT: ${{ needs.windows-tsf.result }}
         run: test "$FCITX_RESULT" = success && test "$WINDOWS_RESULT" = success
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Toolchains for the Fcitx host
         run: >-

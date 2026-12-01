@@ -234,6 +234,31 @@ def verify_cleanup(installed: Path, owned: dict[Path, bytes], dll_delete_pending
         installed.parent.rmdir()
 
 
+def remove_owned_sync_fixture(profile: Path) -> None:
+    # A shell that loaded the installed TIP can retain its empty election file after NSIS exits.
+    # Use the same reboot-deletion evidence as the lifecycle test for precisely those two paths.
+    election = profile / "learning.profile.sync.owner"
+    queued = set()
+
+    def onerror(operation, name, exc_info):
+        error = exc_info[1]
+        path = Path(name)
+        locked = path == election and error.winerror == 32 and path.stat().st_size == 0
+        remaining = (path == profile and error.winerror == 145 and election in queued
+                     and set(profile.iterdir()) == {election})
+        if not (locked or remaining):
+            raise error
+        before = queued_count(pending_deletions(), path)
+        if not ctypes.windll.kernel32.MoveFileExW(str(path), None, 4):
+            raise ctypes.WinError()
+        if queued_count(pending_deletions(), path) <= before:
+            raise RuntimeError("Windows did not record fixture cleanup for " + str(path))
+        queued.add(path)
+        print(f"Verified reboot cleanup for owned fixture {path.name}", flush=True)
+
+    shutil.rmtree(profile, onerror=onerror)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
@@ -280,6 +305,9 @@ def main() -> None:
     preferences = profile / "preferences.ini"
     prefs = f"Version=1\nLearning=0\nAutoUpdate=0\nDictionaryUpdates={int(bool(args.published_dictionary))}\n".encode("utf-16")
     protected = {preferences: hashlib.sha256(prefs).hexdigest()}
+    directory_identity = profile.stat()
+    owner_marker = profile / "native-sync-fixture.owner"
+    owner_token = None
     try:
         with preferences.open("xb") as owned:
             owned.write(prefs)
@@ -322,15 +350,14 @@ def main() -> None:
             if args.sync_peer:
                 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
                 from native_windows_ci import exercise
+                with owner_marker.open("xb") as marker:
+                    token = os.urandom(32)
+                    marker.write(token)
+                owner_token = token
                 preferences.write_bytes(prefs.decode("utf-16").replace("Learning=0", "Learning=1").encode("utf-16"))
-                try:
-                    exercise(profile, build / "Release/windows_installed_host_test.exe",
-                             installed / "chengyin_tsf.dll", build / "Release/windows_native_sync.exe",
-                             args.sync_peer, Path("cross/windows"), type_with_installed_profile)
-                finally:
-                    # main created this directory exclusively after rejecting any existing installation.
-                    shutil.rmtree(profile)
-                    profile.mkdir()
+                exercise(profile, build / "Release/windows_installed_host_test.exe",
+                         installed / "chengyin_tsf.dll", build / "Release/windows_native_sync.exe",
+                         args.sync_peer, Path("cross/windows"), type_with_installed_profile)
         finally:
             previous = pending_deletions()
             baseline = {path: queued_count(previous, path) for path in owned}
@@ -341,11 +368,16 @@ def main() -> None:
                 raise RuntimeError("test package still registered after uninstall")
             verify_cleanup(installed, owned, dll_delete_pending, baseline)
     finally:
-        for path, digest in protected.items():
-            if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
-                path.unlink()
-        if not any(profile.iterdir()):
-            profile.rmdir()
+        if owner_token is not None:
+            if not os.path.samestat(directory_identity, profile.stat()) or owner_marker.read_bytes() != owner_token:
+                raise RuntimeError("fixture directory ownership changed during installed-host test")
+            remove_owned_sync_fixture(profile)
+        else:
+            for path, digest in protected.items():
+                if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+                    path.unlink()
+            if not any(profile.iterdir()):
+                profile.rmdir()
 
 
 if __name__ == "__main__":

@@ -726,7 +726,9 @@ void Host::start() {
                 }
                 // Only announces work; the transport decides whether a round is needed and a
                 // converged, unchanged profile turns it into a no-op commit.
-                if ((requested || due) && service && !service->busy()) { service->request(); }
+                // An explicit post-save request may arrive after an in-flight round
+                // read the old disk revision. Queue one follow-up even when busy.
+                if (service && (requested || (due && !service->busy()))) { service->request(); }
                 lock.lock();
             }
         });

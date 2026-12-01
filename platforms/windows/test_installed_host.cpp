@@ -102,7 +102,7 @@ struct Host {
         }
         dispatch(60);
     }
-    void test(HWND field, const char *kind, bool systemInput, const wchar_t *keystrokes, const wchar_t *expected,
+    std::string test(HWND field, const char *kind, bool systemInput, const wchar_t *keystrokes, const wchar_t *expected,
               bool cancelRemainder = false) const {
         SetFocus(field);
         dispatch(250);
@@ -122,7 +122,7 @@ struct Host {
                 std::printf("PASS: %s typed %s%s and committed %s via %s\n", kind, utf8(keystrokes).c_str(),
                             cancelRemainder ? " + Escape" : "",
                             utf8(expected).c_str(), systemInput ? "SendInput" : "window queue");
-                return;
+                return utf8(text);
             }
         } while (GetTickCount64() < deadline);
         std::fprintf(stderr, "%s final UTF-16:", kind);
@@ -242,16 +242,16 @@ int wmain(int argc, wchar_t **argv) try {
             const std::filesystem::path stage(directory);
             std::ofstream(stage / "ready").put('1');
             if (environmentIs(L"CHENGYIN_SYNC_LEARN", L"1")) {
-                host.test(edit, "Edit", true, L"WEIXIN1", L"微信");
-                std::ofstream(stage / "committed").put('1');
+                const auto text = host.test(edit, "Edit", true, L"WEIXIN1", L"微信");
+                std::ofstream(stage / "committed", std::ios::binary) << text;
             }
             if (environmentIs(L"CHENGYIN_SYNC_INTERLEAVE", L"1")) {
                 const auto waitUntil = GetTickCount64() + 45000;
                 while (!std::filesystem::exists(stage / "select") && GetTickCount64() < waitUntil)
                     host.dispatch(20);
                 require(std::filesystem::exists(stage / "select"), "no peer merge in flight");
-                host.test(edit, "Edit", true, L"NI1", L"你");
-                std::ofstream(stage / "committed").put('1');
+                const auto text = host.test(edit, "Edit", true, L"NI1", L"你");
+                std::ofstream(stage / "committed", std::ios::binary) << text;
             }
             const auto deadline = GetTickCount64() + 75000;
             while (!std::filesystem::exists(stage / "observed") && GetTickCount64() < deadline)

@@ -108,6 +108,7 @@ def exercise(profile, host, dll, driver, peer, output, type_with_profile):
                     with ThreadPoolExecutor(1) as pool:
                         task = pool.submit(type_with_profile, host, dll, 0, False, child_env)
                         requested = False
+                        previous = None
                         disk = profile / "learning.profile"
                         try:
                             deadline = time.monotonic() + (15 if select else 65)
@@ -126,22 +127,30 @@ def exercise(profile, host, dll, driver, peer, output, type_with_profile):
                                     (stage / "select").touch()
                                     control.write_text(healthy)
                                 committed = (not select and phase != "exchange") or (stage / "committed").exists()
-                                if phase == "exchange" and (not own or exported_hits(own[0], "ni", "你") != 1):
-                                    time.sleep(0.1)
-                                    continue
-                                if committed and len(own) == 1 and exported_hits(own[0]) == uploaded and (
-                                    frequency(disk, "weixin", "微信") if disk.exists() else 0
-                                ) == expected:
+                                own_file = own[0] if len(own) == 1 else None
+                                remote_hits = exported_hits(own_file) if own_file else None
+                                disk_hits = frequency(disk, "weixin", "微信") if disk.is_file() else None
+                                concurrent_saved = (phase != "exchange" or
+                                                    (own_file and exported_hits(own_file, "ni", "你") == 1))
+                                observed = (committed, disk_hits, remote_hits, bool(concurrent_saved))
+                                if observed != previous:
+                                    print(f"{phase}: committed={committed} disk={disk_hits} "
+                                          f"remote={remote_hits} interleave={bool(concurrent_saved)}", flush=True)
+                                    previous = observed
+                                if observed == (True, expected, uploaded, True):
                                     break
                                 time.sleep(0.1)
                             else:
                                 raise RuntimeError(f"{phase}: expected disk {expected} and remote {uploaded}")
                             output.mkdir(parents=True, exist_ok=True)
-                            if disk.exists():
-                                shutil.copy2(disk, output / (phase + ".profile"))
+                            shutil.copy2(disk, output / (phase + ".profile"))
                             shutil.copytree(remote, output / ("remote" if phase == "exchange" else phase))
-                            record = dict(host="windows-tsf", phase=phase, shared=expected, remote=uploaded,
+                            record = dict(host="windows-tsf", phase=phase, shared=disk_hits, remote=remote_hits,
                                           commit=subprocess.check_output(["git","rev-parse","HEAD"], text=True).strip())
+                            if select or phase == "exchange":
+                                record["control"] = "Edit"
+                                record["route"] = "SendInput"
+                                record["committed"] = (stage / "committed").read_text(encoding="utf-8")
                             (output / f"counts-windows-{phase}.json").write_text(json.dumps(record))
                             print(record, flush=True)
                         finally:
@@ -155,3 +164,7 @@ def exercise(profile, host, dll, driver, peer, output, type_with_profile):
         finally:
             server.terminate()
             server.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    raise SystemExit("Run scripts/test_windows_installed_host.py with --sync-peer on the installed runner")
