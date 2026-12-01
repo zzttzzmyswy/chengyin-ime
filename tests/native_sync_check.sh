@@ -28,7 +28,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 
-with_windows=0
+: "${with_windows:=0}"
+: "${required:=0}"
+: "${handoff:=0}"
+: "${platform:=}"
 for argument in "$@"; do
     case "$argument" in
         --windows) with_windows=1 ;;
@@ -62,14 +65,18 @@ esac
 
 # `--required` is the CI form: every stage must run and every assertion must hold, on both
 # platforms. A host that cannot host one of them is then a FAILURE, not a skip -- which is what
-# makes a green run mean something. Without it (a developer machine), a missing half is reported
-# and the transcript says the two-platform claim was not made.
-required=0
+# makes a green run mean something.
+#
 # `--handoff` is the CI arrangement the card allows: the two desktops run on DIFFERENT runners and
 # hand each other a synthetic snapshot, because one machine cannot host both. `--platform` says
 # which side this job owns; the envelopes travel as build artefacts.
-handoff=0
-platform=""
+#
+# These are defaulted with `:-` rather than assigned: the flags above set them, and an assignment
+# here would silently undo every one of those.
+: "${required:=0}"
+: "${handoff:=0}"
+: "${windows_skipped:=0}"
+: "${platform:=}"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/chengyin-native-sync.XXXXXX")
 server_pid=""
@@ -221,10 +228,14 @@ if [[ "$handoff" == 1 ]]; then
             # The whole installation directory, not just profile.bin: the sync metadata and the
             # device identity are what let the next stage fold a peer envelope into these exact
             # bytes. Copying only the profile would leave nothing to merge into.
+            install_dir="$work/fcitx/data/fcitx5/chengyin"
             mkdir -p "$work/publish"
-            cp -a "$work/data/fcitx5/chengyin/." "$work/publish/" 2>/dev/null || true
-            CHENGYIN_PROFILE="$work/data/fcitx5/chengyin/profile.bin" \
-                "$fcitx_driver" "$work/publish" fcitx snapshot
+            cp -a "$install_dir/." "$work/publish/" 2>/dev/null || true
+            # The snapshot stage reads `XDG_DATA_HOME/fcitx5/chengyin/profile.bin`, the engine's own
+            # location, so it is pointed at the copy by making the copy the data home.
+            mkdir -p "$work/publish-data/fcitx5"
+            cp -a "$work/publish" "$work/publish-data/fcitx5/chengyin"
+            XDG_DATA_HOME="$work/publish-data" "$fcitx_driver" "$work/publish" fcitx snapshot
             ;;
         windows)
             echo "== Windows: first meeting, one confirmation, then its own round"
