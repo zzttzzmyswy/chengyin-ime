@@ -7,8 +7,9 @@ PR #71 在一次性 Windows runner 的 NSIS 安装生命周期内验证学习。
 锁回归在修复前失败 1/81，修复后在 MinGW/Wine 的宿主测试通过 81/81。
 
 在 Linux 隔离总线与 Secret Service 上，Fcitx 通过按键两次选中“微信”，直接读取 Profile 与回环 HTTPS 导出均为 2。
-关闭服务后再选“吴”，该词磁盘计数从 1 到 2，同地址重连后欠传完成。Windows 的上屏和跨系统结果以该提交的
-`windows-tsf`、`native-cross-system` 日志及阶段产物为准。真实桌面与真实账户的兼容性留待实机验收。
+关闭服务后再选“吴”，该词磁盘计数从 1 到 2，同地址重连后欠传完成。[原生往返校验](https://github.com/zzttzzmyswy/chengyin-ime/actions/runs/46599940563/job/142483436307)
+已通过：Windows 学 1 次，Fcitx 学 2 次，交换后双方磁盘档案与各自远端导出均为 3。
+Arch 配方固定到同一产品提交 `527d0131`。真实桌面与真实账户的兼容性留待实机验收。
 
 ## 桌面同步：第三轮复验的两个缺陷（preview43 候选，MYS-3178）
 
