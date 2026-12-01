@@ -2,6 +2,9 @@ package org.chengyin.ime
 
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Intent
+import android.graphics.Rect
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.graphics.Bitmap
 import android.os.SystemClock
 import android.test.InstrumentationTestCase
@@ -32,10 +35,23 @@ class KeyboardTest : InstrumentationTestCase() {
         throw AssertionError("Timed out waiting for editor or keyboard node")
     }
 
+    private fun tap(node: AccessibilityNodeInfo) {
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        val down = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
+                bounds.exactCenterX(), bounds.exactCenterY(), 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            assertTrue(ui.injectInputEvent(event, true))
+            event.recycle()
+        }
+        instrumentation.waitForIdleSync()
+    }
+
     private fun press(label: String) {
         val key = awaitNode { it.className == "android.widget.Button" && it.text?.toString() == label }
-        assertTrue(key.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-        instrumentation.waitForIdleSync()
+        tap(key)
     }
 
     private fun editor(name: String, value: String) = awaitNode {
@@ -61,7 +77,7 @@ class KeyboardTest : InstrumentationTestCase() {
         val context = instrumentation.targetContext
         context.startActivity(Intent(context, EditorFixture::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         val first = editor("first", "")
-        first.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        tap(first)
         awaitNode { it.text?.toString() == "n" }
         // The first opening also loads the production r5 asset.
         composition("")
@@ -78,7 +94,7 @@ class KeyboardTest : InstrumentationTestCase() {
         press("取消")
         composition("")
         press("n")
-        assertTrue(editor("second", "").performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        tap(editor("second", ""))
         awaitNode { it.contentDescription == "second" && it.isFocused }
         "hao".forEach { press(it.toString()) }
         press("好")
