@@ -82,47 +82,6 @@ def make_certificate(work: Path) -> tuple[Path, Path, str]:
     return work / "server.pem", work / "server.key", hashlib.sha1(der).hexdigest()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, required=True, help="the CMake build tree")
-    parser.add_argument("--platforms-dir", type=Path, required=True,
-                        help="where chengyin_tsf.dll and windows_native_sync.exe are")
-    parser.add_argument("--peer-envelope", type=Path,
-                        help="the other platform's envelope to fold in after learning")
-    parser.add_argument("--artifacts", type=Path,
-                        help="where to publish this side's envelope and per-stage counts")
-    args = parser.parse_args()
-    if os.name != "nt":
-        parser.error("the Windows role needs Windows: use tests/native_sync_check.sh --windows")
-
-    print(f"workspace={Path.cwd()} build={args.build} platforms={args.platforms_dir}", flush=True)
-    if args.artifacts:
-        args.artifacts = args.artifacts.resolve()
-        print(f"artefacts will be written to {args.artifacts}", flush=True)
-    if args.peer_envelope:
-        args.peer_envelope = args.peer_envelope.resolve()
-        print(f"peer envelope: {args.peer_envelope} "
-              f"(exists={args.peer_envelope.is_file()})", flush=True)
-    driver = args.platforms_dir / "windows_native_sync.exe"
-    dll = args.platforms_dir / "chengyin_tsf.dll"
-    for required in (driver, dll):
-        if not required.is_file():
-            raise SystemExit(f"missing {required}; build the windows_native_sync target first")
-
-    # This check drives the REAL installed input method, so it writes into the product's own
-    # `%LOCALAPPDATA%\ChengyinIME`. That is only acceptable on a machine whose data this run may
-    # own: a disposable CI runner with synthetic fixtures and a throwaway credential. Anything else
-    # is refused rather than cleaned up afterwards.
-    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
-        raise SystemExit("the Windows TSF role needs a disposable GitHub-hosted runner: it drives "
-                         "the real input method and writes into the product's own data directory")
-    profile = Path(os.environ["LOCALAPPDATA"]) / "ChengyinIME"
-    # Whatever is here now belongs to somebody else. It is recorded first, left untouched, and only
-    # a directory this run created is removed at the end.
-    preexisting = profile.exists()
-    if preexisting:
-        print(f"note: {profile} already exists; this run will not modify or remove it", flush=True)
-
 # The TIP has to be the signed-in user's current input method, not merely registered: real keys go
 # through the system input path, so the language list is what decides whether the service sees them.
 # `scripts/test_windows_installed_host.py` -- the step in the same job that really commits 微信 --
@@ -174,6 +133,48 @@ def snapshot_language_list() -> str:
          "(Get-WinUserLanguageList) | ConvertTo-Json -Compress -Depth 5"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120)
     return result.stdout.decode(errors="replace").strip()
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build", type=Path, required=True, help="the CMake build tree")
+    parser.add_argument("--platforms-dir", type=Path, required=True,
+                        help="where chengyin_tsf.dll and windows_native_sync.exe are")
+    parser.add_argument("--peer-envelope", type=Path,
+                        help="the other platform's envelope to fold in after learning")
+    parser.add_argument("--artifacts", type=Path,
+                        help="where to publish this side's envelope and per-stage counts")
+    args = parser.parse_args()
+    if os.name != "nt":
+        parser.error("the Windows role needs Windows: use tests/native_sync_check.sh --windows")
+
+    print(f"workspace={Path.cwd()} build={args.build} platforms={args.platforms_dir}", flush=True)
+    if args.artifacts:
+        args.artifacts = args.artifacts.resolve()
+        print(f"artefacts will be written to {args.artifacts}", flush=True)
+    if args.peer_envelope:
+        args.peer_envelope = args.peer_envelope.resolve()
+        print(f"peer envelope: {args.peer_envelope} "
+              f"(exists={args.peer_envelope.is_file()})", flush=True)
+    driver = args.platforms_dir / "windows_native_sync.exe"
+    dll = args.platforms_dir / "chengyin_tsf.dll"
+    for required in (driver, dll):
+        if not required.is_file():
+            raise SystemExit(f"missing {required}; build the windows_native_sync target first")
+
+    # This check drives the REAL installed input method, so it writes into the product's own
+    # `%LOCALAPPDATA%\ChengyinIME`. That is only acceptable on a machine whose data this run may
+    # own: a disposable CI runner with synthetic fixtures and a throwaway credential. Anything else
+    # is refused rather than cleaned up afterwards.
+    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise SystemExit("the Windows TSF role needs a disposable GitHub-hosted runner: it drives "
+                         "the real input method and writes into the product's own data directory")
+    profile = Path(os.environ["LOCALAPPDATA"]) / "ChengyinIME"
+    # Whatever is here now belongs to somebody else. It is recorded first, left untouched, and only
+    # a directory this run created is removed at the end.
+    preexisting = profile.exists()
+    if preexisting:
+        print(f"note: {profile} already exists; this run will not modify or remove it", flush=True)
+
 
 
     original_languages = snapshot_language_list()
