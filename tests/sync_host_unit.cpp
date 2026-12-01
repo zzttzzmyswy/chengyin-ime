@@ -721,6 +721,58 @@ void testBackgroundCredentialSwitch() {
     CHECK(host.credentialState().result == CredentialStore::Result::Missing);
 }
 
+// Test both the transport and a settings-only inspection. The provider is the
+// last owner of its gate; the test observes its destruction after late return.
+void testDestroyDuringCredentialRead(bool settingsPage) {
+    struct Gate {
+        std::mutex mutex;
+        std::condition_variable wake;
+        bool entered = false, release = false, timedOut = false, destroyed = false;
+    };
+    struct Store final : CredentialStore {
+        explicit Store(std::shared_ptr<Gate> value) : gate(std::move(value)) {}
+        std::shared_ptr<Gate> gate;
+        ~Store() override {
+            std::lock_guard<std::mutex> lock(gate->mutex);
+            gate->destroyed = true;
+            gate->wake.notify_all();
+        }
+        Result load(const std::string &, std::string &secret, std::string &) override {
+            std::unique_lock<std::mutex> lock(gate->mutex);
+            gate->entered = true;
+            gate->wake.notify_all();
+            gate->timedOut = !gate->wake.wait_for(lock, std::chrono::seconds(3), [&] { return gate->release; });
+            secret = "fixture";
+            return Result::Stored;
+        }
+        bool store(const std::string &, const std::string &, std::string &) override { return false; }
+        bool erase(const std::string &, std::string &) override { return false; }
+    };
+    Sandbox box;
+    Settings scope;
+    scope.account = "fixture";
+    scope.serverUrl = "https://127.0.0.1:9";
+    scope.enabled = !settingsPage;
+    std::string error;
+    CHECK(saveSettings(box.path("sync.conf"), scope, error));
+    auto gate = std::make_shared<Gate>();
+    auto host = std::make_unique<Host>(box.profile(), std::make_shared<Store>(gate));
+    CHECK(host->load(error));
+    if (settingsPage) { host->inspectCredential(); } else { host->start(); }
+    {
+        std::unique_lock<std::mutex> lock(gate->mutex);
+        CHECK(gate->wake.wait_for(lock, std::chrono::seconds(3), [&] { return gate->entered; }));
+    }
+    host->stop();
+    host.reset();
+    std::unique_lock<std::mutex> lock(gate->mutex);
+    CHECK(!gate->timedOut && !gate->destroyed);
+    gate->release = true;
+    gate->wake.notify_all();
+    CHECK(gate->wake.wait_for(lock, std::chrono::seconds(3), [&] { return gate->destroyed; }));
+    CHECK(!fs::exists(box.profile() + ".sync.round"));
+}
+
 void testLockedStore() {
     Sandbox box;
     auto credentials = std::make_shared<FakeCredentials>();
@@ -1173,6 +1225,7 @@ void testRoundStateSurvivesProcesses() {
     ok.converged = true;
     ok.uploaded = true;
     ok.httpStatus = 207;
+    ok.summary = "fixture-summary-119";
     ok.peersListed = 1;
     ok.peersMerged = 1;
     ok.rowsMerged = 3;
@@ -1192,7 +1245,11 @@ void testRoundStateSurvivesProcesses() {
     const std::string text = readText(recordPath);
     CHECK(text.find("Device=") != std::string::npos);
     CHECK(text.find("Scope=") != std::string::npos);
-    CHECK(text.find("119") == std::string::npos);
+    // A random public device identifier can contain "119" in its hex digits.
+    // Check the actual user-supplied values rather than a substring of the ID.
+    CHECK(text.find(here.account) == std::string::npos);
+    CHECK(text.find(here.serverUrl) == std::string::npos);
+    CHECK(text.find(ok.summary) == std::string::npos);
 
     // The same record asked about ANOTHER relationship is "no round": that is the cross-scope leak
     // the first review found, where directory B reported directory A's success.
@@ -2078,6 +2135,8 @@ int main() {
     testCrossProcessSettingsAndRequest();
     testCredentialScopingByRelationship();
     testBackgroundCredentialSwitch();
+    testDestroyDuringCredentialRead(false);
+    testDestroyDuringCredentialRead(true);
     testLockedStore();
     testClearSemantics();
     testClearWithNoServer();

@@ -62,6 +62,7 @@ dbus-run-session -- bash -c '
     set -euo pipefail
     bash "$CHENGYIN_SYNC_WORK/inside.sh"
     "$CHENGYIN_SYNC_BINARY"
+    python3 tests/fcitx_cli_credentials.py "$(dirname "$CHENGYIN_SYNC_BINARY")/chengyin-sync"
 ' | tee "$work/log"
 status=${PIPESTATUS[0]}
 

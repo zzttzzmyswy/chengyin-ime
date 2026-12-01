@@ -7,6 +7,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <system_error>
 #include <vector>
 
@@ -81,6 +82,84 @@ bool moveFile(const fs::path &from, const fs::path &to, std::string &error) {
     return true;
 }
 
+webdav::Credentials readCredential(const std::shared_ptr<CredentialStore> &store,
+                                   const Settings &scope, CredentialStore::Result &outcome) {
+    webdav::Credentials credentials;
+    if (!store || scope.account.empty()) {
+        outcome = CredentialStore::Result::Missing;
+        return credentials;
+    }
+    std::string secret;
+    std::string detail;
+    CredentialStore::Result result = CredentialStore::Result::Failed;
+    try {
+        // Looked up by the whole relationship, so a password saved for another server or
+        // directory that happens to use this account name is not offered here.
+        result = store->load(credentialTarget(scope), secret, detail);
+    } catch (...) {
+        result = CredentialStore::Result::Failed;
+    }
+    if (result != CredentialStore::Result::Stored || secret.empty()) {
+        std::fill(secret.begin(), secret.end(), '\0');
+        outcome = result == CredentialStore::Result::Stored ? CredentialStore::Result::Missing : result;
+        return credentials;
+    }
+    // The Basic/Digest user is the account name the user typed; a separate login name is not
+    // part of this version's scope, so the two cannot disagree.
+    credentials.user = scope.account;
+    credentials.secret = secret;
+    std::fill(secret.begin(), secret.end(), '\0');
+    outcome = CredentialStore::Result::Stored;
+    return credentials;
+}
+
+// Keep code and provider alive until the platform call returns. On Windows the
+// pool releases its DLL reference after the callback has returned. On Linux the
+// module owns the futures and joins any outstanding calls at module teardown.
+#ifdef _WIN32
+struct CredentialWork {
+    std::function<void()> run;
+    HMODULE module = nullptr;
+};
+void CALLBACK runCredentialWork(PTP_CALLBACK_INSTANCE instance, void *context) {
+    std::unique_ptr<CredentialWork> work(static_cast<CredentialWork *>(context));
+    FreeLibraryWhenCallbackReturns(instance, work->module);
+    work->run();
+}
+#endif
+
+bool submitCredentialWork(std::function<void()> run) {
+#ifdef _WIN32
+    auto work = std::make_unique<CredentialWork>();
+    work->run = std::move(run);
+    static const wchar_t moduleAnchor = 0;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, &moduleAnchor, &work->module)) {
+        return false;
+    }
+    auto *context = work.release();
+    if (TrySubmitThreadpoolCallback(runCredentialWork, context, nullptr)) { return true; }
+    FreeLibrary(context->module);
+    delete context;
+    return false;
+#else
+    static std::mutex mutex;
+    static std::vector<std::future<void>> tasks;
+    std::lock_guard<std::mutex> lock(mutex);
+    tasks.erase(std::remove_if(tasks.begin(), tasks.end(), [](const std::future<void> &task) {
+        return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }), tasks.end());
+    try {
+        tasks.emplace_back(std::async(std::launch::async, [job = std::move(run)]() mutable {
+            auto callback = std::move(job);
+            callback();
+        }));
+    } catch (const std::system_error &) {
+        return false;
+    }
+    return true;
+#endif
+}
+
 } // namespace
 
 std::string CredentialState::headline() const {
@@ -96,9 +175,75 @@ std::string CredentialState::headline() const {
 
 // ---------------------------------------------------------------- Host
 
+struct Host::CredentialReader : std::enable_shared_from_this<CredentialReader> {
+    struct Lookup {
+        Settings scope;
+        webdav::Credentials value;
+        bool round = false;
+        bool done = false;
+        ~Lookup() { value.wipe(); }
+    };
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::shared_ptr<Lookup> current;
+    CredentialState state;
+    bool running = false;
+
+    void cancel() {
+        std::lock_guard<std::mutex> lock(mutex);
+        current.reset();
+        wake.notify_all();
+    }
+    void set(CredentialStore::Result result) {
+        std::lock_guard<std::mutex> lock(mutex);
+        current.reset();
+        state.result = result;
+        wake.notify_all();
+    }
+    std::shared_ptr<Lookup> enqueue(const Settings &scope, bool round,
+                                    const std::shared_ptr<CredentialStore> &store) {
+        std::lock_guard<std::mutex> lock(mutex);
+        // A page inspection may observe an active round's answer. It must
+        // never replace the lookup that the transport is waiting for.
+        if (!round && current && current->scope == scope) { return current; }
+        auto lookup = std::make_shared<Lookup>();
+        lookup->scope = scope;
+        lookup->round = round;
+        current = lookup;
+        wake.notify_all();
+        if (!running) {
+            running = submitCredentialWork([self = shared_from_this(), store] { self->run(store); });
+            if (!running) {
+                state.result = CredentialStore::Result::Failed;
+                lookup->done = true;
+            }
+        }
+        return lookup;
+    }
+    void run(const std::shared_ptr<CredentialStore> &store) {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (current && !current->done) {
+            auto lookup = current;
+            lock.unlock();
+            CredentialStore::Result outcome;
+            auto value = readCredential(store, lookup->scope, outcome);
+            lock.lock();
+            if (lookup == current) {
+                state.result = outcome;
+                if (lookup->round) { lookup->value = std::move(value); }
+                lookup->done = true;
+                if (!lookup->round) { current.reset(); }
+                wake.notify_all();
+            }
+            value.wipe();
+        }
+        running = false;
+    }
+};
+
 Host::Host(std::string profilePath, std::shared_ptr<CredentialStore> credentials,
            std::string caBundle)
-    : profilePath_(std::move(profilePath)), credentials_(std::move(credentials)),
+    : reader_(std::make_shared<CredentialReader>()), profilePath_(std::move(profilePath)), credentials_(std::move(credentials)),
       caBundle_(std::move(caBundle)),
       settingsPath_(settingsPathFor(profilePath_)), devicePath_(devicePathFor(profilePath_)),
       syncPath_(profilePath_ + ".sync") {
@@ -120,12 +265,6 @@ Host::Host(std::string profilePath, std::shared_ptr<CredentialStore> credentials
 
 Host::~Host() {
     stop();
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        closing_ = true;
-    }
-    credentialWake_.notify_all();
-    if (credentialReader_.joinable()) { credentialReader_.join(); }
 #ifdef _WIN32
     if (ownerHandle_ != nullptr) {
         CloseHandle(static_cast<HANDLE>(ownerHandle_));
@@ -231,7 +370,7 @@ bool Host::load(std::string &error) {
     // The active scope is established before the service is built, because the files the worker
     // will read are the ones the current scope owns: a settings file that was edited by hand while
     // the process was not running must still find the queue that belongs to it.
-    adoptScope();
+    if (owner_) { adoptScope(); }
     reconfigure();
     return true;
 }
@@ -302,80 +441,32 @@ void Host::reconfigure() {
 // Only one platform read runs at a time. Stopping the transport drops its lookup
 // immediately, even if the platform call is still waiting for an unlocked store.
 webdav::Credentials Host::workerCredential(const Settings &scope) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (!acceptLookup_) { return {}; }
-    if (!credentialReader_.joinable()) {
-        try {
-            credentialReader_ = std::thread(&Host::credentialLoop, this);
-        } catch (const std::system_error &) {
-            credentialState_.result = CredentialStore::Result::Failed;
-            return {};
-        }
+    std::shared_ptr<CredentialReader::Lookup> lookup;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!acceptLookup_) { return {}; }
+        lookup = reader_->enqueue(scope, true, credentials_);
     }
-    auto lookup = std::make_shared<Lookup>();
-    lookup->scope = scope;
-    lookup_ = lookup;
-    credentialWake_.notify_all();
-    credentialWake_.wait(lock, [&] { return lookup_ != lookup || lookup->done; });
-    if (lookup_ != lookup) { return {}; }
-    lookup_.reset();
+    std::unique_lock<std::mutex> lock(reader_->mutex);
+    reader_->wake.wait(lock, [&] { return reader_->current != lookup || lookup->done; });
+    if (reader_->current != lookup) { return {}; }
+    reader_->current.reset();
     return std::move(lookup->value);
 }
 
-void Host::credentialLoop() {
-    std::unique_lock<std::mutex> lock(mutex_);
-    for (;;) {
-        credentialWake_.wait(lock, [&] { return closing_ || (lookup_ && !lookup_->started); });
-        if (closing_) { return; }
-        auto lookup = lookup_;
-        lookup->started = true;
-        lock.unlock();
-        CredentialStore::Result outcome;
-        auto value = readCredential(lookup->scope, outcome);
-        lock.lock();
-        if (lookup_ == lookup) {
-            credentialState_.result = outcome;
-            lookup->value = std::move(value);
-            lookup->done = true;
-            credentialWake_.notify_all();
-        }
-        value.wipe();
-    }
+void Host::inspectCredential() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (settings_.configured()) { reader_->enqueue(settings_, false, credentials_); }
 }
 
-webdav::Credentials Host::readCredential(const Settings &scope, CredentialStore::Result &outcome) {
-    webdav::Credentials credentials;
-    if (!credentials_ || scope.account.empty()) {
-        outcome = CredentialStore::Result::Missing;
-        return credentials;
-    }
-    std::string secret;
-    std::string detail;
-    CredentialStore::Result result = CredentialStore::Result::Failed;
-    try {
-        // Looked up by the whole relationship, so a password saved for another server or
-        // directory that happens to use this account name is not offered here.
-        result = credentials_->load(credentialTarget(scope), secret, detail);
-    } catch (...) {
-        result = CredentialStore::Result::Failed;
-    }
-    if (result != CredentialStore::Result::Stored || secret.empty()) {
-        std::fill(secret.begin(), secret.end(), '\0');
-        outcome = result == CredentialStore::Result::Stored ? CredentialStore::Result::Missing : result;
-        return credentials;
-    }
-    // The Basic/Digest user is the account name the user typed; a separate login name is not
-    // part of this version's scope, so the two cannot disagree.
-    credentials.user = scope.account;
-    credentials.secret = secret;
-    std::fill(secret.begin(), secret.end(), '\0');
-    outcome = CredentialStore::Result::Stored;
-    return credentials;
+bool Host::credentialPending() const {
+    std::lock_guard<std::mutex> lock(reader_->mutex);
+    return reader_->current && !reader_->current->done;
 }
 
 Assessment Host::assessment() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return assess(settings_, credentialState_.ready());
+    return assess(settings_, credentialState().ready());
 }
 
 bool Host::lastStatus(webdav::Status &out) const {
@@ -397,15 +488,15 @@ bool Host::lastStatus(webdav::Status &out) const {
 }
 
 CredentialState Host::credentialState() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return credentialState_;
+    std::lock_guard<std::mutex> lock(reader_->mutex);
+    return reader_->state;
 }
 
 webdav::RoundSummary Host::roundSummary() {
     // The queue, the metadata and the parked copies are per relationship, and `adoptScope` is what
     // makes the active files the ones this configuration owns. Without it a reader that changed
     // directory would summarise whatever the previous scope left in the active path.
-    adoptScope();
+    if (owner_) { adoptScope(); }
     Settings current;
     std::array<uint8_t, kDeviceBytes> device;
     {
@@ -503,14 +594,15 @@ bool Host::refreshCredential() {
         scope = settings_;
         revision = credentialRevision_;
     }
-    webdav::Credentials credentials = readCredential(scope, outcome);
+    webdav::Credentials credentials = readCredential(credentials_, scope, outcome);
     const bool ready = credentials.usable();
     credentials.wipe();
     std::lock_guard<std::mutex> lock(mutex_);
     // The store's own classification is kept: a keyring that could not be read reports Locked and
     // an empty slot reports Missing, which are different things for the page to say.
     if (revision != credentialRevision_) { return false; }
-    credentialState_.result = ready ? CredentialStore::Result::Stored : outcome;
+    std::lock_guard<std::mutex> readerLock(reader_->mutex);
+    reader_->state.result = outcome;
     return ready;
 }
 
@@ -609,18 +701,18 @@ bool Host::applySettings(const Settings &next, std::string &error) {
         // The previous worker has to be joined before its files move: it may be mid-round
         // against the old directory, and its cadence thread must not outlive the settings that
         // started it. `stop()` is bounded by one in-flight request.
-        stop();
+        stopWorker(!next.enabled);
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         settings_ = next;
         if (scopeChanged || switchChanged) {
             ++credentialRevision_;
-            credentialState_ = {};
+            reader_->set(CredentialStore::Result::Missing);
         }
     }
     if (scopeChanged) {
-        if (next.configured()) { adoptScope(); }
+        if (next.configured() && (owner_ || takeOwnership())) { adoptScope(); }
         reconfigure();
     } else if (switchChanged) {
         std::shared_ptr<webdav::SyncService> service;
@@ -669,9 +761,7 @@ bool Host::storeCredential(const Settings &scope, std::string &secret, std::stri
         configured = credentialTarget(scope) == credentialTarget(settings_);
         if (configured) {
             ++credentialRevision_;
-            lookup_.reset();
-            credentialWake_.notify_all();
-            credentialState_.result = CredentialStore::Result::Stored;
+            reader_->set(CredentialStore::Result::Stored);
         }
     }
     if (configured && settings_.enabled) { start(); }
@@ -717,10 +807,8 @@ bool Host::forgetCredential(std::string &error) {
     }
     if (ok) {
         std::lock_guard<std::mutex> lock(mutex_);
-        lookup_.reset();
-        credentialWake_.notify_all();
         ++credentialRevision_;
-        credentialState_.result = CredentialStore::Result::Missing;
+        reader_->set(CredentialStore::Result::Missing);
     }
     return ok;
 }
@@ -776,8 +864,17 @@ void Host::start() {
                 // it is the one that has to honour it.
                 std::error_code code;
                 const std::string marker = profilePath_ + ".sync.request";
-                const bool requested = fs::exists(filePath(marker), code);
-                if (requested) { fs::remove(filePath(marker), code); }
+                bool requested = fs::exists(filePath(marker), code);
+                if (requested) {
+                    // A settings window may have saved a different account before clicking Now.
+                    // Leave its request for the configuration watcher to adopt that relationship.
+                    Settings saved;
+                    std::string error;
+                    const bool loaded = loadSettings(settingsPath_, saved, error);
+                    std::lock_guard<std::mutex> inner(mutex_);
+                    requested = loaded && saved == settings_ && saved.enabled;
+                    if (requested) { fs::remove(filePath(marker), code); }
+                }
                 const bool due = std::chrono::steady_clock::now() >= nextCadence;
                 if (due) { nextCadence = std::chrono::steady_clock::now() + std::chrono::seconds(kCadenceSeconds); }
                 std::shared_ptr<webdav::SyncService> service;
@@ -800,7 +897,9 @@ void Host::start() {
     }
 }
 
-void Host::stop() {
+void Host::stop() { stopWorker(true); }
+
+void Host::stopWorker(bool release) {
     {
         std::lock_guard<std::mutex> lock(cadenceMutex_);
         cadenceStop_ = true;
@@ -813,8 +912,7 @@ void Host::stop() {
         service = service_;
         if (service) { service->setEnabled(false); }
         acceptLookup_ = false;
-        lookup_.reset();
-        credentialWake_.notify_all();
+        reader_->cancel();
     }
     if (service) {
         service->stop();
@@ -823,7 +921,7 @@ void Host::stop() {
     // The exclusion goes with the worker. Releasing it here -- rather than only when the process
     // ends -- is what lets another application that is already running take over: a host whose
     // window closes must not leave the whole session un-synced.
-    releaseOwnership();
+    if (release) { releaseOwnership(); }
 }
 
 void Host::notifyLearningSaved() {

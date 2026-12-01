@@ -157,8 +157,25 @@ def exercise(profile, host, dll, driver, peer, output, type_with_profile):
                         finally:
                             (stage / "observed").touch()
                         task.result()
+                # A separate phase keeps settings-window focus out of SendInput stages.
+                from helpers.settings_button import exercise_button, wait_for
+                setup("configure")
+                stage = work / "settings-button"
+                stage.mkdir()
+                child_env = {**env, "CHENGYIN_INSTALLED_SYNC": "1", "CHENGYIN_SYNC_STAGE": str(stage)}
+                with ThreadPoolExecutor(1) as pool:
+                    active = pool.submit(type_with_profile, host, dll, 0, False, child_env)
+                    try:
+                        wait_for(lambda: (stage / "ready").exists(), "installed TSF did not activate", 40)
+                        exercise_button(dll.with_name("chengyin_settings.exe"), profile,
+                                        env["CHENGYIN_CROSS_SERVER"], env["CHENGYIN_CROSS_USER"])
+                    finally:
+                        (stage / "observed").touch()
+                    active.result()
             finally:
                 try:
+                    # Restore the scope whose fixture credential must be deleted.
+                    setup("configure")
                     setup("forget")
                 finally:
                     run("certutil", "-delstore", "Root", thumb)

@@ -30,7 +30,7 @@ namespace {
 constexpr UINT kImported = WM_APP + 31;
 constexpr UINT kUpdateReady = WM_APP + 32, kUpdateDownloaded = WM_APP + 33;
 constexpr UINT kDictionaryUpdated = WM_APP + 56;
-constexpr UINT kSyncCredentialRead = WM_APP + 58;
+constexpr UINT_PTR kSyncCredentialTimer = 2;
 constexpr UINT kDictionaryInspected = WM_APP + 57;
 constexpr UINT_PTR kInspectDictionaryTimer = 1;
 constexpr int kSave = 100, kDefaults = 101;
@@ -63,7 +63,6 @@ class Settings {
             updateWorker_.join();
         if (statusWorker_.joinable())
             statusWorker_.join();
-        if (credentialWorker_.joinable()) credentialWorker_.join();
         releaseFonts();
         if (surface_)
             DeleteObject(surface_);
@@ -133,8 +132,6 @@ class Settings {
     // election; this page only edits a draft and hands it over on Apply. It is created on first
     // use, so opening the settings window never touches the network or the credential store.
     std::unique_ptr<sync::Host> syncHost_;
-    std::thread credentialWorker_;
-    sync::Settings credentialScope_{};
     HWND credentialLabel_ = nullptr, assessmentLabel_ = nullptr;
     void inspectSyncCredential();
     void showSyncCredential();
@@ -342,22 +339,11 @@ void Settings::ensureSyncHost() {
 
 // A settings-only process can inspect the store without owning the sync worker.
 void Settings::inspectSyncCredential() {
-    if (!syncHost_->settings().configured()) {
+    syncHost_->inspectCredential();
+    if (syncHost_->credentialPending()) {
+        SetTimer(window_, kSyncCredentialTimer, 100, nullptr);
+    } else {
         showSyncCredential();
-        return;
-    }
-    if (credentialWorker_.joinable()) return;
-    auto *host = syncHost_.get();
-    const HWND window = window_;
-    credentialScope_ = host->settings();
-    try {
-        credentialWorker_ = std::thread([host, window] {
-            host->refreshCredential();
-            PostMessageW(window, kSyncCredentialRead, 0, 0);
-        });
-    } catch (const std::system_error &) {
-        SetWindowTextW(credentialLabel_, L"无法启动凭据检查。");
-        SetWindowTextW(assessmentLabel_, L"请重新打开同步页。");
     }
 }
 
@@ -419,7 +405,7 @@ void Settings::buildSyncPage(int &y, const PageHelpers &page) {
     page.begin(L"多设备同步（WebDAV）");
     page.paragraph(L"开启后，本机学习记录会与其他设备通过你的 WebDAV 服务双向合并：各设备的确认计数相加，"
               L"清除操作同步生效，断网期间照常在本机学习，恢复后自动续传。默认关闭，关闭时学习只保存在本机。");
-    page.checkbox(901, L"通过 WebDAV 在多设备之间同步学习记录", host->settings().enabled);
+    page.checkbox(901, L"通过 WebDAV 在多设备之间同步学习记录", syncDraft_.enabled);
     page.paragraph(L"密码保存在 Windows 凭据管理器，不写入配置文件、日志或命令行；服务地址只接受 HTTPS。");
     page.label(L"服务根：", 20, y, 100, 24);
     control(L"EDIT", syncServer_.c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 902, 130, y, paneWidth_ - 158, 28);
@@ -503,10 +489,12 @@ bool Settings::applySyncSettings() {
     next.directory = narrowUtf8(syncDirectory_);
     next.account = narrowUtf8(syncAccount_);
     std::string error;
+    const bool changed = !(next == syncHost_->settings());
     if (!syncHost_->applySettings(next, error)) {
         setSyncMessage(L"无法保存同步设置：" + widenUtf8(error), true);
         return false;
     }
+    if (changed) notifyConfiguration();
     syncDraft_ = next;
     setSyncMessage(L"同步设置已保存。");
     return true;
@@ -583,9 +571,12 @@ void Settings::syncNow() {
     // configuration is reported and no round is asked for: syncing with the previous settings after
     // the user just changed the address would be the wrong thing to do silently.
     if (!applySyncSettings()) { return; }
-    syncHost_->request();
-    setSyncMessage(syncHost_->owner() ? L"已请求同步；进度见下方状态。"
-                                      : L"另一个应用正在作为同步主进程运行；本机学习已保存，稍后自动同步。");
+    if (!syncHost_->settings().enabled || !syncHost_->settings().configured()) {
+        setSyncMessage(L"请先配置账户并开启同步。", true);
+        return;
+    }
+    syncHost_->requestSyncNow();
+    setSyncMessage(L"已请求同步；进度见下方状态。");
 }
 
 void Settings::buildPage() {
@@ -1240,6 +1231,7 @@ void Settings::command(int id, int event) {
     // The sync page's checkbox is a draft field like the rest; its edits do not take effect until
     // Apply, so a half-typed server address is never handed to a running worker.
     if (event == BN_CLICKED && id == 901) {
+        readSyncFields();
         syncDraft_.enabled = SendMessageW(GetDlgItem(pane_, id), BM_GETCHECK, 0, 0) == BST_CHECKED;
         dirty_ = true;
         buildPage();
@@ -1693,12 +1685,10 @@ LRESULT Settings::message(HWND hwnd, UINT message, WPARAM w, LPARAM l, bool pane
         return 0;
     case WM_TIMER:
         if (!pane && w == kInspectDictionaryTimer) inspectDictionary();
-        return 0;
-    case kSyncCredentialRead:
-        if (credentialWorker_.joinable()) credentialWorker_.join();
-        if (!closing_ && page_ == 8) {
-            if (credentialScope_ == syncHost_->settings()) showSyncCredential();
-            else inspectSyncCredential();
+        if (!pane && w == kSyncCredentialTimer &&
+            (page_ != 8 || !syncHost_ || !syncHost_->credentialPending())) {
+            KillTimer(hwnd, kSyncCredentialTimer);
+            if (page_ == 8 && syncHost_ && !closing_) showSyncCredential();
         }
         return 0;
     case kDictionaryInspected: {

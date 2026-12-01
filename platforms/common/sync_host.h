@@ -165,6 +165,9 @@ class Host {
     bool hasCredential(const Settings &scope);
     // Reads the configured account's secret once and remembers only whether it was usable.
     bool refreshCredential();
+    // Non-blocking explicit inspection, including in a settings-only process.
+    void inspectCredential();
+    bool credentialPending() const;
 
     // Starts the worker when this process holds the exclusion, sync is on and an account is
     // configured. Safe to call repeatedly; a client process simply never starts one.
@@ -229,23 +232,11 @@ class Host {
     std::string roundRecordPath() const { return profilePath_ + ".sync.round"; }
     // Reads the persisted queue under the active scope's identity, for `syncState`.
     webdav::RoundSummary roundSummary();
-    // Reads one secret for the configured relationship. Never retained. `outcome` receives the
-    // store's own classification, so "nothing saved" and "the keyring is locked" stay distinct.
-    webdav::Credentials readCredential(const Settings &scope, CredentialStore::Result &outcome);
+    struct CredentialReader;
+    std::shared_ptr<CredentialReader> reader_;
     webdav::Credentials workerCredential(const Settings &scope);
-    void credentialLoop();
-    struct Lookup {
-        Settings scope;
-        webdav::Credentials value;
-        bool started = false;
-        bool done = false;
-        ~Lookup() { value.wipe(); }
-    };
-    std::shared_ptr<Lookup> lookup_;
-    std::condition_variable credentialWake_;
-    std::thread credentialReader_;
     bool acceptLookup_ = false;
-    bool closing_ = false;
+    void stopWorker(bool release);
     bool takeOwnership();
     void releaseOwnership();
 
@@ -266,9 +257,8 @@ class Host {
     std::shared_ptr<webdav::SyncService> service_;
     bool owner_ = false;
     std::atomic<bool> started_{false};
-    // Guards `settings_`, `credentialState_` and `activeScope_`.
+    // Guards settings, the active scope and permission to enqueue a transport lookup.
     mutable std::mutex mutex_;
-    CredentialState credentialState_;
     uint64_t credentialRevision_ = 0;
     // Park and restore run under their own lock so two settings saves cannot interleave them.
     std::mutex scopeMutex_;
