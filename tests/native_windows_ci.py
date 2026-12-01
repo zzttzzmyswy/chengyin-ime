@@ -29,6 +29,12 @@ import sys
 import tempfile
 import time
 
+# The check's own output contains the Chinese words it counts, and a Windows runner's default
+# console encoding is cp1252, which cannot represent them. Forcing UTF-8 on this process's streams
+# is what keeps a successful run from failing on its own report.
+for _stream in (sys.stdout, sys.stderr):
+    _stream.reconfigure(encoding="utf-8", errors="replace")
+
 # The fixture account. It exists only for this run and its credential is removed at the end.
 ACCOUNT = "nativesync-ci"
 SECRET = "nativesync ci fixture secret"
