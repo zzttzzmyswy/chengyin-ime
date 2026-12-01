@@ -181,11 +181,13 @@ std::filesystem::path isolatedHome() {
 // require the input method to be installed system-wide, and it must never disturb an installed
 // one.
 HMODULE bindService(const std::filesystem::path &dll, DWORD &cookie) {
-    HMODULE module = LoadLibraryExW(dll.c_str(), nullptr,
+    // Not named `module`: `chengyin::module` is the loaded-module handle the rest of the platform
+    // keeps in `common.h`, and a local of that name shadows it (MSVC C4459, fatal under /WX).
+    HMODULE loaded = LoadLibraryExW(dll.c_str(), nullptr,
                                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    require(module != nullptr, "load chengyin_tsf.dll");
+    require(loaded != nullptr, "load chengyin_tsf.dll");
     using GetClass = HRESULT(WINAPI *)(REFCLSID, REFIID, void **);
-    auto getClass = procedureAddress<GetClass>(module, "DllGetClassObject");
+    auto getClass = procedureAddress<GetClass>(loaded, "DllGetClassObject");
     require(getClass != nullptr, "the DLL exports DllGetClassObject");
     Ptr<IClassFactory> factory;
     require(SUCCEEDED(getClass(kService, IID_IClassFactory, reinterpret_cast<void **>(factory.put()))),
@@ -287,7 +289,7 @@ int wmain(int argc, wchar_t **argv) try {
 
     require(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "COM apartment");
     DWORD cookie = 0;
-    HMODULE module = bindService(dll, cookie);
+    HMODULE loaded = bindService(dll, cookie);
 
     int status = 1;
     {
@@ -452,7 +454,7 @@ int wmain(int argc, wchar_t **argv) try {
     CoUninitialize();
     // The module stays loaded until the process ends: the service still holds its own references
     // and unloading under them is worse than letting process teardown free it.
-    (void)module;
+    (void)loaded;
     return status;
 } catch (const std::exception &e) {
     std::fprintf(stderr, "Windows native sync FAIL: %s\n", e.what());
