@@ -127,14 +127,21 @@ jobs:
           fcitx5 fcitx5-modules-dev libfcitx5core-dev libglib2.0-dev libcurl4-openssl-dev
           libsecret-1-dev gnome-keyring dbus dbus-x11
           extra-cmake-modules cmake ninja-build
-          mingw-w64 wine64 xvfb openssl
+          g++-mingw-w64-x86-64-posix mingw-w64-tools wine64 xvfb openssl
       - name: Build the Rust core for both hosts
         run: |
           cargo build --release -p chengyin-ffi --locked
           RUSTFLAGS='-C target-feature=+crt-static' \
             cargo build --release -p chengyin-ffi --target x86_64-pc-windows-gnu --locked
       - name: Build the real TSF DLL and the Windows driver with MinGW
+        # The POSIX-thread flavour is what the Rust windows-gnu standard library is built for; the
+        # Debian default (win32 threads) cannot link it. `update-alternatives` is how the
+        # distribution selects it.
         run: |
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ \
+            /usr/bin/x86_64-w64-mingw32-g++-posix
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc \
+            /usr/bin/x86_64-w64-mingw32-gcc-posix
           cmake -S platforms/windows -B build/windows-mingw -G Ninja \
             -DCMAKE_SYSTEM_NAME=Windows \
             -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ \

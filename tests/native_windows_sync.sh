@@ -72,7 +72,7 @@ if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* || "$(uname -s)" == CYGW
     exit "$((failures == 0 ? 0 : 1))"
 fi
 
-for tool in wine wineboot x86_64-w64-mingw32-g++ xvfb-run openssl; do
+for tool in wine wineboot Xvfb x86_64-w64-mingw32-g++ openssl; do
     command -v "$tool" >/dev/null 2>&1 || {
         echo "SKIP: $tool is required for the Windows role on Linux" >&2
         exit 77
@@ -94,6 +94,27 @@ export WINEPREFIX="$work/wine-prefix"
 export WINEDEBUG=-all
 export WINEDLLOVERRIDES="mscoree,mshtml="
 mkdir -p "$WINEPREFIX"
+
+# One X server for the whole role, started before the prefix and stopped with it. `xvfb-run` per
+# command would give each step its own display while `wineserver` keeps running against the first
+# one, and the second step's window creation then fails.
+display_number=90
+while [[ -e "/tmp/.X11-unix/X$display_number" ]]; do display_number=$((display_number + 1)); done
+export DISPLAY=":$display_number"
+Xvfb "$DISPLAY" -screen 0 1024x768x24 >"$work/xvfb.log" 2>&1 &
+xvfb_pid=$!
+stop_xvfb() {
+    if [[ -n "${xvfb_pid:-}" ]] && kill -0 "$xvfb_pid" 2>/dev/null; then
+        kill "$xvfb_pid" 2>/dev/null || true
+        wait "$xvfb_pid" 2>/dev/null || true
+    fi
+}
+trap stop_xvfb EXIT
+for _ in $(seq 1 100); do
+    [[ -e "/tmp/.X11-unix/X$display_number" ]] && break
+    sleep 0.05
+done
+
 # A fresh prefix per run: no installed input method, no user profile, no credential of anyone's,
 # and a root store this script is free to modify.
 wineboot -i >/dev/null 2>&1 || true
@@ -129,12 +150,10 @@ if ! wine regsvr32 /s "$dll_windows" >/dev/null 2>&1; then
 fi
 
 mkdir -p "$work/windows-home" "$work/windows"
-# `xvfb-run` gives Wine the display a windowed TSF host needs; the run is otherwise headless, so
-# nothing appears on anyone's desktop.
 for step in "${steps[@]}"; do
     echo "--- windows $step"
     CHENGYIN_NATIVE_HOME="$home_windows" CHENGYIN_TSF_DLL="$dll_windows" \
-        xvfb-run -a wine "$driver_windows" "$work_windows" windows "$step" \
+        wine "$driver_windows" "$work_windows" windows "$step" \
         || failures=$((failures + 1))
 done
 exit "$((failures == 0 ? 0 : 1))"
