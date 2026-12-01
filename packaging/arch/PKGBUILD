@@ -14,7 +14,7 @@
 # Before publishing stable, require vercmp(stable, highest published preview) > 0
 # (e.g. a higher base version, or a retained epoch on the same base).
 pkgname=fcitx5-chengyin
-pkgver=0.1.0.preview44
+pkgver=0.1.0.preview45
 pkgrel=1
 pkgdesc="Chengyin IME (preview) - Fcitx 5 full-pinyin input method with a bundled lexicon"
 arch=('x86_64')
@@ -33,7 +33,7 @@ optdepends=('systemd: daily user timer for opt-in dictionary subscriptions')
 makedepends=('cargo' 'cmake' 'pkgconf')
 checkdepends=('dbus' 'curl' 'openssl' 'gnome-keyring')
 options=('!debug')
-# Pin the preview44 candidate even before its release tag exists, at the
+# Pin the preview45 candidate even before its release tag exists, at the
 # commit that carries this cycle's final implementation.
 # README.arch is part of this outer recipe and is shipped with the PKGBUILD.
 _commit=22287092bb0382fcc0a1e169c078157b1ddb0e1e

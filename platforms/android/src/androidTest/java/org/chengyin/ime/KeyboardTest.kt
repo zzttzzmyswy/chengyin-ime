@@ -34,7 +34,7 @@ class KeyboardTest : InstrumentationTestCase() {
             }
             SystemClock.sleep(80)
         }
-        screenshot("timeout")
+        // A timeout can occur while a sensitive editor has focus.
         throw AssertionError("Timed out waiting for editor or keyboard node")
     }
 
@@ -88,6 +88,79 @@ class KeyboardTest : InstrumentationTestCase() {
         // The first opening also loads the production r5 asset.
         composition("")
         return activity
+    }
+
+    fun testPageSelectionAndMixedInput() {
+        openEditor()
+        fun ni() { press("n"); press("i") }
+        fun row() = awaitNode { it.contentDescription?.toString()?.startsWith("候选 1，") == true }
+        ni()
+        val first = row().text.toString()
+        val previous = awaitNode { it.text == "上一页" }
+        assertFalse(previous.isEnabled)
+        press("下一页")
+        val second = row().text.toString()
+        assertEquals("你", first)
+        assertEquals("妳", second)
+        screenshot("page2")
+        File(instrumentation.targetContext.filesDir, "example.txt").writeText(
+            "ni 首页首选=$first 第二页首选=$second 混输预期=${second}x ！\n")
+        press("上一页")
+        assertEquals(first, row().text.toString())
+        press("下一页")
+        tap(row())
+        editor("first", second)
+        composition("")
+        ni()
+        assertEquals(first, row().text.toString())
+        "hao".forEach { press(it.toString()) }
+        repeat(13) { press("下一页") }
+        awaitNode { it.text == "第 14 页" }
+        assertFalse(awaitNode { it.text == "下一页" }.isEnabled)
+        press("英文")
+        composition("")
+        press("x")
+        press("空格")
+        screenshot("english")
+        press("符号")
+        press("！")
+        val body = editor("first", second + "x ！")
+        assertEquals(body.text.length, body.textSelectionEnd)
+        screenshot("mixed")
+        press("中文")
+        press("n")
+        tap(editor("second", ""))
+        composition("")
+        editor("first", second + "x ！")
+    }
+
+    fun testExternalEditorActionsAndDirectFields() {
+        openEditor()
+        val context = instrumentation.context
+        context.startActivity(Intent().setClassName(context.packageName, "org.chengyin.ime.ExternalEditor")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        awaitNode { it.contentDescription == "external first" && it.isFocused && it.textSelectionStart == 1 }
+        press("删除")
+        val edited = editor("external first", "甲丁")
+        assertEquals(1, edited.textSelectionEnd)
+        press("下一项")
+        awaitNode { it.contentDescription == "external second" && it.isFocused }
+        press("英文")
+        press("a")
+        press("完成")
+        awaitNode { it.text == "action 6" }
+        editor("external second", "a")
+        screenshot("external")
+        tap(awaitNode { it.contentDescription == "password" })
+        press("x")
+        composition("")
+        awaitNode { it.isPassword && it.textSelectionEnd == 1 }
+        press("删除")
+        awaitNode { it.text == "password length 0" }
+        tap(awaitNode { it.contentDescription == "number" })
+        press("7")
+        editor("number", "7")
+        composition("")
     }
 
     fun testDeleteEditorSelectionAndCodePoint() {
