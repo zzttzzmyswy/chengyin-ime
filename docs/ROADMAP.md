@@ -2,7 +2,7 @@
 
 ## 目标与已确定方向
 
-多设备学习同步先接入桌面，再复用于 Android。preview41 发布共享合并接口，preview42 候选加入桌面传输与两端设置入口：Windows 用 Credential Manager、Fcitx 5 用 Secret Service，共享宿主层负责设置、设备身份、会话内单 worker、账户作用域与「清除学习记录」的两种范围。下一步是两端互通验收（含真实桌面与实机），通过后推进 Android 输入法。[学习档案交换格式](PROFILE_SYNC.md) · [宿主导入契约](PROFILE_SYNC_TRANSPORT.md)
+preview41 发布学习档案合并接口，preview42 加入桌面 WebDAV 传输。preview43 候选接入 Windows TSF 和 Fcitx 5 的设置与系统凭据库，按服务、目录和账户隔离待上传的学习与清除操作。隔离环境已验证两端学习合并、断网续传、清除与重学。桌面候选发布后推进 Android 输入法。Windows 11 与 X11/Wayland 真实桌面的兼容性仍待实机确认。[学习档案交换格式](PROFILE_SYNC.md) · [宿主导入契约](PROFILE_SYNC_TRANSPORT.md)
 
 用户已确定：全拼优先、随后双拼。最初优先 Linux 桌面；2026-10-03 因用户当前方便使用 Windows，调整为优先交付 Windows 桌面试用版。所有阶段都保持 Windows、Linux X11、Linux Wayland、Android 共享解码核心的边界。
 
