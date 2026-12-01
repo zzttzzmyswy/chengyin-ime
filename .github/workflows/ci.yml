@@ -214,17 +214,6 @@ jobs:
         run: python tests/webdav_winhttp_tls.py build/windows-msvc/Release/windows_webdav_sync_test.exe
       - name: Windows sync host and Credential Manager round trips
         run: build/windows-msvc/Release/windows_sync_test.exe
-      - name: Native cross-system sync through this platform's own TSF service
-        # MYS-3179: the real chengyin_tsf.dll commits a candidate through TSF, its learning writer
-        # persists it, and its sync host exchanges it with the Fcitx role over the isolated server
-        # -- the actual Windows half of the round trip. The Fcitx role below runs against the same
-        # server in the `fcitx5` job's form; here only this platform's side is driven, and the
-        # card's 1 + 2 = 3 is asserted by the Linux job that has both halves.
-        if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
-        run: >-
-          python tests/native_windows_ci.py
-          --build build/windows-msvc
-          --platforms-dir build/windows-msvc/Release
       - name: Install, upgrade, rollback and uninstall in this isolated runner
         if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
         shell: powershell
@@ -244,6 +233,19 @@ jobs:
           $packageName = python scripts/version.py --print package-name --toolchain msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/test_windows_installed_host.py --package "build/packages/$packageName" --build-dir build/windows-msvc --check-compounds
+      - name: Native cross-system sync through this platform's own TSF service
+        # MYS-3179: the real chengyin_tsf.dll takes a confirmation and its sync host exchanges it
+        # with an isolated server -- the Windows half of the round trip. It runs AFTER the
+        # installer-lifecycle steps, not before: those require a runner with no product and no
+        # personal-data directory, and this check necessarily creates both (the service writes to
+        # its own `%LOCALAPPDATA%\ChengyinIME` and the TIP has to be registered for its profile to
+        # activate). Each step still reports the half it observed; the card's 1 + 2 = 3 is
+        # asserted by the `native-cross-system` job, which has both hosts.
+        if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
+        run: >-
+          python tests/native_windows_ci.py
+          --build build/windows-msvc
+          --platforms-dir build/windows-msvc/Release
       - uses: actions/upload-artifact@v4
         with:
           name: chengyin-windows-x64-msvc-preview

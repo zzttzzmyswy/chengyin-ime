@@ -151,8 +151,12 @@ def main() -> None:
         finally:
             server.terminate()
             server.wait(timeout=10)
-    print("Windows native sync: the TSF service confirmed a candidate, its writer persisted it, "
-          "and its sync host completed a round against the isolated server")
+    # State only what the transcript above shows: the real DLL drove its own learning transaction
+    # and its own sync host reached the isolated server. Whether a key reached the service is
+    # reported per step, and the two-platform convergence belongs to the `native-cross-system`
+    # job, so neither is claimed here.
+    print("Windows native sync: the real TSF DLL persisted a confirmation through its own learning "
+          "transaction and its sync host completed a round against the isolated server")
 
 
 if __name__ == "__main__":
