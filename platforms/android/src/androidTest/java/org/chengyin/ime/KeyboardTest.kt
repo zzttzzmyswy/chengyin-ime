@@ -134,12 +134,63 @@ class KeyboardTest : InstrumentationTestCase() {
         editor("first", second + "x ！")
     }
 
-    fun testExternalEditorActionsAndDirectFields() {
+    private fun openExternalEditor() {
         openEditor()
         val context = instrumentation.context
         context.startActivity(Intent().setClassName(context.packageName, "org.chengyin.ime.ExternalEditor")
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         awaitNode { it.contentDescription == "external first" && it.isFocused && it.textSelectionStart == 1 }
+    }
+
+    fun testComposingEnterAndHostActions() {
+        openExternalEditor()
+        press("n")
+        press("i")
+        composition("ni")
+        screenshot("composing-action")
+        press("上屏拼音")
+        val committed = editor("external first", "甲ni丁")
+        assertTrue(committed.isFocused)
+        assertEquals(3, committed.textSelectionEnd)
+        awaitNode { it.text == "next 0" }
+        composition("")
+        screenshot("idle-action")
+        press("下一项")
+        awaitNode { it.text == "next 1" }
+        assertTrue(editor("external second", "").isFocused)
+        editor("external first", "甲ni丁")
+        press("完成")
+        awaitNode { it.text == "action 6" }
+        tap(editor("multiline", ""))
+        press("回车")
+        assertEquals(1, editor("multiline", "\n").textSelectionEnd)
+    }
+
+    fun testEnglishCaseAndAsciiPunctuation() {
+        openEditor()
+        press("英文")
+        press("Shift")
+        screenshot("uppercase")
+        press("H")
+        press("i")
+        press(".")
+        assertEquals(3, editor("first", "Hi.").textSelectionEnd)
+        tap(editor("second", ""))
+        press("英文")
+        press("a")
+        press("符号")
+        press("@")
+        press("英文")
+        press("b")
+        press(".")
+        press("c")
+        assertEquals(5, editor("second", "a@b.c").textSelectionEnd)
+        editor("first", "Hi.")
+        screenshot("ascii")
+    }
+
+    fun testExternalEditorActionsAndDirectFields() {
+        openExternalEditor()
         press("删除")
         val edited = editor("external first", "甲丁")
         assertEquals(1, edited.textSelectionEnd)

@@ -19,6 +19,9 @@ public class ExternalEditor extends Activity {
         EditText second = field(layout, "external second", InputType.TYPE_CLASS_TEXT);
         EditText password = field(layout, "password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         field(layout, "number", InputType.TYPE_CLASS_NUMBER);
+        EditText multiline = field(layout, "multiline", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        multiline.setSingleLine(false);
+        multiline.setImeOptions(EditorInfo.IME_ACTION_NONE);
         first.setText("甲乙丙丁");
         first.requestFocus();
         first.setSelection(1, 3);
@@ -27,6 +30,14 @@ public class ExternalEditor extends Activity {
         second.setImeOptions(EditorInfo.IME_ACTION_DONE);
         TextView status = new TextView(this);
         layout.addView(status);
+        int[] nextActions = {0};
+        status.setText("next 0");
+        first.setOnEditorActionListener((v, action, event) -> {
+            if (action == EditorInfo.IME_ACTION_NEXT) {
+                status.setText("next " + ++nextActions[0]);
+            }
+            return false;
+        });
         password.addTextChangedListener(new android.text.TextWatcher() {
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             public void onTextChanged(CharSequence s, int start, int before, int count) {

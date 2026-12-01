@@ -22,6 +22,8 @@ class ChengyinIme : InputMethodService() {
 
     private enum class Mode { CHINESE, ENGLISH, SYMBOLS }
     private var mode = Mode.CHINESE
+    private var shifted = false
+    private lateinit var enter: Button
     private var numeric = false
     private lateinit var keys: LinearLayout
     private lateinit var pages: LinearLayout
@@ -52,6 +54,7 @@ class ChengyinIme : InputMethodService() {
         composingAllowed = allowsComposition(attribute.inputType)
         numeric = attribute.inputType and InputType.TYPE_MASK_CLASS in setOf(
             InputType.TYPE_CLASS_NUMBER, InputType.TYPE_CLASS_PHONE, InputType.TYPE_CLASS_DATETIME)
+        shifted = false
         mode = when {
             numeric -> Mode.SYMBOLS
             composingAllowed -> Mode.CHINESE
@@ -114,6 +117,7 @@ class ChengyinIme : InputMethodService() {
     private fun switchMode(target: Mode) {
         // Preedit lives in the keyboard. Discard it without touching the editor selection.
         closeSession()
+        shifted = false
         mode = target
         startSession()
         buildKeys()
@@ -124,12 +128,27 @@ class ChengyinIme : InputMethodService() {
         keys.removeAllViews()
         val rows = when {
             numeric -> listOf("123", "456", "789", "+0.-")
-            mode == Mode.SYMBOLS -> listOf("1234567890", "，。！？、：；", "@#%&()-")
+            mode == Mode.SYMBOLS -> listOf("1234567890", "，。！？、：；", "@#%&()-", ".,!?:;")
             else -> listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
         }
         for (letters in rows) {
             val row = LinearLayout(this)
-            letters.forEach { letter -> button(row, letter.toString()) { type(letter.code) } }
+            val englishBottomRow = mode == Mode.ENGLISH && letters == "zxcvbnm"
+            if (englishBottomRow) button(row, "Shift") {
+                shifted = !shifted
+                buildKeys()
+            }
+            for (letter in letters) {
+                val character = if (shifted) letter.uppercaseChar() else letter
+                button(row, character.toString()) {
+                    type(character.code)
+                    if (shifted) {
+                        shifted = false
+                        buildKeys()
+                    }
+                }
+            }
+            if (englishBottomRow) button(row, ".") { type('.'.code) }
             keys.addView(row)
         }
         val actions = LinearLayout(this)
@@ -141,9 +160,14 @@ class ChengyinIme : InputMethodService() {
             button(actions, "空格") { type(SPACE) }
         }
         button(actions, "删除") { type(BACKSPACE) }
+        enter = button(actions, editorActionLabel()) { type(ENTER) }
+        keys.addView(actions)
+    }
+
+    private fun editorActionLabel(): String {
         val info = currentInputEditorInfo
         val action = info?.imeOptions ?: EditorInfo.IME_ACTION_NONE
-        val label = if (action and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0) "回车" else
+        return if (action and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0) "回车" else
             when (action and EditorInfo.IME_MASK_ACTION) {
                 EditorInfo.IME_ACTION_NEXT -> "下一项"
                 EditorInfo.IME_ACTION_DONE -> "完成"
@@ -153,8 +177,6 @@ class ChengyinIme : InputMethodService() {
                 EditorInfo.IME_ACTION_PREVIOUS -> "上一项"
                 else -> "回车"
             }
-        button(actions, label) { type(ENTER) }
-        keys.addView(actions)
     }
 
     private fun button(row: LinearLayout, label: String, action: () -> Unit): Button {
@@ -206,6 +228,7 @@ class ChengyinIme : InputMethodService() {
             mode == Mode.CHINESE && composingAllowed -> "正在加载词库…"
             else -> ""
         }
+        enter.text = if (session != 0L && preedit.text.isNotEmpty()) "上屏拼音" else editorActionLabel()
         val count = if (session == 0L) 0 else Native.count(session)
         candidates.visibility = if (mode == Mode.CHINESE) View.VISIBLE else View.GONE
         pages.visibility = candidates.visibility

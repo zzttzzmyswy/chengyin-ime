@@ -33,10 +33,10 @@ for attempt in {1..100}; do
 done
 wait "$test_pid"
 cat "$report"
-if ! grep -Eq '^OK \(5 tests\)' "$report"; then
+if ! grep -Eq '^OK \(7 tests\)' "$report"; then
     exit 1
 fi
-for name in candidate editors selection page2 english mixed external; do
+for name in candidate editors selection page2 english mixed external composing-action idle-action uppercase ascii; do
     "${device[@]}" exec-out run-as org.chengyin.ime cat "files/$name.png" > "build/evidence/$name.png"
     test -s "build/evidence/$name.png"
 done
