@@ -1234,14 +1234,20 @@ impl Session {
                         self.offset,
                         self.raw.len(),
                     );
-                    let max_single = if self.matching_options & crate::fuzzy::REPEAT != 0 {
-                        8
+                    let can_match_single = if self.dictionary.single_has_separator() {
+                        true
                     } else {
-                        6
+                        let max_single = self.dictionary.max_single_letters().max(6)
+                            + if self.matching_options & crate::fuzzy::REPEAT != 0 {
+                                2
+                            } else {
+                                0
+                            };
+                        let letters = input.bytes().filter(|&b| b != b'\'').count();
+                        let interior_sep = input.trim_end_matches('\'').contains('\'');
+                        letters <= max_single && !interior_sep
                     };
-                    let letters = input.bytes().filter(|&b| b != b'\'').count();
-                    let interior_sep = input.trim_end_matches('\'').contains('\'');
-                    if self.matching_options != 0 && letters <= max_single && !interior_sep {
+                    if self.matching_options != 0 && can_match_single {
                         self.budget_limited |= self.cursor.reset_tolerant(
                             &self.dictionary,
                             input,

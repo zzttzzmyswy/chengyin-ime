@@ -386,6 +386,8 @@ pub struct Dictionary {
     /// Per-entry scalar facts; see [`EntryMeta`]. Same length as `entries`.
     meta: Vec<EntryMeta>,
     max_letters: usize,
+    max_single_letters: usize,
+    single_has_sep: bool,
     initials_keys: String,
     initials_groups: Vec<InitialGroup>,
     initials_words: Vec<u32>,
@@ -632,6 +634,8 @@ impl Dictionary {
             single_char_syllables: [0; 8],
             meta: Vec::new(),
             max_letters: 0,
+            max_single_letters: 0,
+            single_has_sep: false,
             initials_keys: String::new(),
             initials_groups: Vec::new(),
             initials_words: Vec::new(),
@@ -757,6 +761,8 @@ impl Dictionary {
             std::hash::BuildHasherDefault<BoundaryHasher>,
         > = std::collections::HashMap::default();
         let mut single_syl_bits = [0u64; 8];
+        let mut max_single_letters = 0usize;
+        let mut single_has_sep = false;
         self.adjacency = {
             let mut pairs = Vec::new();
             let mut chars = [0u32; 6];
@@ -773,6 +779,9 @@ impl Dictionary {
                     len += 1;
                 }
                 if len == 1 {
+                    let letters = entry.pinyin.bytes().filter(|&b| b != b'\'').count();
+                    max_single_letters = max_single_letters.max(letters);
+                    single_has_sep |= entry.pinyin.as_bytes().contains(&b'\'');
                     if let Some(sid) = crate::syllables::index(entry.pinyin) {
                         single_syl_bits[(sid >> 6) as usize] |= 1u64 << (sid & 63);
                     }
@@ -812,6 +821,8 @@ impl Dictionary {
         };
         self.reading_adjacency = ReadingAdjacency::build(reading_pairs.into_iter());
         self.single_char_syllables = single_syl_bits;
+        self.max_single_letters = max_single_letters;
+        self.single_has_sep = single_has_sep;
         // Per-entry scalar and phonological facts, derived once. Reading-verified
         // flags keep polyphones (e.g. `大(dai)`, `地(di)`, `都(du)`, `了(liao)`)
         // from firing grammar frames on the wrong pronunciation.
@@ -1732,6 +1743,12 @@ impl Dictionary {
     pub(crate) fn entry_meta(&self, id: u32) -> EntryMeta {
         self.meta[id as usize]
     }
+    pub(crate) fn max_single_letters(&self) -> usize {
+        self.max_single_letters
+    }
+    pub(crate) fn single_has_separator(&self) -> bool {
+        self.single_has_sep
+    }
     /// Sound one-sided reading-aware adjacency test: `false` proves no reading-
     /// consistent boundary witness can cross `(a_meta, b_meta)`. Falls back to
     /// text-only adjacency when either side has a non-canonical spelling.
@@ -2424,6 +2441,8 @@ impl Dictionary {
             single_char_syllables: [0; 8],
             meta: Vec::new(),
             max_letters: 0,
+            max_single_letters: 0,
+            single_has_sep: false,
             initials_keys: String::new(),
             initials_groups: Vec::new(),
             initials_words: Vec::new(),

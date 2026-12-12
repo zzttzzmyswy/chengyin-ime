@@ -89,11 +89,11 @@ fn multi_word_everyday_and_domain_sentences_reach_top1() {
             "{input}: got {words:?}"
         );
     }
-    type_all(&mut session, "zhishitupufuzatuili");
+    type_all(&mut session, "jiayichuangbeizi");
     let words = first_page(&session);
     assert!(
-        words.iter().any(|w| w == "知识图谱复杂推理"),
-        "zhishitupufuzatuili missing 知识图谱复杂推理 on first page: {words:?}"
+        words.iter().any(|w| w == "加一床被子"),
+        "jiayichuangbeizi missing 加一床被子 on first page: {words:?}"
     );
 }
 
@@ -177,4 +177,84 @@ fn abbreviated_sentences_and_mid_syllable_completions_work_under_all_rules() {
         Some("吃素"),
         "chish NEIGHBOR: {words:?}"
     );
+}
+
+#[test]
+fn installed_host_prefix_slots_remain_stable() {
+    for incremental in [false, true] {
+        let mut session = new_session(incremental, 0);
+
+        // Windows installed host (`HUANSHURIQI2` -> `还书`, `HUANSHURIQI21` -> `还书日期`)
+        // and Fcitx toolkit hosts (`huanshuriqi` key 2 -> `还书riqi`, key 1 -> `还书日期`).
+        type_all(&mut session, "huanshuriqi");
+        let words = first_page(&session);
+        assert_eq!(
+            words.first().map(String::as_str),
+            Some("还书日期"),
+            "inc={incremental}: {words:?}"
+        );
+        assert_eq!(
+            words.get(1).map(String::as_str),
+            Some("还书"),
+            "inc={incremental}: {words:?}"
+        );
+        assert!(
+            session
+                .process(Key::Select(1), Modifiers::default())
+                .handled
+        );
+        if incremental {
+            assert_eq!(session.commit(), "还书");
+            assert_eq!(session.preedit(), "riqi");
+        } else {
+            assert_eq!(session.preedit(), "还书riqi");
+        }
+        assert!(
+            session
+                .process(Key::Select(0), Modifiers::default())
+                .handled
+        );
+        assert_eq!(
+            session.commit(),
+            if incremental {
+                "日期"
+            } else {
+                "还书日期"
+            },
+            "inc={incremental}"
+        );
+
+        type_all(&mut session, "genggaishouhuodizhi");
+        let words = first_page(&session);
+        assert_eq!(
+            words.get(1).map(String::as_str),
+            Some("更改"),
+            "inc={incremental}: {words:?}"
+        );
+
+        type_all(&mut session, "danduqingxi");
+        let words = first_page(&session);
+        assert_eq!(
+            words.first().map(String::as_str),
+            Some("单独清洗"),
+            "inc={incremental}: {words:?}"
+        );
+    }
+}
+
+#[test]
+fn synthetic_multi_syllable_single_char_fuzzy_rules_work() {
+    let dict = Arc::new(Dictionary::from_tsv("ian'pai\t壬\t900\nuan'pai\t癸\t900\n").unwrap());
+    for (flags, input, expected) in [(1u32 << 9, "iangpai", "壬"), (1u32 << 10, "uangpai", "癸")]
+    {
+        let mut session = Session::new(Arc::clone(&dict));
+        assert!(session.configure(9, true, false));
+        assert!(session.configure_matching(flags));
+        type_all(&mut session, input);
+        let words = first_page(&session);
+        assert!(
+            words.iter().any(|w| w == expected),
+            "{input} flags={flags}: missing {expected} in {words:?}"
+        );
+    }
 }

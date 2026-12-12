@@ -982,7 +982,7 @@ impl Decoder {
                     || root.penalty > 0
                     || root.abbreviated
                     || root.predicted
-                    || root.cost > best_exact_cost + 1.5
+                    || root.cost > best_exact_cost + 1.25
                 {
                     continue;
                 }
