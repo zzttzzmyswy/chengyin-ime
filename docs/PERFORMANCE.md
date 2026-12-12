@@ -1,5 +1,29 @@
 # 性能预算与复现
 
+## 拼音匹配算法优化的核心逐键延迟对照（2026-12）
+
+硬件与环境：远程 Linux 虚拟机（Ubuntu 24.04 / Linux 6.18.65），Intel Xeon CPU @ 2.30 GHz（2 vCPU），7.8 GiB 内存，`rustc 1.100.0 (0ef1bc386 2026-11-09)`，Rust Release 构建。词库为仓库内置 `data/daily.mswydict`（184,235 条，未修改二进制词库）。计时范围仅为共享 Rust 核心的 `Session::process` 与可见候选标注，**不包含** TSF/Fcitx IPC、窗口绘制、磁盘 I/O 或词库加载；输入质量与人机功效另见 [质量基线](QUALITY_BASELINE.md)。
+
+基线为 `main@13bdf0e`（v0.1.0-preview45），优化后为本提交；两端均在同一虚拟机运行：
+
+```sh
+CHENGYIN_BENCH_ROUNDS=30 CHENGYIN_SWEEP_PASSES=2 \
+  cargo run --release --locked -p chengyin-core --example latency_scenarios
+```
+
+| 场景 | 样本按键数 | 基线 P50 / P95 / P99 / Max (ms) | 优化后 P50 / P95 / P99 / Max (ms) | P99 加速比 |
+| --- | ---: | ---: | ---: | ---: |
+| `target-daily`（5 串日常与 60B 长串，默认匹配） | 3,630 | 17.44 / 74.50 / 105.40 / 207.38 | 1.37 / 4.82 / 5.78 / 13.72 | **18.2×** |
+| `target-correction`（6 串纠错与长串，全匹配掩码） | 1,470 | 0.54 / 17.96 / 25.55 / 30.67 | 0.55 / 5.79 / 7.32 / 7.99 | **3.5×** |
+| `corpus-prefix`（`prefix.tsv` 1/8 步长逐键，默认匹配） | 12,994 | 4.62 / 40.71 / 59.44 / 102.37 | 0.73 / 14.18 / 20.91 / 44.49 | **2.8×** |
+
+主要优化来源：
+1. 将 `TolerantScratch`（112 KiB）与 `FastScratch` 提升至 `Decoder::compute` 单次复用，消除每个起始偏移重复清零栈缓冲（60B 输入约 7 MB/键清零开销）。
+2. 为精确、容错与缩写解码边构建 `reachable_ends` 可达终点位图，并限制解码器内容错搜索 `max_cost = 2`（与整句 2 分预算对齐）。
+3. `advance_fast_with_seen` 引入代际戳去重表与有序快捷边提前终止；`fuzzy::neighbors` 改为编译期 26 项 `NEIGHBOR_MASK` 位图查找。
+4. `Session::edit` / 退格改用轻量 `validate_ambiguity`，阶段 8 在多音节或含内部撇号输入上跳过无效单字容错遍历。
+5. 稳态按键热路径继续通过 `tests/allocations.rs`（0 次堆分配、单 `Session` 内联+堆 ≤ 64 KiB）与 `Dictionary::estimated_heap_bytes() < 64 MiB` 约束。
+
 ## preview39/r5 与 preview38/r4 的逐键对照
 
 Windows 11（构建 26300），AMD Ryzen 9 9950X，固定逻辑处理器 2，同时运行隔离 Ubuntu 回归。两端分别使用各自的 Release 核心与词库，回放相同的增量输入，三轮按旧新、新旧、旧新交替。每轮每组 75 次，用空白学习档案测逐键处理和候选注音；宿主、界面和文件 I/O 另计。下表为各轮分位数的中位数，单位为毫秒。

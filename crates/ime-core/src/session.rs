@@ -242,6 +242,28 @@ fn query_spelling<'a>(
         &raw[start..end]
     }
 }
+/// Whether `pinyin` completes the exact syllable being typed at the end of
+/// `input` without introducing additional trailing syllables (`zhongg` ->
+/// `zhong'guo` is true; `chish` -> `chi'shen'me` is false).
+fn completes_current_syllable(input: &str, pinyin: &str) -> bool {
+    let mut pi = pinyin.as_bytes().iter().copied().peekable();
+    for b in input.bytes() {
+        if b == b'\'' {
+            if pi.peek() != Some(&b'\'') {
+                return false;
+            }
+            pi.next();
+            continue;
+        }
+        if pi.peek() == Some(&b'\'') {
+            pi.next();
+        }
+        if pi.next() != Some(b) {
+            return false;
+        }
+    }
+    !pi.any(|b| b == b'\'')
+}
 impl Session {
     /// Recompute [`Session::canonical`] from `raw`. One bounded scan that returns
     /// immediately when the input holds no `v`, which is what keeps this support
@@ -1075,6 +1097,62 @@ impl Session {
                             ));
                         }
                     }
+                    let input = query_spelling(
+                        &self.raw,
+                        &self.canonical,
+                        self.canonicalized,
+                        self.offset,
+                        self.raw.len(),
+                    );
+                    if !self.word_line
+                        && self.lexical_matches
+                        && self.prefix_ends != 0
+                        && !self.single_syllable
+                        && !crate::syllables::parses_completely(input)
+                    {
+                        self.cursor
+                            .reset(&self.dictionary, input)
+                            .expect("validated input");
+                        self.recalled_index = 0;
+                        self.phase = 20;
+                    } else {
+                        self.phase = 3;
+                        self.recalled_index = 0;
+                    }
+                }
+                20 => {
+                    let input = query_spelling(
+                        &self.raw,
+                        &self.canonical,
+                        self.canonicalized,
+                        self.offset,
+                        self.raw.len(),
+                    );
+                    let mut scanned = 0usize;
+                    while self.recalled_index < 3 && scanned < 16 {
+                        match self.cursor.next(&self.dictionary) {
+                            Ok(Some(id)) => {
+                                scanned += 1;
+                                let word = self.dictionary.entry(id);
+                                if word.frequency < 2000 {
+                                    break;
+                                }
+                                if self.dictionary.entry_meta(id).is_single()
+                                    || !completes_current_syllable(input, word.pinyin)
+                                {
+                                    continue;
+                                }
+                                self.recalled_index += 1;
+                                self.word_line = true;
+                                return Some(ResultRef::new(id, size, false, false, MATCHED_WORD));
+                            }
+                            Err(_) => {
+                                self.budget_limited = true;
+                                break;
+                            }
+                            Ok(None) => break,
+                        }
+                    }
                     self.phase = 3;
                     self.recalled_index = 0;
                 }
@@ -1149,18 +1227,30 @@ impl Session {
                     if let Some(r) = self.next_history(true, true) {
                         return Some(r);
                     }
-                    self.budget_limited |= self.cursor.reset_tolerant(
-                        &self.dictionary,
-                        query_spelling(
-                            &self.raw,
-                            &self.canonical,
-                            self.canonicalized,
-                            self.offset,
-                            self.raw.len(),
-                        ),
-                        self.matching_options,
+                    let input = query_spelling(
+                        &self.raw,
+                        &self.canonical,
+                        self.canonicalized,
+                        self.offset,
+                        self.raw.len(),
                     );
-                    self.phase = 9;
+                    let max_single = if self.matching_options & crate::fuzzy::REPEAT != 0 {
+                        8
+                    } else {
+                        6
+                    };
+                    let letters = input.bytes().filter(|&b| b != b'\'').count();
+                    let interior_sep = input.trim_end_matches('\'').contains('\'');
+                    if self.matching_options != 0 && letters <= max_single && !interior_sep {
+                        self.budget_limited |= self.cursor.reset_tolerant(
+                            &self.dictionary,
+                            input,
+                            self.matching_options,
+                        );
+                        self.phase = 9;
+                    } else {
+                        self.phase = 13;
+                    }
                 }
                 9 => {
                     if let Some(r) = self.next_whole_word(true, true, FUZZY_CHARACTER) {
@@ -1205,9 +1295,11 @@ impl Session {
                     Err(_) => {
                         self.budget_limited = true;
                         self.phase = 11;
+                        self.sentence_index = 0;
                     }
                     Ok(None) => {
                         self.phase = 11;
+                        self.sentence_index = 0;
                     }
                 },
                 11 => {
@@ -1397,6 +1489,7 @@ impl Session {
                 },
                 self.matching_options,
                 exact_prefix,
+                self.lexical_matches && !self.single_syllable,
             ) {
                 Err(_) => {
                     // Full-input trie validation already passed; an unusually ambiguous
@@ -2182,9 +2275,15 @@ impl Session {
             _ => return true,
         }
         let proposed = std::str::from_utf8(&bytes[..new_len]).expect("ASCII input");
+        let mut canonical = [0u8; MAX_INPUT_BYTES];
+        let query = if crate::syllables::canonicalize(proposed, &mut canonical) {
+            std::str::from_utf8(&canonical[self.offset..new_len]).expect("ASCII input")
+        } else {
+            &proposed[self.offset..]
+        };
         if !valid_input(proposed)
             || self.completed.len() + new_len - self.offset > MAX_TEXT_BYTES
-            || self.dictionary.lookup(&proposed[self.offset..]).is_err()
+            || self.dictionary.validate_ambiguity(query).is_err()
         {
             return false;
         }
@@ -2299,7 +2398,7 @@ impl Session {
                         > MAX_TEXT_BYTES
                         || self
                             .dictionary
-                            .lookup(query_spelling(
+                            .validate_ambiguity(query_spelling(
                                 &self.raw,
                                 &self.canonical,
                                 self.canonicalized,

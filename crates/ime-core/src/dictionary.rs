@@ -146,6 +146,62 @@ impl Default for AdjacencyFilter {
     }
 }
 
+type ReadingPairSet = HashSet<u64, std::hash::BuildHasherDefault<BoundaryHasher>>;
+
+/// Polyphone-aware adjacent-character index for boundary attestation.
+///
+/// Packs `(left_char:21, right_char:21, left_syl:9, right_syl:9)` into one
+/// collision-free `u64` (60 bits), fronted by a 64 KiB resident bitset filter.
+/// Prevents a polyphone reading such as `大(dai)` from inheriting boundary
+/// witnesses belonging only to `大(da)` (e.g. `瞪大`, `大涨`, `个大`, `大马`).
+#[derive(Debug)]
+struct ReadingAdjacency {
+    filter: Box<[u64]>,
+    exact: ReadingPairSet,
+}
+impl ReadingAdjacency {
+    fn pack(left: u32, right: u32, left_syl: u16, right_syl: u16) -> u64 {
+        u64::from(left)
+            | (u64::from(right) << 21)
+            | (u64::from(left_syl & 0x1ff) << 42)
+            | (u64::from(right_syl & 0x1ff) << 51)
+    }
+    fn bit(key: u64) -> (usize, u64) {
+        let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let at = (mixed >> (64 - 19)) as usize;
+        (at >> 6, 1 << (at & 63))
+    }
+    fn build(pairs: impl Iterator<Item = (u32, u32, u16, u16)>) -> Self {
+        let mut filter = vec![0u64; ADJACENCY_FILTER_BITS / 64].into_boxed_slice();
+        let mut exact = ReadingPairSet::default();
+        for (left, right, left_syl, right_syl) in pairs {
+            let key = Self::pack(left, right, left_syl, right_syl);
+            let (word, mask) = Self::bit(key);
+            filter[word] |= mask;
+            exact.insert(key);
+        }
+        Self { filter, exact }
+    }
+    fn may_contain(&self, left: u32, right: u32, left_syl: u16, right_syl: u16) -> bool {
+        let key = Self::pack(left, right, left_syl, right_syl);
+        let (word, mask) = Self::bit(key);
+        self.filter[word] & mask != 0
+    }
+    fn contains(&self, left: u32, right: u32, left_syl: u16, right_syl: u16) -> bool {
+        let key = Self::pack(left, right, left_syl, right_syl);
+        let (word, mask) = Self::bit(key);
+        self.filter[word] & mask != 0 && self.exact.contains(&key)
+    }
+    fn heap_bytes(&self) -> usize {
+        self.filter.len() * 8 + (self.exact.capacity() * 8 / 7 + 1) * 9
+    }
+}
+impl Default for ReadingAdjacency {
+    fn default() -> Self {
+        Self::build(std::iter::empty())
+    }
+}
+
 pub const MAX_INPUT_BYTES: usize = 63;
 pub const MAX_PINYIN_BYTES: usize = 255;
 pub const MAX_TEXT_BYTES: usize = 256;
@@ -206,23 +262,50 @@ struct Entry {
 pub(crate) struct EntryMeta {
     pub(crate) first: u32,
     pub(crate) last: u32,
-    flags: u8,
+    pub(crate) first_syl: u16,
+    pub(crate) last_syl: u16,
+    flags: u16,
+    pub(crate) suffix_score: u8,
+    pub(crate) prefix_score: u8,
 }
 impl EntryMeta {
     /// Text is a single Unicode scalar, i.e. `a_single` / `b_single`.
-    pub(crate) const SINGLE: u8 = 1 << 0;
+    pub(crate) const SINGLE: u16 = 1 << 0;
     /// Text is one of the pronoun frame's members.
-    pub(crate) const PRONOUN: u8 = 1 << 1;
+    pub(crate) const PRONOUN: u16 = 1 << 1;
     /// Text is one of the terminal particles `吧吗呢啊呀`.
-    pub(crate) const PARTICLE: u8 = 1 << 2;
+    pub(crate) const PARTICLE: u16 = 1 << 2;
     /// Text is exactly `的`.
-    pub(crate) const DE: u8 = 1 << 3;
+    pub(crate) const DE: u16 = 1 << 3;
     /// Text starts with `不` (necessary for `b.strip_prefix('不') == Some(a)`).
-    pub(crate) const STU_PREFIX: u8 = 1 << 4;
+    pub(crate) const STU_PREFIX: u16 = 1 << 4;
     /// Text ends with `不` (necessary for `a.strip_suffix('不') == Some(b)`).
-    pub(crate) const STU_SUFFIX: u8 = 1 << 5;
-    pub(crate) fn has(self, flag: u8) -> bool {
+    pub(crate) const STU_SUFFIX: u16 = 1 << 5;
+    /// Reading-verified extended terminal modal particles (`嘛啦哦哇呗哈呐哟嘞么喽`).
+    pub(crate) const EXT_PARTICLE: u16 = 1 << 6;
+    /// Reading-verified structural particles (`地(de)`, `得(de)`, `之(zhi)`, `所(suo)`).
+    pub(crate) const STRUCTURAL: u16 = 1 << 7;
+    /// Reading-verified aspect/resultative particles (`了(le)`, `着(zhe)`, `过(guo)`, `完`, `掉`, `住`).
+    pub(crate) const ASPECT: u16 = 1 << 8;
+    /// Reading-verified high-frequency function/glue words (adverbs, prepositions, conjunctions, copula).
+    pub(crate) const GLUE_FUNC: u16 = 1 << 9;
+    /// Reading-verified demonstratives and numerals preceding classifiers.
+    pub(crate) const DEMO_NUM: u16 = 1 << 10;
+    /// Reading-verified common Chinese classifiers.
+    pub(crate) const CLASSIFIER: u16 = 1 << 11;
+    /// Reading-verified productive monosyllabic verbs.
+    pub(crate) const CORE_VERB: u16 = 1 << 12;
+    /// Text starts with `没` (necessary for `b.strip_prefix('没') == Some(a)`).
+    pub(crate) const MEI_PREFIX: u16 = 1 << 13;
+    /// Text ends with `没` (necessary for `a.strip_suffix('没') == Some(b)`).
+    pub(crate) const MEI_SUFFIX: u16 = 1 << 14;
+    /// Reading-verified resultative complements and degree adjectives (`扁透通清懂冷晚干凉...`).
+    pub(crate) const RESULT_COMP: u16 = 1 << 15;
+    pub(crate) fn has(self, flag: u16) -> bool {
         self.flags & flag != 0
+    }
+    pub(crate) fn has_any(self, mask: u16) -> bool {
+        self.flags & mask != 0
     }
     pub(crate) fn is_single(self) -> bool {
         self.has(Self::SINGLE)
@@ -296,6 +379,10 @@ pub struct Dictionary {
     boundary_words: BoundaryIndex,
     /// Scalar pairs that occur inside a boundary word; see [`AdjacencyFilter`].
     adjacency: AdjacencyFilter,
+    /// Polyphone-verified `(char, char, syl, syl)` pairs occurring inside boundary words.
+    reading_adjacency: ReadingAdjacency,
+    /// Bitset of canonical syllables that have at least one single-character entry.
+    single_char_syllables: [u64; 8],
     /// Per-entry scalar facts; see [`EntryMeta`]. Same length as `entries`.
     meta: Vec<EntryMeta>,
     max_letters: usize,
@@ -541,6 +628,8 @@ impl Dictionary {
             text_index: Vec::new(),
             boundary_words: BoundaryIndex::default(),
             adjacency: AdjacencyFilter::default(),
+            reading_adjacency: ReadingAdjacency::default(),
+            single_char_syllables: [0; 8],
             meta: Vec::new(),
             max_letters: 0,
             initials_keys: String::new(),
@@ -653,15 +742,29 @@ impl Dictionary {
                 (count >= 2).then_some(code)
             }));
         // Scalar pairs that occur *inside* a boundary word, i.e. every adjacent
-        // pair except one straddling the whole word's own ends. A join can only be
-        // attested when the pair straddling it occurs in a word, so this lets one
-        // resident bit reject the false joins that dominate `attests_boundary`.
+        // pair except one straddling the whole word's own ends. Also build the
+        // polyphone-aware reading adjacency index and empirical affix counts for
+        // productive single-character prefixes and suffixes.
+        let mut reading_pairs = Vec::new();
+        let mut prefix_counts: std::collections::HashMap<
+            u64,
+            u32,
+            std::hash::BuildHasherDefault<BoundaryHasher>,
+        > = std::collections::HashMap::default();
+        let mut suffix_counts: std::collections::HashMap<
+            u64,
+            u32,
+            std::hash::BuildHasherDefault<BoundaryHasher>,
+        > = std::collections::HashMap::default();
+        let mut single_syl_bits = [0u64; 8];
         self.adjacency = {
             let mut pairs = Vec::new();
             let mut chars = [0u32; 6];
+            let mut syls = [u16::MAX; 6];
             for id in 0..self.entries.len() as u32 {
+                let entry = self.entry(id);
                 let mut len = 0;
-                for c in self.entry(id).text.chars() {
+                for c in entry.text.chars() {
                     if len == chars.len() {
                         len = 0;
                         break;
@@ -669,23 +772,64 @@ impl Dictionary {
                     chars[len] = u32::from(c);
                     len += 1;
                 }
+                if len == 1 {
+                    if let Some(sid) = crate::syllables::index(entry.pinyin) {
+                        single_syl_bits[(sid >> 6) as usize] |= 1u64 << (sid & 63);
+                    }
+                    continue;
+                }
                 if len >= 2 {
                     for at in 0..len - 1 {
                         pairs.push((chars[at], chars[at + 1]));
+                    }
+                    let mut sc = 0;
+                    let mut all_valid = true;
+                    for part in entry.pinyin.split('\'') {
+                        if sc >= len {
+                            all_valid = false;
+                            break;
+                        }
+                        if let Some(sid) = crate::syllables::index(part) {
+                            syls[sc] = sid;
+                            sc += 1;
+                        } else {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                    if all_valid && sc == len {
+                        for at in 0..len - 1 {
+                            reading_pairs.push((chars[at], chars[at + 1], syls[at], syls[at + 1]));
+                        }
+                        let pre_key = (u64::from(chars[0]) << 9) | u64::from(syls[0]);
+                        *prefix_counts.entry(pre_key).or_insert(0) += 1;
+                        let suf_key = (u64::from(chars[len - 1]) << 9) | u64::from(syls[len - 1]);
+                        *suffix_counts.entry(suf_key).or_insert(0) += 1;
                     }
                 }
             }
             AdjacencyFilter::build(pairs.into_iter())
         };
-        // Per-entry scalar facts, derived once. `transition` is called ~1e6 times
-        // per benchmark run and misses on ~85% of them; reading these from the pool
-        // each time costs two slices, a UTF-8 walk per predicate and a ten-way
-        // `str` comparison for the pronoun frame (`docs/PERFORMANCE.md`, I16).
+        self.reading_adjacency = ReadingAdjacency::build(reading_pairs.into_iter());
+        self.single_char_syllables = single_syl_bits;
+        // Per-entry scalar and phonological facts, derived once. Reading-verified
+        // flags keep polyphones (e.g. `大(dai)`, `地(di)`, `都(du)`, `了(liao)`)
+        // from firing grammar frames on the wrong pronunciation.
+        let mei_syl = crate::syllables::index("mei").unwrap_or(u16::MAX);
         self.meta = (0..self.entries.len() as u32)
             .map(|id| {
-                let text = self.entry(id).text;
-                let mut flags = 0u8;
-                if text.chars().nth(1).is_none() {
+                let entry = self.entry(id);
+                let text = entry.text;
+                let pinyin = entry.pinyin;
+                let first_part = pinyin.split('\'').next().unwrap_or("");
+                let last_part = pinyin.rsplit('\'').next().unwrap_or("");
+                let first_syl = crate::syllables::index(first_part).unwrap_or(u16::MAX);
+                let last_syl = crate::syllables::index(last_part).unwrap_or(u16::MAX);
+                let first = text.chars().next().map_or(u32::MAX, u32::from);
+                let last = text.chars().next_back().map_or(u32::MAX, u32::from);
+                let single = text.chars().nth(1).is_none();
+                let mut flags = 0u16;
+                if single {
                     flags |= EntryMeta::SINGLE;
                 }
                 if matches!(
@@ -706,10 +850,571 @@ impl Dictionary {
                 if text.ends_with('不') {
                     flags |= EntryMeta::STU_SUFFIX;
                 }
+                if text.starts_with('没') && first_syl == mei_syl {
+                    flags |= EntryMeta::MEI_PREFIX;
+                }
+                if text.ends_with('没') && last_syl == mei_syl {
+                    flags |= EntryMeta::MEI_SUFFIX;
+                }
+                let mut suffix_score = 0u8;
+                let mut prefix_score = 0u8;
+                if single && first_syl != u16::MAX {
+                    if matches!(
+                        (text, pinyin),
+                        ("嘛", "ma")
+                            | ("啦", "la")
+                            | ("哦", "o")
+                            | ("哇", "wa")
+                            | ("咯", "lo")
+                            | ("呗", "bei")
+                            | ("哈", "ha")
+                            | ("呐", "na")
+                            | ("哟", "yo")
+                            | ("嘞", "lei")
+                            | ("么", "me")
+                            | ("喽", "lou")
+                    ) {
+                        flags |= EntryMeta::EXT_PARTICLE;
+                    }
+                    if matches!(
+                        (text, pinyin),
+                        ("地", "de") | ("得", "de") | ("之", "zhi") | ("所", "suo")
+                    ) {
+                        flags |= EntryMeta::STRUCTURAL;
+                    }
+                    if matches!(
+                        (text, pinyin),
+                        ("了", "le")
+                            | ("着", "zhe")
+                            | ("过", "guo")
+                            | ("掉", "diao")
+                            | ("住", "zhu")
+                    ) {
+                        flags |= EntryMeta::ASPECT;
+                    }
+                    if matches!(
+                        (text, pinyin),
+                        ("不", "bu")
+                            | ("没", "mei")
+                            | ("有", "you")
+                            | ("在", "zai")
+                            | ("是", "shi")
+                            | ("就", "jiu")
+                            | ("都", "dou")
+                            | ("也", "ye")
+                            | ("还", "hai")
+                            | ("很", "hen")
+                            | ("太", "tai")
+                            | ("更", "geng")
+                            | ("最", "zui")
+                            | ("只", "zhi")
+                            | ("才", "cai")
+                            | ("又", "you")
+                            | ("再", "zai")
+                            | ("已", "yi")
+                            | ("正", "zheng")
+                            | ("会", "hui")
+                            | ("能", "neng")
+                            | ("要", "yao")
+                            | ("可", "ke")
+                            | ("该", "gai")
+                            | ("把", "ba")
+                            | ("被", "bei")
+                            | ("让", "rang")
+                            | ("给", "gei")
+                            | ("跟", "gen")
+                            | ("和", "he")
+                            | ("与", "yu")
+                            | ("对", "dui")
+                            | ("向", "xiang")
+                            | ("往", "wang")
+                            | ("从", "cong")
+                            | ("到", "dao")
+                            | ("比", "bi")
+                            | ("按", "an")
+                            | ("照", "zhao")
+                            | ("用", "yong")
+                            | ("以", "yi")
+                            | ("为", "wei")
+                            | ("而", "er")
+                            | ("但", "dan")
+                            | ("却", "que")
+                            | ("并", "bing")
+                            | ("或", "huo")
+                            | ("如", "ru")
+                            | ("若", "ruo")
+                            | ("像", "xiang")
+                            | ("这", "zhe")
+                            | ("那", "na")
+                            | ("哪", "na")
+                            | ("谁", "shei")
+                            | ("谁", "shui")
+                            | ("多", "duo")
+                            | ("少", "shao")
+                            | ("大", "da")
+                            | ("小", "xiao")
+                            | ("新", "xin")
+                            | ("老", "lao")
+                            | ("高", "gao")
+                            | ("低", "di")
+                            | ("好", "hao")
+                            | ("快", "kuai")
+                            | ("慢", "man")
+                            | ("先", "xian")
+                            | ("刚", "gang")
+                            | ("别", "bie")
+                            | ("非", "fei")
+                            | ("无", "wu")
+                            | ("全", "quan")
+                            | ("半", "ban")
+                            | ("双", "shuang")
+                            | ("单", "dan")
+                            | ("超", "chao")
+                            | ("微", "wei")
+                            | ("反", "fan")
+                            | ("跨", "kua")
+                            | ("纯", "chun")
+                            | ("零", "ling")
+                            | ("热", "re")
+                            | ("冷", "leng")
+                            | ("真", "zhen")
+                            | ("假", "jia")
+                            | ("自", "zi")
+                            | ("互", "hu")
+                            | ("共", "gong")
+                            | ("同", "tong")
+                            | ("分", "fen")
+                            | ("独", "du")
+                            | ("专", "zhuan")
+                            | ("预", "yu")
+                            | ("重", "chong")
+                            | ("总", "zong")
+                            | ("副", "fu")
+                            | ("主", "zhu")
+                    ) {
+                        flags |= EntryMeta::GLUE_FUNC;
+                    }
+                    if matches!(
+                        (text, pinyin),
+                        ("一", "yi")
+                            | ("两", "liang")
+                            | ("二", "er")
+                            | ("三", "san")
+                            | ("四", "si")
+                            | ("五", "wu")
+                            | ("六", "liu")
+                            | ("七", "qi")
+                            | ("八", "ba")
+                            | ("九", "jiu")
+                            | ("十", "shi")
+                            | ("几", "ji")
+                            | ("每", "mei")
+                            | ("各", "ge")
+                            | ("某", "mou")
+                            | ("这", "zhe")
+                            | ("那", "na")
+                            | ("哪", "na")
+                            | ("上", "shang")
+                            | ("下", "xia")
+                            | ("前", "qian")
+                            | ("后", "hou")
+                            | ("头", "tou")
+                            | ("另", "ling")
+                            | ("满", "man")
+                            | ("整", "zheng")
+                            | ("半", "ban")
+                            | ("全", "quan")
+                    ) {
+                        flags |= EntryMeta::DEMO_NUM;
+                    }
+                    if matches!(
+                        (text, pinyin),
+                        ("个", "ge")
+                            | ("次", "ci")
+                            | ("件", "jian")
+                            | ("条", "tiao")
+                            | ("张", "zhang")
+                            | ("本", "ben")
+                            | ("台", "tai")
+                            | ("辆", "liang")
+                            | ("架", "jia")
+                            | ("艘", "sou")
+                            | ("列", "lie")
+                            | ("座", "zuo")
+                            | ("栋", "dong")
+                            | ("间", "jian")
+                            | ("套", "tao")
+                            | ("床", "chuang")
+                            | ("杯", "bei")
+                            | ("碗", "wan")
+                            | ("盘", "pan")
+                            | ("瓶", "ping")
+                            | ("罐", "guan")
+                            | ("盒", "he")
+                            | ("箱", "xiang")
+                            | ("袋", "dai")
+                            | ("包", "bao")
+                            | ("把", "ba")
+                            | ("根", "gen")
+                            | ("支", "zhi")
+                            | ("枝", "zhi")
+                            | ("只", "zhi")
+                            | ("头", "tou")
+                            | ("匹", "pi")
+                            | ("群", "qun")
+                            | ("双", "shuang")
+                            | ("对", "dui")
+                            | ("副", "fu")
+                            | ("幅", "fu")
+                            | ("面", "mian")
+                            | ("块", "kuai")
+                            | ("片", "pian")
+                            | ("层", "ceng")
+                            | ("段", "duan")
+                            | ("节", "jie")
+                            | ("句", "ju")
+                            | ("首", "shou")
+                            | ("篇", "pian")
+                            | ("页", "ye")
+                            | ("行", "hang")
+                            | ("版", "ban")
+                            | ("期", "qi")
+                            | ("届", "jie")
+                            | ("批", "pi")
+                            | ("组", "zu")
+                            | ("类", "lei")
+                            | ("种", "zhong")
+                            | ("款", "kuan")
+                            | ("样", "yang")
+                            | ("项", "xiang")
+                            | ("步", "bu")
+                            | ("道", "dao")
+                            | ("门", "men")
+                            | ("场", "chang")
+                            | ("局", "ju")
+                            | ("轮", "lun")
+                            | ("圈", "quan")
+                            | ("趟", "tang")
+                            | ("遍", "bian")
+                            | ("回", "hui")
+                            | ("番", "fan")
+                            | ("顿", "dun")
+                            | ("阵", "zhen")
+                            | ("声", "sheng")
+                            | ("口", "kou")
+                            | ("眼", "yan")
+                            | ("手", "shou")
+                            | ("脚", "jiao")
+                            | ("份", "fen")
+                            | ("笔", "bi")
+                            | ("单", "dan")
+                            | ("户", "hu")
+                            | ("家", "jia")
+                            | ("位", "wei")
+                            | ("名", "ming")
+                            | ("员", "yuan")
+                            | ("棵", "ke")
+                            | ("株", "zhu")
+                            | ("朵", "duo")
+                            | ("颗", "ke")
+                            | ("粒", "li")
+                            | ("滴", "di")
+                            | ("丝", "si")
+                            | ("缕", "lv")
+                            | ("束", "shu")
+                            | ("串", "chuan")
+                            | ("堆", "dui")
+                            | ("排", "pai")
+                            | ("队", "dui")
+                            | ("天", "tian")
+                            | ("日", "ri")
+                            | ("年", "nian")
+                            | ("月", "yue")
+                            | ("周", "zhou")
+                            | ("岁", "sui")
+                            | ("点", "dian")
+                            | ("分", "fen")
+                            | ("秒", "miao")
+                            | ("度", "du")
+                            | ("级", "ji")
+                            | ("倍", "bei")
+                            | ("成", "cheng")
+                            | ("元", "yuan")
+                            | ("角", "jiao")
+                            | ("毛", "mao")
+                            | ("斤", "jin")
+                            | ("两", "liang")
+                            | ("克", "ke")
+                            | ("吨", "dun")
+                            | ("米", "mi")
+                            | ("尺", "chi")
+                            | ("寸", "cun")
+                            | ("里", "li")
+                            | ("亩", "mu")
+                            | ("升", "sheng")
+                    ) {
+                        flags |= EntryMeta::CLASSIFIER;
+                    }
+                    if matches!(
+                        (text, pinyin),
+                        ("来", "lai")
+                            | ("去", "qu")
+                            | ("看", "kan")
+                            | ("找", "zhao")
+                            | ("买", "mai")
+                            | ("卖", "mai")
+                            | ("吃", "chi")
+                            | ("喝", "he")
+                            | ("带", "dai")
+                            | ("加", "jia")
+                            | ("减", "jian")
+                            | ("放", "fang")
+                            | ("拿", "na")
+                            | ("做", "zuo")
+                            | ("写", "xie")
+                            | ("读", "du")
+                            | ("念", "nian")
+                            | ("学", "xue")
+                            | ("教", "jiao")
+                            | ("开", "kai")
+                            | ("关", "guan")
+                            | ("点", "dian")
+                            | ("按", "an")
+                            | ("换", "huan")
+                            | ("改", "gai")
+                            | ("发", "fa")
+                            | ("收", "shou")
+                            | ("查", "cha")
+                            | ("测", "ce")
+                            | ("修", "xiu")
+                            | ("删", "shan")
+                            | ("添", "tian")
+                            | ("填", "tian")
+                            | ("选", "xuan")
+                            | ("留", "liu")
+                            | ("等", "deng")
+                            | ("想", "xiang")
+                            | ("帮", "bang")
+                            | ("请", "qing")
+                            | ("问", "wen")
+                            | ("答", "da")
+                            | ("送", "song")
+                            | ("接", "jie")
+                            | ("借", "jie")
+                            | ("还", "huan")
+                            | ("退", "tui")
+                            | ("补", "bu")
+                            | ("穿", "chuan")
+                            | ("戴", "dai")
+                            | ("洗", "xi")
+                            | ("切", "qie")
+                            | ("装", "zhuang")
+                            | ("挂", "gua")
+                            | ("贴", "tie")
+                            | ("刷", "shua")
+                            | ("擦", "ca")
+                            | ("扫", "sao")
+                            | ("烤", "kao")
+                            | ("煮", "zhu")
+                            | ("炒", "chao")
+                            | ("泡", "pao")
+                            | ("倒", "dao")
+                            | ("压", "ya")
+                            | ("拉", "la")
+                            | ("推", "tui")
+                            | ("提", "ti")
+                            | ("搬", "ban")
+                            | ("坐", "zuo")
+                            | ("站", "zhan")
+                            | ("睡", "shui")
+                            | ("走", "zou")
+                            | ("跑", "pao")
+                            | ("飞", "fei")
+                            | ("停", "ting")
+                            | ("转", "zhuan")
+                            | ("打", "da")
+                            | ("拍", "pai")
+                            | ("拆", "chai")
+                            | ("建", "jian")
+                            | ("存", "cun")
+                            | ("取", "qu")
+                            | ("付", "fu")
+                            | ("锁", "suo")
+                            | ("盖", "gai")
+                            | ("封", "feng")
+                            | ("折", "zhe")
+                            | ("剪", "jian")
+                            | ("缝", "feng")
+                            | ("涂", "tu")
+                            | ("画", "hua")
+                            | ("录", "lu")
+                            | ("播", "bo")
+                            | ("唱", "chang")
+                            | ("跳", "tiao")
+                            | ("游", "you")
+                            | ("骑", "qi")
+                            | ("养", "yang")
+                            | ("种", "zhong")
+                            | ("防", "fang")
+                            | ("护", "hu")
+                            | ("治", "zhi")
+                            | ("救", "jiu")
+                            | ("管", "guan")
+                            | ("控", "kong")
+                            | ("核", "he")
+                            | ("验", "yan")
+                            | ("算", "suan")
+                            | ("排", "pai")
+                            | ("合", "he")
+                            | ("连", "lian")
+                            | ("断", "duan")
+                            | ("挡", "dang")
+                            | ("避", "bi")
+                            | ("躲", "duo")
+                            | ("追", "zhui")
+                            | ("赶", "gan")
+                            | ("陪", "pei")
+                            | ("进", "jin")
+                            | ("出", "chu")
+                            | ("回", "hui")
+                            | ("上", "shang")
+                            | ("下", "xia")
+                            | ("起", "qi")
+                            | ("落", "luo")
+                            | ("升", "sheng")
+                            | ("降", "jiang")
+                            | ("涨", "zhang")
+                            | ("跌", "die")
+                            | ("赢", "ying")
+                            | ("输", "shu")
+                            | ("怕", "pa")
+                            | ("爱", "ai")
+                            | ("懂", "dong")
+                            | ("敢", "gan")
+                            | ("愿", "yuan")
+                            | ("肯", "ken")
+                            | ("忘", "wang")
+                            | ("记", "ji")
+                            | ("认", "ren")
+                            | ("信", "xin")
+                            | ("猜", "cai")
+                            | ("试", "shi")
+                            | ("练", "lian")
+                            | ("玩", "wan")
+                            | ("聊", "liao")
+                            | ("谈", "tan")
+                            | ("说", "shuo")
+                            | ("讲", "jiang")
+                            | ("听", "ting")
+                            | ("闻", "wen")
+                            | ("尝", "chang")
+                            | ("摸", "mo")
+                            | ("碰", "peng")
+                            | ("抓", "zhua")
+                            | ("握", "wo")
+                            | ("抱", "bao")
+                            | ("背", "bei")
+                            | ("扛", "kang")
+                            | ("抬", "tai")
+                            | ("踩", "cai")
+                            | ("踢", "ti")
+                            | ("扔", "reng")
+                            | ("丢", "diu")
+                            | ("捡", "jian")
+                            | ("藏", "cang")
+                            | ("露", "lu")
+                            | ("晒", "shai")
+                            | ("晾", "liang")
+                            | ("冻", "dong")
+                            | ("烫", "tang")
+                            | ("冲", "chong")
+                            | ("淋", "lin")
+                            | ("浇", "jiao")
+                            | ("洒", "sa")
+                            | ("滴", "di")
+                            | ("见", "jian")
+                            | ("成", "cheng")
+                            | ("当", "dang")
+                            | ("叫", "jiao")
+                            | ("称", "cheng")
+                            | ("变", "bian")
+                            | ("化", "hua")
+                            | ("描", "miao")
+                            | ("续", "xu")
+                            | ("干", "gan")
+                            | ("待", "dai")
+                    ) {
+                        flags |= EntryMeta::CORE_VERB;
+                    }
+                    if matches!(
+                        (text, pinyin),
+                        ("扁", "bian")
+                            | ("透", "tou")
+                            | ("通", "tong")
+                            | ("清", "qing")
+                            | ("懂", "dong")
+                            | ("破", "po")
+                            | ("碎", "sui")
+                            | ("烂", "lan")
+                            | ("坏", "huai")
+                            | ("净", "jing")
+                            | ("干", "gan")
+                            | ("湿", "shi")
+                            | ("饱", "bao")
+                            | ("熟", "shu")
+                            | ("软", "ruan")
+                            | ("硬", "ying")
+                            | ("紧", "jin")
+                            | ("松", "song")
+                            | ("满", "man")
+                            | ("空", "kong")
+                            | ("平", "ping")
+                            | ("直", "zhi")
+                            | ("亮", "liang")
+                            | ("冷", "leng")
+                            | ("热", "re")
+                            | ("凉", "liang")
+                            | ("暖", "nuan")
+                            | ("晚", "wan")
+                            | ("早", "zao")
+                            | ("快", "kuai")
+                            | ("慢", "man")
+                            | ("稳", "wen")
+                            | ("准", "zhun")
+                            | ("远", "yuan")
+                            | ("近", "jin")
+                            | ("深", "shen")
+                            | ("浅", "qian")
+                            | ("轻", "qing")
+                            | ("重", "zhong")
+                            | ("动", "dong")
+                            | ("及", "ji")
+                            | ("完", "wan")
+                    ) {
+                        flags |= EntryMeta::RESULT_COMP;
+                    }
+                    let affix_key = (u64::from(first) << 9) | u64::from(first_syl);
+                    if let Some(&count) = suffix_counts.get(&affix_key) {
+                        if count >= 20 {
+                            suffix_score =
+                                ((count as f32).ln() * 35.0).round().clamp(1.0, 255.0) as u8;
+                        }
+                    }
+                    if let Some(&count) = prefix_counts.get(&affix_key) {
+                        if count >= 32 {
+                            prefix_score =
+                                ((count as f32).ln() * 35.0).round().clamp(1.0, 255.0) as u8;
+                        }
+                    }
+                }
                 EntryMeta {
-                    first: text.chars().next().map_or(u32::MAX, u32::from),
-                    last: text.chars().next_back().map_or(u32::MAX, u32::from),
+                    first,
+                    last,
+                    first_syl,
+                    last_syl,
                     flags,
+                    suffix_score,
+                    prefix_score,
                 }
             })
             .collect();
@@ -795,32 +1500,46 @@ impl Dictionary {
         }
         self.shortcuts.shrink_to_fit();
     }
-    fn advance_fast(
+    fn advance_fast_with_seen(
         &self,
         active: &[u32],
         label: u8,
         next: &mut [u32; MAX_ACTIVE_STATES],
         capacity: usize,
+        scratch: &mut FastScratch,
     ) -> (usize, bool) {
+        let gen = scratch.next_gen();
+        let seen_key = &mut scratch.seen_key;
+        let seen_gen = &mut scratch.seen_gen;
         let mut len = 0;
         let mut limited = false;
-        let mut seen = [u32::MAX; 1024];
-        let mut insert = |node: u32| {
+        let mut worst_rank = u32::MAX;
+        let mut worst_node = u32::MAX;
+        let mut insert = |node: u32, rank: u32| -> bool {
+            // Once `next` is full, any state strictly worse than the tail can
+            // never enter `next`. Either it is new (overflow -> limited = true)
+            // or it was already evicted (limited is already true).
+            if len == capacity && (rank, node) >= (worst_rank, worst_node) {
+                if (rank, node) > (worst_rank, worst_node) {
+                    limited = true;
+                }
+                return rank <= worst_rank;
+            }
             let mut slot = (node.wrapping_mul(2654435761) as usize) & 1023;
             let mut probes = 0;
-            while seen[slot] != u32::MAX {
-                if seen[slot] == node {
-                    return;
+            while seen_gen[slot] == gen {
+                if seen_key[slot] == node {
+                    return true;
                 }
                 slot = (slot + 1) & 1023;
                 probes += 1;
                 if probes == 1024 {
                     limited = true;
-                    return;
+                    return true;
                 }
             }
-            seen[slot] = node;
-            let rank = self.nodes[(node & !ABBREVIATED) as usize].best;
+            seen_gen[slot] = gen;
+            seen_key[slot] = node;
             let at = next[..len].partition_point(|&n| {
                 (self.nodes[(n & !ABBREVIATED) as usize].best, n) <= (rank, node)
             });
@@ -831,7 +1550,12 @@ impl Dictionary {
                 next.copy_within(at..len.min(capacity - 1), at + 1);
                 next[at] = node;
                 len = (len + 1).min(capacity);
+                if len == capacity {
+                    worst_node = next[capacity - 1];
+                    worst_rank = self.nodes[(worst_node & !ABBREVIATED) as usize].best;
+                }
             }
+            true
         };
         for &state in active {
             let node = state & !ABBREVIATED;
@@ -846,12 +1570,18 @@ impl Dictionary {
                 None
             };
             for child in direct.into_iter().chain(skipped) {
-                insert(child);
                 let n = self.nodes[child as usize];
+                let _ = insert(child, n.best);
+                // `self.shortcuts` is sorted ascending by `nodes[end].best`, so
+                // once `next` is full and `end.best > worst_rank`, no remaining
+                // shortcut in this slice can enter `next`.
                 for &end in &self.shortcuts
                     [n.shortcut_start as usize..n.shortcut_start as usize + n.shortcut_len as usize]
                 {
-                    insert(end | ABBREVIATED);
+                    let end_rank = self.nodes[end as usize].best;
+                    if !insert(end | ABBREVIATED, end_rank) {
+                        break;
+                    }
                 }
             }
         }
@@ -862,14 +1592,40 @@ impl Dictionary {
         input: &str,
         start: usize,
         limit: usize,
+        emit: impl FnMut(u32, usize),
+    ) -> bool {
+        let mut scratch = FastScratch::new();
+        self.matches_fast_reachable(input, start, limit, u64::MAX, &mut scratch, emit)
+    }
+    pub(crate) fn matches_fast_reachable(
+        &self,
+        input: &str,
+        start: usize,
+        limit: usize,
+        reachable_ends: u64,
+        scratch: &mut FastScratch,
         mut emit: impl FnMut(u32, usize),
     ) -> bool {
+        if reachable_ends == 0 {
+            return false;
+        }
+        let max_end = (63 - reachable_ends.leading_zeros() as usize).min(input.len());
+        if start >= max_end {
+            return false;
+        }
         let mut active = [0; MAX_ACTIVE_STATES];
         let mut next = [0; MAX_ACTIVE_STATES];
         let mut len = 1;
         let mut limited = false;
-        for (offset, label) in input.as_bytes()[start..].iter().copied().enumerate() {
-            let (n, l) = self.advance_fast(&active[..len], label, &mut next, 96);
+        let mut letters = 0usize;
+        for (offset, label) in input.as_bytes()[start..max_end].iter().copied().enumerate() {
+            if label != b'\'' {
+                letters += 1;
+                if letters > self.max_letters {
+                    break;
+                }
+            }
+            let (n, l) = self.advance_fast_with_seen(&active[..len], label, &mut next, 96, scratch);
             len = n;
             limited |= l;
             std::mem::swap(&mut active, &mut next);
@@ -879,6 +1635,9 @@ impl Dictionary {
             let mut end = start + offset + 1;
             if input.as_bytes().get(end) == Some(&b'\'') {
                 end += 1;
+            }
+            if end > max_end || (reachable_ends & (1u64 << end)) == 0 {
+                continue;
             }
             for (i, &state) in active[..len].iter().enumerate() {
                 let node = state & !ABBREVIATED;
@@ -959,6 +1718,8 @@ impl Dictionary {
             + self.initials_words.capacity() * 4
             + self.boundary_words.heap_bytes()
             + self.adjacency.heap_bytes()
+            + self.reading_adjacency.heap_bytes()
+            + self.meta.capacity() * std::mem::size_of::<EntryMeta>()
     }
     pub(crate) fn entry(&self, id: u32) -> Candidate<'_> {
         let e = self.entries[id as usize];
@@ -971,10 +1732,60 @@ impl Dictionary {
     pub(crate) fn entry_meta(&self, id: u32) -> EntryMeta {
         self.meta[id as usize]
     }
-    /// Sound one-sided adjacency test; see [`AdjacencyFilter`]. `false` proves no
-    /// join crossing the pair can be attested.
-    pub(crate) fn adjacency_may_contain(&self, left: u32, right: u32) -> bool {
-        self.adjacency.may_contain(left, right)
+    /// Sound one-sided reading-aware adjacency test: `false` proves no reading-
+    /// consistent boundary witness can cross `(a_meta, b_meta)`. Falls back to
+    /// text-only adjacency when either side has a non-canonical spelling.
+    pub(crate) fn reading_adjacency_may_contain(&self, a: EntryMeta, b: EntryMeta) -> bool {
+        if a.last_syl == u16::MAX || b.first_syl == u16::MAX {
+            self.adjacency.may_contain(a.last, b.first)
+        } else {
+            self.reading_adjacency
+                .may_contain(a.last, b.first, a.last_syl, b.first_syl)
+        }
+    }
+    /// Exact check whether `(a.last, b.first)` occurs adjacent with the same
+    /// syllable readings inside any 2..=6 char dictionary word (even as an
+    /// interior bigram such as `装+袋` inside `包装袋`).
+    pub(crate) fn reading_adjacency_contains(&self, a: EntryMeta, b: EntryMeta) -> bool {
+        a.last_syl != u16::MAX
+            && b.first_syl != u16::MAX
+            && self
+                .reading_adjacency
+                .contains(a.last, b.first, a.last_syl, b.first_syl)
+    }
+    /// Whether `input` parses completely into canonical syllables that each have
+    /// at least one single-character reading in this dictionary (stack DP, zero
+    /// allocations). Used to gate mixed fallback on real dictionaries without
+    /// firing on sparse word-only test lexicons.
+    pub(crate) fn all_syllables_have_single_chars(&self, input: &str) -> bool {
+        if input.is_empty() || input.len() > MAX_INPUT_BYTES {
+            return false;
+        }
+        let mut reachable = [false; MAX_INPUT_BYTES + 1];
+        reachable[0] = true;
+        let bytes = input.as_bytes();
+        for at in 0..bytes.len() {
+            if !reachable[at] {
+                continue;
+            }
+            if bytes[at] == b'\'' {
+                reachable[at + 1] = true;
+                continue;
+            }
+            for end in at + 1..=(at + 6).min(bytes.len()) {
+                let Some(sid) = crate::syllables::index(&input[at..end]) else {
+                    continue;
+                };
+                if self.single_char_syllables[(sid >> 6) as usize] & (1u64 << (sid & 63)) == 0 {
+                    continue;
+                }
+                let next = end + usize::from(bytes.get(end) == Some(&b'\''));
+                if next <= bytes.len() {
+                    reachable[next] = true;
+                }
+            }
+        }
+        reachable[bytes.len()]
     }
     /// Evidence for learning promotion must attest both text and pronunciation.
     pub(crate) fn attests(&self, text: &str, input: &str, flags: u32) -> bool {
@@ -1059,6 +1870,29 @@ impl Dictionary {
         }
         false
     }
+    /// Polyphone-verified boundary witness: requires the straddling character
+    /// pair to share both text AND pronunciation in some 2..=6 char dictionary
+    /// entry, preventing `大(dai)` from inheriting `大(da)` witnesses.
+    pub(crate) fn attests_boundary_reading(
+        &self,
+        a: &str,
+        b: &str,
+        a_meta: EntryMeta,
+        b_meta: EntryMeta,
+    ) -> bool {
+        if a_meta.last_syl != u16::MAX
+            && b_meta.first_syl != u16::MAX
+            && !self.reading_adjacency.contains(
+                a_meta.last,
+                b_meta.first,
+                a_meta.last_syl,
+                b_meta.first_syl,
+            )
+        {
+            return false;
+        }
+        self.attests_boundary(a, b)
+    }
     /// The same suffix/prefix split walk as [`Self::attests_boundary`], without the
     /// adjacency prefilter. Test-only: it is the oracle the gate has to agree with
     /// on every "not attested" answer, and it is the implementation the gate was
@@ -1122,41 +1956,59 @@ impl Dictionary {
     }
     /// Bounded trie alignment, never a dictionary-wide edit-distance scan.
     /// One keyboard error per syllable, two per word; phonetic rules are anchored.
-    pub(crate) fn tolerant(
+    pub(crate) fn tolerant_bounded(
         &self,
         input: &str,
-        start: usize,
-        flags: u32,
+        query: TolerantQuery,
+        scratch: &mut TolerantScratch,
         mut emit: impl FnMut(u32, usize, u8),
     ) -> bool {
         use crate::fuzzy::*;
-        #[derive(Clone, Copy, Default, PartialEq, Eq)]
-        struct State {
-            node: u32,
-            pos: u8,
-            depth: u8,
-            typo: u8,
-            total: u8,
-            cost: u8,
-        }
+        let TolerantQuery {
+            start,
+            flags,
+            max_cost,
+            reachable_ends,
+        } = query;
         let raw = input.as_bytes();
-        if flags == 0 || start >= raw.len() {
+        if flags == 0 || start >= raw.len() || reachable_ends == 0 {
             return false;
         }
-        let mut queue = [State::default(); 4096];
-        queue[0].pos = start as u8;
+        let max_end = (63 - reachable_ends.leading_zeros() as usize).min(raw.len());
+        if start >= max_end {
+            return false;
+        }
+        let allow_typo = raw[start..].iter().filter(|&&c| c != b'\'').count() >= 3;
+        let gen = scratch.next_gen();
+        let queue = &mut scratch.queue;
+        let seen_key = &mut scratch.seen_key;
+        let seen_gen = &mut scratch.seen_gen;
+        queue[0] = TolerantState {
+            node: 0,
+            pos: start as u8,
+            depth: 0,
+            typo: 0,
+            total: 0,
+            cost: 0,
+        };
         let (mut head, mut tail, mut limited) = (0, 1, false);
-        // Open-addressed state set: duplicate routes cannot crowd the sentence beam.
-        let mut seen = [u64::MAX; 8192];
         while head < tail {
             let s = queue[head];
             head += 1;
             let pos = s.pos as usize;
             let node = self.nodes[s.node as usize];
             if pos > start {
-                emit(s.node, pos, s.cost);
+                let end = pos + usize::from(raw.get(pos) == Some(&b'\''));
+                if (end <= 63 && (reachable_ends & (1u64 << end)) != 0)
+                    || (pos <= 63 && (reachable_ends & (1u64 << pos)) != 0)
+                {
+                    emit(s.node, pos, s.cost);
+                }
             }
-            let mut put = |value: State| {
+            let mut put = |value: TolerantState| {
+                if value.cost > max_cost || value.pos as usize > max_end {
+                    return;
+                }
                 if tail == queue.len() {
                     limited = true;
                     return;
@@ -1168,25 +2020,24 @@ impl Dictionary {
                     | (u64::from(value.total) << 49)
                     | (u64::from(value.cost) << 51);
                 let mut at = (key.wrapping_mul(11400714819323198485) >> 51) as usize;
-                while seen[at] != u64::MAX && seen[at] != key {
+                while seen_gen[at] == gen && seen_key[at] != key {
                     at = (at + 1) & 8191;
                 }
-                if seen[at] == key {
+                if seen_gen[at] == gen {
                     return;
                 }
-                seen[at] = key;
+                seen_gen[at] = gen;
+                seen_key[at] = key;
                 queue[tail] = value;
                 tail += 1;
             };
             // A missing final letter may be immediately before a separator or
             // the end of input. Do not require another typed letter to recall it.
-            let typing = s.typo == 0
-                && s.total < 2
-                && raw[start..].iter().filter(|&&c| c != b'\'').count() >= 3;
+            let typing = allow_typo && s.typo == 0 && s.total < 2 && s.cost + 2 <= max_cost;
             if typing && flags & OMIT != 0 && s.depth < 6 {
                 for edge in self.edges_for(node) {
                     if edge.label.is_ascii_lowercase() {
-                        put(State {
+                        put(TolerantState {
                             node: edge.target,
                             depth: s.depth + 1,
                             typo: 1,
@@ -1197,12 +2048,12 @@ impl Dictionary {
                     }
                 }
             }
-            if pos == raw.len() {
+            if pos >= max_end {
                 continue;
             }
             if let Some(next) = self.child(s.node, b'\'') {
                 if s.depth > 0 {
-                    put(State {
+                    put(TolerantState {
                         node: next,
                         pos: s.pos + u8::from(raw[pos] == b'\''),
                         depth: 0,
@@ -1215,7 +2066,7 @@ impl Dictionary {
                 continue;
             }
             if let Some(next) = self.child(s.node, raw[pos]) {
-                put(State {
+                put(TolerantState {
                     node: next,
                     pos: s.pos + 1,
                     depth: s.depth + 1,
@@ -1224,7 +2075,7 @@ impl Dictionary {
             }
             // Never interpret a one/two-letter initial as a keyboard mistake.
             if typing {
-                if flags & SWAP != 0 && pos + 1 < raw.len() && raw[pos] != raw[pos + 1] {
+                if flags & SWAP != 0 && pos + 1 < max_end && raw[pos] != raw[pos + 1] {
                     // A transposition routinely straddles a syllable boundary
                     // (`guan'ai` typed as `guaani`), so either letter of the pair
                     // may step over the separator the exact path also crosses.
@@ -1240,7 +2091,7 @@ impl Dictionary {
                         };
                     let first = step(s.node, raw[pos + 1], &mut crossed);
                     if let Some(next) = first.and_then(|n| step(n, raw[pos], &mut crossed)) {
-                        put(State {
+                        put(TolerantState {
                             node: next,
                             pos: s.pos + 2,
                             depth: if crossed { 1 } else { s.depth + 2 },
@@ -1250,23 +2101,22 @@ impl Dictionary {
                         });
                     }
                 }
-                for edge in self.edges_for(node) {
-                    if !edge.label.is_ascii_lowercase() || s.depth >= 6 {
-                        continue;
-                    }
-                    if flags & NEIGHBOR != 0 && neighbors(raw[pos], edge.label) {
-                        put(State {
-                            node: edge.target,
-                            pos: s.pos + 1,
-                            depth: s.depth + 1,
-                            typo: 1,
-                            total: s.total + 1,
-                            cost: s.cost + 2,
-                        });
+                if flags & NEIGHBOR != 0 && s.depth < 6 {
+                    for edge in self.edges_for(node) {
+                        if edge.label.is_ascii_lowercase() && neighbors(raw[pos], edge.label) {
+                            put(TolerantState {
+                                node: edge.target,
+                                pos: s.pos + 1,
+                                depth: s.depth + 1,
+                                typo: 1,
+                                total: s.total + 1,
+                                cost: s.cost + 2,
+                            });
+                        }
                     }
                 }
                 if flags & REPEAT != 0 && s.depth > 0 && pos > start && raw[pos] == raw[pos - 1] {
-                    put(State {
+                    put(TolerantState {
                         pos: s.pos + 1,
                         typo: 1,
                         total: s.total + 1,
@@ -1275,7 +2125,7 @@ impl Dictionary {
                     });
                 }
             }
-            if s.cost >= 12 {
+            if s.cost >= max_cost || s.cost >= 12 {
                 continue;
             }
             for (rule, (left, right, initial)) in RULES.iter().enumerate() {
@@ -1283,7 +2133,7 @@ impl Dictionary {
                     continue;
                 }
                 for (canonical, typed) in [(*left, *right), (*right, *left)] {
-                    if !raw[pos..].starts_with(typed) {
+                    if pos + typed.len() > max_end || !raw[pos..].starts_with(typed) {
                         continue;
                     }
                     let mut next = Some(s.node);
@@ -1295,7 +2145,7 @@ impl Dictionary {
                         if !initial && end.term_len == 0 && self.child(next, b'\'').is_none() {
                             continue;
                         }
-                        put(State {
+                        put(TolerantState {
                             node: next,
                             pos: (pos + typed.len()) as u8,
                             depth: s.depth + canonical.len() as u8,
@@ -1308,20 +2158,27 @@ impl Dictionary {
         }
         limited
     }
-    pub(crate) fn matches_tolerant(
+    pub(crate) fn matches_tolerant_bounded(
         &self,
         input: &str,
-        start: usize,
-        flags: u32,
+        query: TolerantQuery,
         limit: usize,
+        scratch: &mut TolerantScratch,
         mut emit: impl FnMut(u32, usize, u8),
     ) -> bool {
-        self.tolerant(input, start, flags, |node, end, cost| {
+        let reachable_ends = query.reachable_ends;
+        self.tolerant_bounded(input, query, scratch, |node, end, cost| {
             if cost == 0 {
                 return;
             }
             let n = self.nodes[node as usize];
+            if n.term_len == 0 {
+                return;
+            }
             let end = end + usize::from(input.as_bytes().get(end) == Some(&b'\''));
+            if end > 63 || (reachable_ends & (1u64 << end)) == 0 {
+                return;
+            }
             for &id in &self.terminals
                 [n.term_start as usize..n.term_start as usize + (n.term_len as usize).min(limit)]
             {
@@ -1352,6 +2209,28 @@ impl Dictionary {
             }
         }
         Ok(len)
+    }
+    /// Lightweight ambiguity check equivalent to `CandidateCursor::reset` without
+    /// initializing a 10 KiB frontier heap or walking completions.
+    pub(crate) fn validate_ambiguity(&self, input: &str) -> Result<(), LookupError> {
+        if !valid_input(input) {
+            return Err(LookupError::InvalidInput);
+        }
+        let mut active = [0; MAX_ACTIVE_STATES];
+        let mut next = [0; MAX_ACTIVE_STATES];
+        let mut len = usize::from(!input.is_empty());
+        for (at, label) in input.bytes().map(|b| b.to_ascii_lowercase()).enumerate() {
+            len = if label == b'\'' && at + 1 == input.len() {
+                self.trailing_boundary(&active[..len], &mut next)
+            } else {
+                self.advance(&active[..len], label, &mut next)?
+            };
+            if len == 0 {
+                break;
+            }
+            std::mem::swap(&mut active, &mut next);
+        }
+        Ok(())
     }
     fn trailing_boundary(&self, active: &[u32], next: &mut [u32; MAX_ACTIVE_STATES]) -> usize {
         let mut len = 0;
@@ -1421,12 +2300,29 @@ impl Dictionary {
         input: &str,
         start: usize,
         limit: usize,
+        emit: impl FnMut(u32, usize),
+    ) -> Result<(), LookupError> {
+        self.matches_reachable(input, start, limit, u64::MAX, emit)
+    }
+    pub(crate) fn matches_reachable(
+        &self,
+        input: &str,
+        start: usize,
+        limit: usize,
+        reachable_ends: u64,
         mut emit: impl FnMut(u32, usize),
     ) -> Result<(), LookupError> {
+        if reachable_ends == 0 {
+            return Ok(());
+        }
+        let max_end = (63 - reachable_ends.leading_zeros() as usize).min(input.len());
+        if start >= max_end {
+            return Ok(());
+        }
         let mut active = [0; MAX_ACTIVE_STATES];
         let mut next = [0; MAX_ACTIVE_STATES];
         let mut len = 1;
-        for (offset, label) in input.as_bytes()[start..].iter().copied().enumerate() {
+        for (offset, label) in input.as_bytes()[start..max_end].iter().copied().enumerate() {
             len = self.advance(&active[..len], label, &mut next)?;
             std::mem::swap(&mut active, &mut next);
             if len == 0 {
@@ -1435,6 +2331,9 @@ impl Dictionary {
             let mut end = start + offset + 1;
             if input.as_bytes().get(end) == Some(&b'\'') {
                 end += 1;
+            }
+            if end > max_end || (reachable_ends & (1u64 << end)) == 0 {
+                continue;
             }
             for &node in &active[..len] {
                 let node = self.nodes[node as usize];
@@ -1521,6 +2420,8 @@ impl Dictionary {
             text_index: Vec::new(),
             boundary_words: BoundaryIndex::default(),
             adjacency: AdjacencyFilter::default(),
+            reading_adjacency: ReadingAdjacency::default(),
+            single_char_syllables: [0; 8],
             meta: Vec::new(),
             max_letters: 0,
             initials_keys: String::new(),
@@ -1692,6 +2593,77 @@ impl Dictionary {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct TolerantState {
+    node: u32,
+    pos: u8,
+    depth: u8,
+    typo: u8,
+    total: u8,
+    cost: u8,
+}
+/// Bounded query parameters for [`Dictionary::tolerant_bounded`] and
+/// [`Dictionary::matches_tolerant_bounded`].
+#[derive(Clone, Copy)]
+pub(crate) struct TolerantQuery {
+    pub(crate) start: usize,
+    pub(crate) flags: u32,
+    pub(crate) max_cost: u8,
+    pub(crate) reachable_ends: u64,
+}
+/// Reusable stack scratchpad for `Dictionary::tolerant_bounded`. Allocated once
+/// per `Decoder::compute` (never inside `Session`) to avoid zeroing 112 KiB of
+/// stack state on every start offset of a long input.
+pub(crate) struct TolerantScratch {
+    queue: [TolerantState; 4096],
+    seen_key: [u64; 8192],
+    seen_gen: [u8; 8192],
+    gen: u8,
+}
+impl TolerantScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            queue: [TolerantState::default(); 4096],
+            seen_key: [0; 8192],
+            seen_gen: [0; 8192],
+            gen: 0,
+        }
+    }
+    fn next_gen(&mut self) -> u8 {
+        if self.gen == u8::MAX {
+            self.seen_gen.fill(0);
+            self.gen = 1;
+        } else {
+            self.gen += 1;
+        }
+        self.gen
+    }
+}
+/// Reusable generation-stamped deduplication scratchpad for `advance_fast_with_seen`.
+pub(crate) struct FastScratch {
+    seen_key: [u32; 1024],
+    seen_gen: [u8; 1024],
+    gen: u8,
+}
+impl FastScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            seen_key: [0; 1024],
+            seen_gen: [0; 1024],
+            gen: 0,
+        }
+    }
+    fn next_gen(&mut self) -> u8 {
+        if self.gen == u8::MAX {
+            self.seen_gen.fill(0);
+            self.gen = 1;
+        } else {
+            self.gen += 1;
+        }
+        self.gen
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct HeapItem {
     rank: u32,
@@ -1775,6 +2747,9 @@ impl CandidateCursor {
                 d.advance(&active[..len], label, &mut next)?
             };
             std::mem::swap(&mut active, &mut next);
+            if len == 0 {
+                break;
+            }
         }
         self.len = 0;
         self.root_len = len;
@@ -1800,6 +2775,7 @@ impl CandidateCursor {
         }
         let mut active = [0; MAX_ACTIVE_STATES];
         let mut next = [0; MAX_ACTIVE_STATES];
+        let mut scratch = FastScratch::new();
         let mut len = usize::from(!input.is_empty());
         let mut limited = false;
         if !valid_input(input) {
@@ -1809,11 +2785,20 @@ impl CandidateCursor {
             let (n, l) = if label == b'\'' && at + 1 == input.len() {
                 (d.trailing_boundary(&active[..len], &mut next), false)
             } else {
-                d.advance_fast(&active[..len], label, &mut next, MAX_ACTIVE_STATES)
+                d.advance_fast_with_seen(
+                    &active[..len],
+                    label,
+                    &mut next,
+                    MAX_ACTIVE_STATES,
+                    &mut scratch,
+                )
             };
             len = n;
             limited |= l;
             std::mem::swap(&mut active, &mut next);
+            if len == 0 {
+                break;
+            }
         }
         self.len = 0;
         self.root_len = 0;
@@ -1842,27 +2827,44 @@ impl CandidateCursor {
         // Correction tiers recall complete dictionary terminals, never their
         // unchecked suffix completions. Ordinary completion is a later tier.
         self.completions = true;
+        if flags == 0
+            || input.is_empty()
+            || input.bytes().filter(|&b| b != b'\'').count() > d.max_letters + 2
+        {
+            return false;
+        }
         let mut limited = false;
         let mut penalties = [u8::MAX; MAX_ACTIVE_STATES];
-        let traversal = d.tolerant(input, 0, flags, |node, end, cost| {
-            if end != input.len() || cost == 0 {
-                return;
-            }
-            if let Some(at) = self.roots[..self.root_len]
-                .iter()
-                .position(|&old| old == node)
-            {
-                penalties[at] = penalties[at].min(cost);
-                return;
-            }
-            if self.root_len == MAX_ACTIVE_STATES {
-                limited = true;
-                return;
-            }
-            self.roots[self.root_len] = node;
-            penalties[self.root_len] = cost;
-            self.root_len += 1;
-        });
+        let mut scratch = TolerantScratch::new();
+        let traversal = d.tolerant_bounded(
+            input,
+            TolerantQuery {
+                start: 0,
+                flags,
+                max_cost: 12,
+                reachable_ends: 1u64 << input.len(),
+            },
+            &mut scratch,
+            |node, end, cost| {
+                if end != input.len() || cost == 0 {
+                    return;
+                }
+                if let Some(at) = self.roots[..self.root_len]
+                    .iter()
+                    .position(|&old| old == node)
+                {
+                    penalties[at] = penalties[at].min(cost);
+                    return;
+                }
+                if self.root_len == MAX_ACTIVE_STATES {
+                    limited = true;
+                    return;
+                }
+                self.roots[self.root_len] = node;
+                penalties[self.root_len] = cost;
+                self.root_len += 1;
+            },
+        );
         for (i, &penalty) in penalties.iter().enumerate().take(self.root_len) {
             let n = d.nodes[self.roots[i] as usize];
             if n.term_len > 0 {

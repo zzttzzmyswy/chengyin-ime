@@ -35,7 +35,7 @@ struct Path {
     rank: u8,
     abbreviated: bool,
     predicted: bool,
-    corrected: bool,
+    penalty: u8,
     unsupported: u8,
 }
 impl Default for Path {
@@ -47,10 +47,16 @@ impl Default for Path {
             rank: 0,
             abbreviated: false,
             predicted: false,
-            corrected: false,
+            penalty: 0,
             unsupported: 0,
         }
     }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FallbackMode {
+    None,
+    CharactersOnly,
+    Mixed,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Sentence {
@@ -92,6 +98,7 @@ pub(crate) struct Word {
 enum SuffixCheck {
     None,
     Terminal,
+    NonTerminal,
     LinkedObject,
 }
 #[derive(Clone, Copy)]
@@ -151,53 +158,278 @@ impl Decoder {
     pub fn clear_cache(&mut self) {
         self.pairs.fill(Pair::default());
     }
+    /// Pure metadata grammar-frame classifier shared by both the fast path and
+    /// general path so the two stay provably identical.
+    /// Returns `(bonus, exact_only, weak, suffix)`.
+    fn frame_from_meta(
+        a_meta: EntryMeta,
+        b_meta: EntryMeta,
+    ) -> Option<(f32, bool, bool, SuffixCheck)> {
+        let a_single = a_meta.is_single();
+        let b_single = b_meta.is_single();
+        // Existing strong frames (`weak = false`): preserved verbatim so attested
+        // pronoun, terminal particle, and `的` frames keep non-weak priority.
+        if (a_meta.has(EntryMeta::PRONOUN) && !b_single)
+            || (!a_single && b_meta.has(EntryMeta::PRONOUN))
+        {
+            return Some((-2.0, false, false, SuffixCheck::None));
+        }
+        if !a_single && b_meta.has(EntryMeta::PARTICLE) {
+            return Some((-1.8, true, false, SuffixCheck::Terminal));
+        }
+        if !a_single && b_meta.has(EntryMeta::DE) {
+            return Some((-2.0, true, false, SuffixCheck::None));
+        }
+        // Productive Mandarin potential complement `V + 不X` (`找不到`, `买不到`, `听不懂`, `来不及`).
+        if a_meta.has(EntryMeta::CORE_VERB) && !b_single && b_meta.has(EntryMeta::STU_PREFIX) {
+            return Some((-1.8, true, false, SuffixCheck::None));
+        }
+        // Productive exact frames (`weak = true`): bounded in `render()` so they
+        // never flood Page 1 or displace exact prefixes / dictionary completions.
+        let any_particle = EntryMeta::PARTICLE | EntryMeta::EXT_PARTICLE;
+        if !a_single && b_meta.has(EntryMeta::EXT_PARTICLE) {
+            return Some((-2.4, true, true, SuffixCheck::Terminal));
+        }
+        if a_meta.has(EntryMeta::ASPECT) && b_meta.has_any(any_particle) {
+            return Some((-2.0, true, true, SuffixCheck::Terminal));
+        }
+        if a_single
+            && a_meta.has_any(EntryMeta::CORE_VERB | EntryMeta::GLUE_FUNC)
+            && b_meta.has_any(any_particle)
+        {
+            return Some((-2.6, true, true, SuffixCheck::Terminal));
+        }
+        // Structural particles (`的`, `地(de)`, `得(de)`, `之`, `所`).
+        if !a_single && b_meta.has(EntryMeta::STRUCTURAL) {
+            return Some((-2.0, true, true, SuffixCheck::NonTerminal));
+        }
+        if a_meta.has_any(EntryMeta::DE | EntryMeta::STRUCTURAL) && !b_single {
+            return Some((-2.0, true, true, SuffixCheck::None));
+        }
+        // `地(de)` / `得(de)` before a verb or resultative complement (`行不行得通`, `慢慢地走`, `高兴得跳`).
+        if a_meta.has(EntryMeta::STRUCTURAL)
+            && b_single
+            && b_meta.has_any(EntryMeta::CORE_VERB | EntryMeta::RESULT_COMP)
+        {
+            return Some((-0.8, true, true, SuffixCheck::None));
+        }
+        // Aspect / resultative particles (`了(le)`, `着(zhe)`, `过(guo)`, `掉`, `住`).
+        if !a_single && b_meta.has(EntryMeta::ASPECT) {
+            return Some((-2.1, true, true, SuffixCheck::None));
+        }
+        if a_meta.has(EntryMeta::ASPECT) && !b_single {
+            return Some((-2.6, true, true, SuffixCheck::None));
+        }
+        if a_meta.has(EntryMeta::CORE_VERB) && b_meta.has(EntryMeta::ASPECT) {
+            return Some((-2.4, true, true, SuffixCheck::None));
+        }
+        if a_meta.has(EntryMeta::ASPECT) && b_single && b_meta.suffix_score > 0 {
+            return Some((
+                -(3.5 - f32::from(b_meta.suffix_score) * 0.007),
+                true,
+                true,
+                SuffixCheck::None,
+            ));
+        }
+        // Lexicalized `V着` (`关着`, `开着`, `拿着`, `穿着`) + nominal object (`关着灯`, `开着门`).
+        if !a_single
+            && a_meta.last == u32::from('着')
+            && b_single
+            && !b_meta.has(EntryMeta::CORE_VERB)
+            && b_meta.suffix_score >= 100
+        {
+            return Some((-1.8, true, true, SuffixCheck::None));
+        }
+        // Demonstrative / numeral + classifier + noun frames.
+        if a_meta.has(EntryMeta::DEMO_NUM) && b_meta.has(EntryMeta::CLASSIFIER) {
+            return Some((-2.2, true, true, SuffixCheck::None));
+        }
+        if a_meta.has(EntryMeta::CLASSIFIER) && !b_single {
+            return Some((-2.4, true, true, SuffixCheck::None));
+        }
+        if !a_single && b_meta.has(EntryMeta::DEMO_NUM) {
+            return Some((-2.8, true, true, SuffixCheck::NonTerminal));
+        }
+        // Verb-complement (`压扁`, `干透`, `看清`, `放凉`) and degree-adjective (`很晚`, `越来越冷`) frames.
+        if a_meta.has(EntryMeta::CORE_VERB) && b_meta.has(EntryMeta::RESULT_COMP) {
+            return Some((-2.4, true, true, SuffixCheck::None));
+        }
+        if a_meta.has(EntryMeta::RESULT_COMP) && !b_single {
+            return Some((-2.6, true, true, SuffixCheck::None));
+        }
+        if a_meta.has(EntryMeta::RESULT_COMP) && b_meta.has(EntryMeta::ASPECT) {
+            return Some((-2.2, true, true, SuffixCheck::None));
+        }
+        if a_meta.has(EntryMeta::RESULT_COMP) && b_single && b_meta.suffix_score >= 100 {
+            return Some((
+                -(3.6 - f32::from(b_meta.suffix_score) * 0.007),
+                true,
+                true,
+                SuffixCheck::None,
+            ));
+        }
+        if a_meta.has(EntryMeta::GLUE_FUNC) && b_meta.has(EntryMeta::RESULT_COMP) {
+            return Some((-2.8, true, true, SuffixCheck::None));
+        }
+        if !a_single && b_meta.has(EntryMeta::RESULT_COMP) {
+            return Some((-3.0, true, true, SuffixCheck::None));
+        }
+        // High-frequency function words and core monosyllabic verbs flanking multi-char words.
+        // Trailing unattested function words / bare verbs require continuation (`NonTerminal`)
+        // except genuinely intransitive sentence-final verbs (`玩/睡/走/跑/跳/笑/哭/停/坐/站/醒/见`).
+        let glue_or_verb = EntryMeta::GLUE_FUNC | EntryMeta::CORE_VERB;
+        if a_single && !b_single && a_meta.has_any(glue_or_verb) {
+            let bonus = if a_meta.has(EntryMeta::GLUE_FUNC) {
+                -3.0
+            } else {
+                -3.2
+            };
+            return Some((bonus, true, true, SuffixCheck::None));
+        }
+        if !a_single && b_single && b_meta.has_any(glue_or_verb) {
+            let intransitive_final = b_meta.has(EntryMeta::CORE_VERB)
+                && matches!(
+                    char::from_u32(b_meta.first),
+                    Some(
+                        '玩' | '睡'
+                            | '走'
+                            | '跑'
+                            | '跳'
+                            | '笑'
+                            | '哭'
+                            | '停'
+                            | '坐'
+                            | '站'
+                            | '醒'
+                            | '见'
+                    )
+                );
+            let bonus = if b_meta.has(EntryMeta::GLUE_FUNC) {
+                -3.2
+            } else {
+                -3.4
+            };
+            let suffix = if intransitive_final {
+                SuffixCheck::None
+            } else {
+                SuffixCheck::NonTerminal
+            };
+            return Some((bonus, true, true, suffix));
+        }
+        // Controlled single+single grammatical chains (gated off on 2-syllable inputs in `compute`).
+        let non_term_chain = EntryMeta::GLUE_FUNC | EntryMeta::CORE_VERB | EntryMeta::DEMO_NUM;
+        if a_single && b_single {
+            if a_meta.has(EntryMeta::GLUE_FUNC) && b_meta.has(EntryMeta::ASPECT) {
+                return Some((-3.0, true, true, SuffixCheck::None));
+            }
+            if a_meta.has_any(EntryMeta::PRONOUN | EntryMeta::GLUE_FUNC)
+                && b_meta.has_any(non_term_chain)
+            {
+                return Some((-4.6, true, true, SuffixCheck::NonTerminal));
+            }
+            if a_meta.has(EntryMeta::CORE_VERB) && b_meta.has_any(non_term_chain) {
+                return Some((-5.6, true, true, SuffixCheck::NonTerminal));
+            }
+            if a_meta.has(EntryMeta::CORE_VERB)
+                && !b_meta.has(EntryMeta::CORE_VERB)
+                && b_meta.suffix_score >= 100
+            {
+                return Some((
+                    -(5.4 - f32::from(b_meta.suffix_score) * 0.005),
+                    true,
+                    true,
+                    SuffixCheck::None,
+                ));
+            }
+            // Locative head (`口/门/站/边/里/外/上/下/前/后/旁/间/处/场/区`) + verb (`地铁口见`).
+            if matches!(
+                char::from_u32(a_meta.first),
+                Some(
+                    '口' | '门'
+                        | '站'
+                        | '边'
+                        | '里'
+                        | '外'
+                        | '上'
+                        | '下'
+                        | '前'
+                        | '后'
+                        | '旁'
+                        | '间'
+                        | '处'
+                        | '场'
+                        | '区'
+                )
+            ) && b_meta.has(EntryMeta::CORE_VERB)
+            {
+                return Some((-3.4, true, true, SuffixCheck::None));
+            }
+        }
+        // Empirical dictionary-derived productive nominal suffixes and prefixes.
+        if !a_single && b_single && b_meta.suffix_score > 0 {
+            return Some((
+                -(4.4 - f32::from(b_meta.suffix_score) * 0.008),
+                true,
+                true,
+                SuffixCheck::None,
+            ));
+        }
+        if a_single && !b_single && a_meta.prefix_score > 0 {
+            return Some((
+                -(4.3 - f32::from(a_meta.prefix_score) * 0.007),
+                true,
+                true,
+                SuffixCheck::None,
+            ));
+        }
+        None
+    }
     fn transition(&mut self, d: &Dictionary, left: u32, right: u32) -> Pair {
         let at = ((left.wrapping_mul(2654435761) ^ right.wrapping_mul(2246822519)) & 127) as usize;
         let old = self.pairs[at];
         if old.left == left && old.right == right {
             return old;
         }
-        // Fast path, no string pool access at all. On the real workload most misses
-        // are pairs that are neither lexical nor a frame, and for those the *entire*
-        // `Pair` follows from per-entry metadata: `bonus` is -6.0, `unsupported` is
-        // true, both flags are false, and `allowed` is `!a_single && !b_single`.
-        // `EntryMeta` carries the scalars the two gates need and the flags the frame
-        // predicates need, so the decision is a handful of register and bit tests
-        // instead of two pool slices, a UTF-8 walk per character predicate and a
-        // ten-way `str` comparison (`docs/PERFORMANCE.md`, I16).
         let (a_meta, b_meta) = (d.entry_meta(left), d.entry_meta(right));
         let a_single = a_meta.is_single();
         let b_single = b_meta.is_single();
-        // Test hook: `decoder::tests` disables the fast path to compare it against
-        // the general one on real inputs. Compiled out of release builds.
         #[cfg(test)]
         let fast_path = !FAST_PATH_DISABLED.with(std::cell::Cell::get);
         #[cfg(not(test))]
         let fast_path = true;
-        if fast_path
-            // `frame` is false when every one of its disjuncts is ruled out. Each
-            // test below is necessary for its disjunct, so failing all of them
-            // proves `!pronoun_frame && !grammar`.
-            && !(a_meta.has(EntryMeta::PRONOUN) && !b_single)
-            && !(!a_single && b_meta.has(EntryMeta::PRONOUN))
-            && !(!a_single && b_meta.has(EntryMeta::DE))
-            && !(!a_single && b_meta.has(EntryMeta::PARTICLE))
-            && !b_meta.has(EntryMeta::STU_PREFIX)
-            && !a_meta.has(EntryMeta::STU_SUFFIX)
-            // `lexical` needs `bonus > 0`, which needs the pair in the association
-            // table, or an attested boundary, which needs the pair inside a boundary
-            // word. One bit each.
-            && !d.adjacency_may_contain(a_meta.last, b_meta.first)
-            && !crate::language::pair_may_match(a_meta.last, b_meta.first)
-        {
-            let pair = Pair {
-                left,
-                right,
-                bonus: -6.0,
-                allowed: !a_single && !b_single,
-                unsupported: true,
-                exact_only: false,
-                suffix: SuffixCheck::None,
+        let may_be_lexical = d.reading_adjacency_may_contain(a_meta, b_meta)
+            || crate::language::pair_may_match(a_meta.last, b_meta.first);
+        let may_be_repeat_frame = b_meta.has(EntryMeta::STU_PREFIX)
+            || a_meta.has(EntryMeta::STU_SUFFIX)
+            || b_meta.has(EntryMeta::MEI_PREFIX)
+            || a_meta.has(EntryMeta::MEI_SUFFIX);
+        // Fast path: skip string pool reads whenever neither a lexical witness
+        // nor an A不A/A没A exact-text frame can match. Uses the same
+        // `frame_from_meta` classifier as the general path so both stay identical.
+        if fast_path && !may_be_lexical && !may_be_repeat_frame {
+            let pair = if let Some((bonus, exact_only, weak, suffix)) =
+                Self::frame_from_meta(a_meta, b_meta)
+            {
+                Pair {
+                    left,
+                    right,
+                    bonus,
+                    allowed: true,
+                    unsupported: weak,
+                    exact_only,
+                    suffix,
+                }
+            } else {
+                let multi = !a_single && !b_single;
+                Pair {
+                    left,
+                    right,
+                    bonus: if multi { -2.2 } else { -6.0 },
+                    allowed: multi,
+                    unsupported: true,
+                    exact_only: false,
+                    suffix: SuffixCheck::None,
+                }
             };
             self.pairs[at] = pair;
             return pair;
@@ -205,46 +437,83 @@ impl Decoder {
         let a = d.entry(left).text;
         let b = d.entry(right).text;
         let bonus = crate::language::bonus(a, b);
-        let lexical = bonus > 0.0 || d.attests_boundary(a, b);
-        // A small explicit pronoun frame preserves free sentence composition.
-        // It never opens the homophone product of arbitrary single characters.
-        let pronoun_frame = (a_meta.has(EntryMeta::PRONOUN) && !b_single)
-            || (!a_single && b_meta.has(EntryMeta::PRONOUN));
-        // Productive exact constructions, anchored by dictionary words on both
-        // sides. A / 不A (or A不 / A) requires the same written A, not homophones.
-        // 的 attaches to an attested multi-character word, never arbitrary singles.
-        let particle = !a_single && b_meta.has(EntryMeta::PARTICLE);
-        let grammar = (!a_single && b_meta.has(EntryMeta::DE))
-            || particle
-            || b.strip_prefix('不') == Some(a)
-            || a.strip_suffix('不') == Some(b);
-        let frame = pronoun_frame || grammar;
-        let unsupported = !lexical && !frame;
-        let allowed = !unsupported || (!a_single && !b_single);
-        let pair = Pair {
-            left,
-            right,
-            bonus: if lexical {
-                bonus
-            } else if frame {
-                -2.0
-            } else {
-                -6.0
-            },
-            allowed,
-            unsupported,
-            exact_only: grammar && !lexical && !pronoun_frame,
-            suffix: if particle && !lexical {
-                SuffixCheck::Terminal
-            } else if !allowed
-                && !a_single
-                && b_single
-                && crate::language::pair_may_match(a_meta.last, b_meta.first)
-            {
+        let lexical = bonus > 0.0 || d.attests_boundary_reading(a, b, a_meta, b_meta);
+        if lexical {
+            let pair = Pair {
+                left,
+                right,
+                bonus: if bonus > 0.0 { bonus + 2.0 } else { 0.0 },
+                allowed: true,
+                unsupported: false,
+                exact_only: false,
+                suffix: SuffixCheck::None,
+            };
+            self.pairs[at] = pair;
+            return pair;
+        }
+        // Productive exact A不A / A没A constructions require the same written A.
+        let repeat_frame = b.strip_prefix('不') == Some(a)
+            || a.strip_suffix('不') == Some(b)
+            || (b_meta.has(EntryMeta::MEI_PREFIX) && b.strip_prefix('没') == Some(a))
+            || (a_meta.has(EntryMeta::MEI_SUFFIX) && a.strip_suffix('没') == Some(b));
+        if repeat_frame {
+            let pair = Pair {
+                left,
+                right,
+                bonus: -1.8,
+                allowed: true,
+                unsupported: false,
+                exact_only: true,
+                suffix: SuffixCheck::None,
+            };
+            self.pairs[at] = pair;
+            return pair;
+        }
+        // A char+reading pair attested inside a 3..=6 char dictionary word
+        // (e.g. `装+袋` inside `包装袋`) is a strong phonetic-lexical tie-breaker
+        // among already-admissible grammatical frames and multi-word joins.
+        // Fast-path soundness holds: whenever this is true,
+        // `reading_adjacency_may_contain` was already true so fast-path never fired.
+        let interior_bigram = d.reading_adjacency_contains(a_meta, b_meta);
+        let linked_candidate =
+            !a_single && b_single && crate::language::pair_may_match(a_meta.last, b_meta.first);
+        let pair = if let Some((frame_bonus, exact_only, weak, suffix)) =
+            Self::frame_from_meta(a_meta, b_meta)
+        {
+            let suffix = if suffix == SuffixCheck::None && linked_candidate {
                 SuffixCheck::LinkedObject
             } else {
-                SuffixCheck::None
-            },
+                suffix
+            };
+            let adjusted = if interior_bigram {
+                (frame_bonus + 1.5).min(-0.4)
+            } else {
+                frame_bonus
+            };
+            Pair {
+                left,
+                right,
+                bonus: adjusted,
+                allowed: true,
+                unsupported: weak,
+                exact_only,
+                suffix,
+            }
+        } else {
+            let multi = !a_single && !b_single;
+            Pair {
+                left,
+                right,
+                bonus: if multi { -2.2 } else { -6.0 },
+                allowed: multi,
+                unsupported: true,
+                exact_only: false,
+                suffix: if linked_candidate {
+                    SuffixCheck::LinkedObject
+                } else {
+                    SuffixCheck::None
+                },
+            }
         };
         self.pairs[at] = pair;
         pair
@@ -253,7 +522,8 @@ impl Decoder {
     // two linked characters. Verify both written characters before allowing
     // this exact path, so a shared first character never supports another noun.
     fn split_object_bonus(&self, d: &Dictionary, left: u32, first: Path, size: usize) -> f32 {
-        if first.next as usize >= size || first.corrected || first.abbreviated || first.predicted {
+        if first.next as usize >= size || first.penalty > 0 || first.abbreviated || first.predicted
+        {
             return 0.0;
         }
         let second = self.paths[first.next as usize][first.rank as usize].id;
@@ -273,10 +543,12 @@ impl Decoder {
         }) {
             return;
         }
+        // Rank exact parses by smooth probabilistic cost rather than a hard
+        // lexicographic `unsupported` tier, so natural multi-word phrases are
+        // never overridden by coincidental rare boundary overlaps.
         let compare = |a: &Path, b: &Path| {
-            a.corrected
-                .cmp(&b.corrected)
-                .then(a.unsupported.cmp(&b.unsupported))
+            (a.penalty > 0)
+                .cmp(&(b.penalty > 0))
                 .then(a.cost.total_cmp(&b.cost))
                 .then(a.id.cmp(&b.id))
                 .then(a.next.cmp(&b.next))
@@ -296,7 +568,86 @@ impl Decoder {
         context: &str,
         fast: bool,
         options: u32,
-        characters_only: bool,
+        fallback: FallbackMode,
+    ) -> Result<bool, LookupError> {
+        match (options != 0, fast) {
+            (false, false) => self.compute_core(d, input, context, options, fallback, None, None),
+            (false, true) => self.compute_with_fast(d, input, context, options, fallback),
+            (true, false) => self.compute_with_tolerant(d, input, context, options, fallback),
+            (true, true) => self.compute_with_both(d, input, context, options, fallback),
+        }
+    }
+    #[inline(never)]
+    fn compute_with_fast(
+        &mut self,
+        d: &Dictionary,
+        input: &str,
+        context: &str,
+        options: u32,
+        fallback: FallbackMode,
+    ) -> Result<bool, LookupError> {
+        let mut fast_scratch = crate::dictionary::FastScratch::new();
+        self.compute_core(
+            d,
+            input,
+            context,
+            options,
+            fallback,
+            None,
+            Some(&mut fast_scratch),
+        )
+    }
+    #[inline(never)]
+    fn compute_with_tolerant(
+        &mut self,
+        d: &Dictionary,
+        input: &str,
+        context: &str,
+        options: u32,
+        fallback: FallbackMode,
+    ) -> Result<bool, LookupError> {
+        let mut tolerant_scratch = crate::dictionary::TolerantScratch::new();
+        self.compute_core(
+            d,
+            input,
+            context,
+            options,
+            fallback,
+            Some(&mut tolerant_scratch),
+            None,
+        )
+    }
+    #[inline(never)]
+    fn compute_with_both(
+        &mut self,
+        d: &Dictionary,
+        input: &str,
+        context: &str,
+        options: u32,
+        fallback: FallbackMode,
+    ) -> Result<bool, LookupError> {
+        let mut tolerant_scratch = crate::dictionary::TolerantScratch::new();
+        let mut fast_scratch = crate::dictionary::FastScratch::new();
+        self.compute_core(
+            d,
+            input,
+            context,
+            options,
+            fallback,
+            Some(&mut tolerant_scratch),
+            Some(&mut fast_scratch),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn compute_core(
+        &mut self,
+        d: &Dictionary,
+        input: &str,
+        context: &str,
+        options: u32,
+        fallback: FallbackMode,
+        mut tolerant_scratch: Option<&mut crate::dictionary::TolerantScratch>,
+        mut fast_scratch: Option<&mut crate::dictionary::FastScratch>,
     ) -> Result<bool, LookupError> {
         self.lengths.fill(0);
         self.primary_abbreviated = false;
@@ -314,7 +665,7 @@ impl Decoder {
         // Whole lexical matches need no sentence graph. This also avoids paying
         // for the homophone products that would subsequently be discarded.
         d.matches(input, 0, 1, |id, end| {
-            if end == size && d.entry(id).text.chars().nth(1).is_some() {
+            if end == size && !d.entry_meta(id).is_single() {
                 self.protected_word = true;
                 self.paths[0][0] = Path {
                     cost: d.word_cost(id),
@@ -328,158 +679,234 @@ impl Decoder {
         if self.protected_word {
             return Ok(false);
         }
+        let two_syllables = crate::syllables::count_spelling(input) == Some(2);
+        let allow_unattested_single = fallback != FallbackMode::None;
+        let characters_only = fallback == FallbackMode::CharactersOnly;
+        let mut reachable_ends = 1u64 << size;
+        let bytes = input.as_bytes();
         for start in (0..size).rev() {
-            if input.as_bytes()[start] == b'\'' {
+            if bytes[start] == b'\'' {
                 continue;
             }
-            d.matches(input, start, BEAM, |id, end| {
-                // The character fallback reads the input out character by
-                // character. A multi-character word would instead be a lexical
-                // claim spanning an unattested boundary, which is what the
-                // boundary rules exist to refuse.
-                if characters_only && d.entry(id).text.chars().nth(1).is_some() {
+            d.matches_reachable(input, start, BEAM, reachable_ends, |id, end| {
+                let a_meta = d.entry_meta(id);
+                if characters_only && !a_meta.is_single() {
                     return;
                 }
                 let cost = d.word_cost(id);
                 // The context bonus depends on this word and `context` only, never
-                // on the rank it is reached at, so it is hoisted out of the loop
-                // below (which runs up to BEAM times per word).
+                // on the rank it is reached at, so it is hoisted out of the loop.
                 let context_bonus = if start == 0 {
                     crate::language::bonus(context, d.entry(id).text)
                 } else {
                     0.0
                 };
+                let explicit_sep = end < size && bytes[end - 1] == b'\'';
                 for rank in 0..self.lengths[end] as usize {
+                    let suffix = self.paths[end][rank];
+                    let b_meta = if end < size {
+                        d.entry_meta(suffix.id)
+                    } else {
+                        EntryMeta::default()
+                    };
                     let mut pair = if end < size {
-                        self.transition(d, id, self.paths[end][rank].id)
+                        self.transition(d, id, suffix.id)
                     } else {
                         Pair::default()
                     };
                     if pair.suffix == SuffixCheck::LinkedObject {
-                        let bonus = self.split_object_bonus(d, id, self.paths[end][rank], size);
+                        let bonus = self.split_object_bonus(d, id, suffix, size);
                         if bonus > 0.0 {
                             pair.allowed = true;
                             pair.unsupported = false;
-                            pair.bonus = bonus;
+                            pair.bonus = bonus + 2.0;
+                            pair.exact_only = false;
                         }
                     }
-                    let unsupported =
-                        self.paths[end][rank].unsupported + u8::from(pair.unsupported);
-                    // The character fallback may join two characters with no
-                    // attested boundary: spelling out two characters is not a
-                    // lexical claim about them, and `transition` still charges
-                    // the ordinary -6.0 unattested penalty, so such a sentence
-                    // ranks below every attested one.
-                    if !(pair.allowed || characters_only)
-                        || (pair.suffix == SuffixCheck::Terminal
-                            && self.paths[end][rank].next as usize != size)
-                        || (pair.exact_only
-                            && (self.paths[end][rank].corrected
-                                || self.paths[end][rank].abbreviated
-                                || self.paths[end][rank].predicted))
-                        || (!characters_only && unsupported > 1)
-                        || (unsupported != 0
-                            && !characters_only
-                            && (self.paths[end][rank].corrected
-                                || self.paths[end][rank].abbreviated
-                                || self.paths[end][rank].predicted))
+                    // Keep 2-syllable inputs from fabricating single+single grammar pairs.
+                    if two_syllables
+                        && end < size
+                        && pair.exact_only
+                        && a_meta.is_single()
+                        && b_meta.is_single()
+                    {
+                        pair.allowed = false;
+                        pair.unsupported = true;
+                        pair.bonus = -6.0;
+                    }
+                    let unsupported = suffix
+                        .unsupported
+                        .saturating_add(u8::from(pair.unsupported));
+                    let suffix_speculative =
+                        suffix.penalty > 0 || suffix.abbreviated || suffix.predicted;
+                    if !(pair.allowed || allow_unattested_single)
+                        || (pair.suffix == SuffixCheck::Terminal && suffix.next as usize != size)
+                        || (pair.suffix == SuffixCheck::NonTerminal && suffix.next as usize == size)
+                        || (pair.exact_only && suffix_speculative)
+                        || (unsupported != 0 && !allow_unattested_single && suffix_speculative)
                     {
                         continue;
                     }
+                    let zero_onset_split = end < size
+                        && !explicit_sep
+                        && crate::syllables::merges_with_zero_onset(
+                            a_meta.last_syl,
+                            b_meta.first_syl,
+                        );
+                    // On 2-syllable inputs (e.g. `biaojian`) or sentence-final
+                    // terminal particles (e.g. `jianchajiaozhua` -> `教主|啊`),
+                    // never fabricate a split across a zero-onset vowel without
+                    // an explicit apostrophe.
+                    if zero_onset_split && (two_syllables || pair.suffix == SuffixCheck::Terminal) {
+                        continue;
+                    }
+                    let split_penalty = if zero_onset_split { 6.0 } else { 0.0 };
+                    let mut effective_bonus = if !pair.allowed && allow_unattested_single {
+                        -5.0
+                    } else {
+                        pair.bonus
+                    };
+                    // Sentence-final change-of-state `了(le)` (`没电了`, `很晚了`, `下雨了`).
+                    if end < size
+                        && !a_meta.is_single()
+                        && b_meta.has(EntryMeta::ASPECT)
+                        && b_meta.first == u32::from('了')
+                        && suffix.next as usize == size
+                        && effective_bonus < -1.2
+                    {
+                        effective_bonus = -1.2;
+                    }
                     let item = Path {
-                        cost: cost + self.paths[end][rank].cost - pair.bonus - context_bonus,
+                        cost: cost + suffix.cost - effective_bonus - context_bonus + split_penalty,
                         id,
                         next: end as u8,
                         rank: rank as u8,
-                        abbreviated: self.paths[end][rank].abbreviated,
-                        predicted: self.paths[end][rank].predicted,
-                        corrected: self.paths[end][rank].corrected,
+                        abbreviated: suffix.abbreviated,
+                        predicted: suffix.predicted,
+                        penalty: suffix.penalty,
                         unsupported,
                     };
                     self.insert(start, item);
                 }
             })?;
-            limited |= d.matches_tolerant(input, start, options, BEAM, |id, end, penalty| {
-                for rank in 0..self.lengths[end] as usize {
-                    let pair = if end < size {
-                        self.transition(d, id, self.paths[end][rank].id)
-                    } else {
-                        Pair::default()
-                    };
-                    if !pair.allowed
-                        || pair.exact_only
-                        || pair.suffix == SuffixCheck::Terminal
-                        || pair.unsupported
-                        || self.paths[end][rank].unsupported != 0
-                    {
-                        continue;
-                    }
-                    self.insert(
+            if let Some(scratch) = tolerant_scratch.as_deref_mut() {
+                limited |= d.matches_tolerant_bounded(
+                    input,
+                    crate::dictionary::TolerantQuery {
                         start,
-                        Path {
-                            cost: d.word_cost(id)
-                                + f32::from(penalty) * 4.0
-                                + self.paths[end][rank].cost
-                                - pair.bonus,
-                            id,
-                            next: end as u8,
-                            rank: rank as u8,
-                            abbreviated: self.paths[end][rank].abbreviated,
-                            predicted: self.paths[end][rank].predicted,
-                            corrected: true,
-                            unsupported: 0,
-                        },
-                    );
-                }
-            });
-            if fast {
-                limited |= d.matches_fast(input, start, BEAM, |id, end| {
-                    let word = d.entry(id);
-                    if word.pinyin.bytes().filter(|&b| b != b'\'').count()
-                        == input[start..end].bytes().filter(|&b| b != b'\'').count()
-                    {
-                        return;
-                    }
-                    // Full spellings have priority; abbreviations participate in the
-                    // same word graph with an explicit ambiguity penalty per word.
-                    let cost = d.word_cost(id) + 6.0;
-                    // Same loop-invariant hoist as the lexical branch above.
-                    let context_bonus = if start == 0 {
-                        crate::language::bonus(context, d.entry(id).text)
-                    } else {
-                        0.0
-                    };
-                    for rank in 0..self.lengths[end] as usize {
-                        let pair = if end < size {
-                            self.transition(d, id, self.paths[end][rank].id)
-                        } else {
-                            Pair::default()
-                        };
-                        if !pair.allowed
-                            || pair.exact_only
-                            || pair.suffix == SuffixCheck::Terminal
-                            || pair.unsupported
-                            || self.paths[end][rank].unsupported != 0
-                        {
-                            continue;
+                        flags: options,
+                        max_cost: 2,
+                        reachable_ends,
+                    },
+                    BEAM,
+                    scratch,
+                    |id, end, penalty| {
+                        let a_meta = d.entry_meta(id);
+                        let explicit_sep = end < size && bytes[end - 1] == b'\'';
+                        for rank in 0..self.lengths[end] as usize {
+                            let suffix = self.paths[end][rank];
+                            let total_penalty = suffix.penalty.saturating_add(penalty);
+                            if total_penalty > 2 || suffix.unsupported != 0 {
+                                continue;
+                            }
+                            let pair = if end < size {
+                                self.transition(d, id, suffix.id)
+                            } else {
+                                Pair::default()
+                            };
+                            if !pair.allowed
+                                || pair.exact_only
+                                || pair.suffix == SuffixCheck::Terminal
+                                || pair.suffix == SuffixCheck::NonTerminal
+                                || pair.unsupported
+                            {
+                                continue;
+                            }
+                            let split_penalty = if end < size
+                                && !explicit_sep
+                                && crate::syllables::merges_with_zero_onset(
+                                    a_meta.last_syl,
+                                    d.entry_meta(suffix.id).first_syl,
+                                ) {
+                                6.0
+                            } else {
+                                0.0
+                            };
+                            self.insert(
+                                start,
+                                Path {
+                                    cost: d.word_cost(id) + f32::from(penalty) * 4.0 + suffix.cost
+                                        - pair.bonus
+                                        + split_penalty,
+                                    id,
+                                    next: end as u8,
+                                    rank: rank as u8,
+                                    abbreviated: suffix.abbreviated,
+                                    predicted: suffix.predicted,
+                                    penalty: total_penalty,
+                                    unsupported: 0,
+                                },
+                            );
                         }
-                        self.insert(
-                            start,
-                            Path {
-                                cost: cost + self.paths[end][rank].cost
-                                    - pair.bonus
-                                    - context_bonus,
-                                id,
-                                next: end as u8,
-                                rank: rank as u8,
-                                abbreviated: true,
-                                predicted: self.paths[end][rank].predicted,
-                                corrected: self.paths[end][rank].corrected,
-                                unsupported: 0,
-                            },
-                        );
-                    }
-                });
+                    },
+                );
+            }
+            if let Some(scratch) = fast_scratch.as_deref_mut() {
+                limited |= d.matches_fast_reachable(
+                    input,
+                    start,
+                    BEAM,
+                    reachable_ends,
+                    scratch,
+                    |id, end| {
+                        let word = d.entry(id);
+                        if word.pinyin.bytes().filter(|&b| b != b'\'').count()
+                            == input[start..end].bytes().filter(|&b| b != b'\'').count()
+                        {
+                            return;
+                        }
+                        // Full spellings have priority; abbreviations participate in the
+                        // same word graph with an explicit ambiguity penalty per word.
+                        let cost = d.word_cost(id) + 6.0;
+                        let context_bonus = if start == 0 {
+                            crate::language::bonus(context, word.text)
+                        } else {
+                            0.0
+                        };
+                        for rank in 0..self.lengths[end] as usize {
+                            let suffix = self.paths[end][rank];
+                            if suffix.unsupported != 0 {
+                                continue;
+                            }
+                            let pair = if end < size {
+                                self.transition(d, id, suffix.id)
+                            } else {
+                                Pair::default()
+                            };
+                            if !pair.allowed
+                                || pair.exact_only
+                                || pair.suffix == SuffixCheck::Terminal
+                                || pair.suffix == SuffixCheck::NonTerminal
+                                || pair.unsupported
+                            {
+                                continue;
+                            }
+                            self.insert(
+                                start,
+                                Path {
+                                    cost: cost + suffix.cost - pair.bonus - context_bonus,
+                                    id,
+                                    next: end as u8,
+                                    rank: rank as u8,
+                                    abbreviated: true,
+                                    predicted: suffix.predicted,
+                                    penalty: suffix.penalty,
+                                    unsupported: 0,
+                                },
+                            );
+                        }
+                    },
+                );
             }
             // Last unfinished syllable: complete only the final word. Keep full
             // parses first; the extra 2.0 cost is an explicit prediction penalty.
@@ -496,18 +923,28 @@ impl Decoder {
                                 rank: 0,
                                 abbreviated: false,
                                 predicted: true,
-                                corrected: false,
+                                penalty: 0,
                                 unsupported: 0,
                             },
                         );
                     }
                 }
             }
+            if self.lengths[start] > 0 {
+                reachable_ends |= 1u64 << start;
+            }
         }
         self.primary_abbreviated = self.lengths[0] > 0 && self.paths[0][0].abbreviated;
         Ok(limited && self.primary_abbreviated)
     }
-    fn render(&mut self, d: &Dictionary, input: &str, base: usize, options: u32) -> bool {
+    fn render(
+        &mut self,
+        d: &Dictionary,
+        input: &str,
+        base: usize,
+        options: u32,
+        has_lexical_completion: bool,
+    ) -> bool {
         let mut limited = false;
         let size = input.len();
         self.count = base;
@@ -516,24 +953,51 @@ impl Decoder {
         if self.protected_word {
             return false;
         }
-        let supported_exact = self.sentences[..base].iter().any(|s| s.exact && !s.weak)
-            || self.paths[0][..self.lengths[0] as usize]
-                .iter()
-                .any(|p| p.unsupported == 0 && !p.corrected && !p.abbreviated && !p.predicted);
-        let mut weak_rendered = self.sentences[..base].iter().any(|s| s.weak);
         let exact_available = self.sentences[..base].iter().any(|s| s.exact)
-            || self.paths[0][..self.lengths[0] as usize]
-                .iter()
-                .any(|p| !p.corrected && !p.abbreviated && !p.predicted);
+            || self.paths[0][..self.lengths[0] as usize].iter().any(|p| {
+                p.penalty == 0
+                    && !p.abbreviated
+                    && !p.predicted
+                    && !(has_lexical_completion && p.unsupported != 0)
+            });
+        let best_exact_cost = self.paths[0][..self.lengths[0] as usize]
+            .iter()
+            .filter(|p| {
+                p.penalty == 0
+                    && !p.abbreviated
+                    && !p.predicted
+                    && !(has_lexical_completion && p.unsupported != 0)
+            })
+            .map(|p| p.cost)
+            .fold(f32::INFINITY, f32::min);
+        let mut weak_rendered = self.sentences[..base].iter().filter(|s| s.weak).count();
         let full_syllables = crate::syllables::count_spelling(input);
         for initial in 0..self.lengths[0] as usize {
-            // Unknown phrase joins are an exact-input fallback only. Once a
-            // completely witnessed parse exists, do not fill pages with them.
-            if (supported_exact || weak_rendered) && self.paths[0][initial].unsupported != 0 {
+            let root = self.paths[0][initial];
+            if root.unsupported != 0 {
+                // Do not let weak synthesized fragments override a proper trie
+                // prefix of a real dictionary word (e.g. `shengchanguan` -> `生产管理`).
+                if has_lexical_completion
+                    || weak_rendered >= 3
+                    || root.penalty > 0
+                    || root.abbreviated
+                    || root.predicted
+                    || root.cost > best_exact_cost + 1.5
+                {
+                    continue;
+                }
+            } else if root.penalty == 0
+                && !root.abbreviated
+                && !root.predicted
+                && best_exact_cost.is_finite()
+                && root.cost > best_exact_cost + 6.5
+            {
+                // Suppress coincidental rare-word boundary overlaps that lose
+                // badly to the best exact sentence.
                 continue;
             }
             let mut sentence = Sentence {
-                weak: self.paths[0][initial].unsupported != 0,
+                weak: root.unsupported != 0,
                 ..Sentence::default()
             };
             let mut pinyin_overflow = false;
@@ -555,8 +1019,8 @@ impl Decoder {
                         .copy_from_slice(spelling);
                     sentence.pinyin_len = (pstart + delimiter + spelling.len()) as u8;
                 }
-                sentence.corrected |= path.corrected;
-                sentence.exact &= !path.corrected && !path.abbreviated && !path.predicted;
+                sentence.corrected |= path.penalty > 0;
+                sentence.exact &= path.penalty == 0 && !path.abbreviated && !path.predicted;
                 let end = sentence.len as usize + text.len();
                 if end > MAX_TEXT_BYTES {
                     break;
@@ -571,12 +1035,6 @@ impl Decoder {
                 limited = true;
                 continue;
             }
-            // A one/two-syllable word query must not expand into a generated
-            // phrase through arbitrary initials or corrected character edges.
-            // A reliable exact composition suppresses speculative generated sentences;
-            // lexical fuzzy words still have their independent recall lane.
-            // Fully spelled input must not grow extra syllables through local
-            // correction/initial expansion at each independent word boundary.
             if !sentence.exact
                 && (exact_available
                     || self.exact_prefix
@@ -586,9 +1044,6 @@ impl Decoder {
             {
                 continue;
             }
-            // A word-local alignment budget must not reset at every sentence
-            // boundary. Synthesized corrections get one global cost budget;
-            // lexical fuzzy words keep the independent dictionary recall lane.
             if sentence.corrected
                 && !crate::fuzzy::penalty(input, sentence.pinyin(), options)
                     .is_some_and(|cost| cost <= 2)
@@ -603,7 +1058,7 @@ impl Decoder {
             {
                 self.sentences[self.count] = sentence;
                 self.count += 1;
-                weak_rendered |= sentence.weak;
+                weak_rendered += usize::from(sentence.weak);
             }
         }
         limited
@@ -615,6 +1070,7 @@ impl Decoder {
         context: &str,
         options: u32,
         exact_prefix: bool,
+        has_lexical_completion: bool,
     ) -> Result<bool, LookupError> {
         self.count = 0;
         self.segment_count = 0;
@@ -624,49 +1080,39 @@ impl Decoder {
         // Protect an accurate multi-syllable lexical prefix before generating
         // locally corrected paths that replace it. Whole-word recall is separate.
         let graph_options = if exact_prefix { 0 } else { options };
-        let mut limited = self.compute(d, input, context, false, graph_options, false)?;
+        let mut limited =
+            self.compute(d, input, context, false, graph_options, FallbackMode::None)?;
         self.full_coverage = self.paths[0][..self.lengths[0] as usize]
             .iter()
             .any(|p| !p.predicted);
-        // Recorded before the abbreviation retry: an abbreviation fills
-        // `lengths[0]` with paths covering the input as initials, which is not the
-        // same thing as a full spelling reaching it. 昂拍 typed `angpai` is that
-        // case, and it is exactly the one the character fallback must catch.
         let no_full_parse = self.lengths[0] == 0;
-        if no_full_parse && !input.is_empty() {
-            limited |= self.compute(d, input, context, true, graph_options, false)?;
-            self.fast_ready = true;
+        if no_full_parse && !input.is_empty() && !self.protected_word {
+            // Exact fallback runs only when no real dictionary completion starts
+            // with `input`, keeping mid-word prefixes like `yinshe` (`引蛇出洞`)
+            // free of unattested character pairs.
+            if !has_lexical_completion {
+                let full_syls = crate::syllables::count_spelling(input);
+                if let Some(n) = full_syls.filter(|&n| n >= 2) {
+                    if crate::syllables::parses_completely(input) {
+                        let mode = if n >= 3 && d.all_syllables_have_single_chars(input) {
+                            FallbackMode::Mixed
+                        } else {
+                            FallbackMode::CharactersOnly
+                        };
+                        limited |= self.compute(d, input, context, false, 0, mode)?;
+                        self.full_coverage = self.paths[0][..self.lengths[0] as usize]
+                            .iter()
+                            .any(|p| !p.predicted);
+                    }
+                }
+            }
+            if self.lengths[0] == 0 {
+                limited |=
+                    self.compute(d, input, context, true, graph_options, FallbackMode::None)?;
+                self.fast_ready = true;
+            }
         }
-        // A composition the dictionary never wrote down has no graph: the rules
-        // above reject even one unattested join, so 张泽涛 typed `zhangzetao` and
-        // 昂拍 typed `angpai` reach here with nothing and the page holds only
-        // prefix words plus the first character. Fill that gap the way every other
-        // IME does — read the input out character by character — by re-running the
-        // graph over single-character edges only, with unattested joins allowed.
-        //
-        // Confined on four sides, each of which the alternatives lacked:
-        //   * it runs only when no full spelling parsed at all, so an input with a
-        //     real parse keeps its own graph and its page byte for byte;
-        //   * `parses_completely` keeps a half-typed syllable from becoming a
-        //     phrase;
-        //   * at least two syllables, because a single syllable already has its
-        //     own character lane;
-        //   * character edges only, so the retry cannot chain whole words across
-        //     unattested boundaries — the "allow any join" variants produced
-        //     garbage like 乳癌你红海鸥 for ruanhong, which this cannot express;
-        //   * the tolerant and abbreviation lanes still refuse unattested joins,
-        //     and `render` still emits one weak sentence at most, behind every
-        //     attested one, because it reads that same `unsupported` counter.
-        if no_full_parse
-            && !input.is_empty()
-            && !self.protected_word
-            && crate::syllables::count_spelling(input).is_some_and(|n| n >= 2)
-            && crate::syllables::parses_completely(input)
-        {
-            limited |= self.compute(d, input, context, true, graph_options, true)?;
-            self.fast_ready = true;
-        }
-        limited |= self.render(d, input, 0, options);
+        limited |= self.render(d, input, 0, options, has_lexical_completion);
         if options != 0 {
             return Ok(limited);
         }
@@ -705,13 +1151,22 @@ impl Decoder {
         context: &str,
         options: u32,
     ) -> Result<bool, LookupError> {
-        if self.fast_ready {
+        // `render()` suppresses all non-exact alternates whenever an exact
+        // parse, protected whole word, exact prefix, or <= 2 syllable complete
+        // spelling is present, so skip the expensive abbreviated graph pass.
+        if self.fast_ready
+            || self.protected_word
+            || self.exact_prefix
+            || self.sentences[..self.count].iter().any(|s| s.exact)
+            || crate::syllables::count_spelling(input).is_some_and(|n| n <= 2)
+        {
+            self.fast_ready = true;
             return Ok(false);
         }
         let base = self.count;
         let graph_options = if self.exact_prefix { 0 } else { options };
-        let limited = self.compute(d, input, context, true, graph_options, false)?
-            | self.render(d, input, base, options);
+        let limited = self.compute(d, input, context, true, graph_options, FallbackMode::None)?
+            | self.render(d, input, base, options, false);
         self.fast_ready = true;
         Ok(limited)
     }

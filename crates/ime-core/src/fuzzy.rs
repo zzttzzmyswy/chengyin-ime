@@ -20,23 +20,42 @@ pub(crate) const RULES: [(&[u8], &[u8], bool); 11] = [
     (b"ian", b"iang", false),
     (b"uan", b"uang", false),
 ];
-pub(crate) fn neighbors(a: u8, b: u8) -> bool {
-    fn position(c: u8) -> Option<(i32, i32)> {
-        for (row, keys, offset) in [
-            (0, b"qwertyuiop".as_slice(), 0),
-            (1, b"asdfghjkl".as_slice(), 1),
-            (2, b"zxcvbnm".as_slice(), 2),
-        ] {
-            if let Some(at) = keys.iter().position(|&key| key == c) {
-                return Some((at as i32 * 4 + offset, row));
+const NEIGHBOR_MASK: [u32; 26] = {
+    const ROWS: [&[u8]; 3] = [b"qwertyuiop", b"asdfghjkl", b"zxcvbnm"];
+    let mut mask = [0u32; 26];
+    let mut r1 = 0;
+    while r1 < 3 {
+        let mut c1 = 0;
+        while c1 < ROWS[r1].len() {
+            let a = ROWS[r1][c1];
+            let x1 = c1 as i32 * 4 + r1 as i32;
+            let y1 = r1 as i32;
+            let mut r2 = 0;
+            while r2 < 3 {
+                let mut c2 = 0;
+                while c2 < ROWS[r2].len() {
+                    let b = ROWS[r2][c2];
+                    let x2 = c2 as i32 * 4 + r2 as i32;
+                    let y2 = r2 as i32;
+                    let dx = if x1 > x2 { x1 - x2 } else { x2 - x1 };
+                    let dy = if y1 > y2 { y1 - y2 } else { y2 - y1 };
+                    if a != b && dx <= 4 && dy <= 1 {
+                        mask[(a - b'a') as usize] |= 1u32 << (b - b'a');
+                    }
+                    c2 += 1;
+                }
+                r2 += 1;
             }
+            c1 += 1;
         }
-        None
+        r1 += 1;
     }
-    a != b
-        && position(a)
-            .zip(position(b))
-            .is_some_and(|((x, y), (u, v))| (x - u).abs() <= 4 && (y - v).abs() <= 1)
+    mask
+};
+pub(crate) fn neighbors(a: u8, b: u8) -> bool {
+    a.is_ascii_lowercase()
+        && b.is_ascii_lowercase()
+        && (NEIGHBOR_MASK[(a - b'a') as usize] & (1u32 << (b - b'a'))) != 0
 }
 #[derive(Clone, Copy)]
 struct Cell {

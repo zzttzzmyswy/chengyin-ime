@@ -19,6 +19,7 @@ const fn count() -> usize {
 }
 const _: () = assert!(SOURCE.len() <= u16::MAX as usize);
 const COUNT: usize = count();
+const _: () = assert!(COUNT <= 512);
 const fn offsets() -> [(u16, u16); COUNT] {
     let bytes = SOURCE.as_bytes();
     let mut table = [(0, 0); COUNT];
@@ -39,10 +40,43 @@ const fn offsets() -> [(u16, u16); COUNT] {
     table
 }
 const OFFSETS: [(u16, u16); COUNT] = offsets();
-pub(crate) fn contains(text: &str) -> bool {
+pub(crate) fn index(text: &str) -> Option<u16> {
     OFFSETS
         .binary_search_by(|&(start, end)| SOURCE[start as usize..end as usize].cmp(text))
-        .is_ok()
+        .ok()
+        .map(|i| i as u16)
+}
+pub(crate) fn text(id: u16) -> &'static str {
+    let (start, end) = OFFSETS[id as usize];
+    &SOURCE[start as usize..end as usize]
+}
+pub(crate) fn contains(text: &str) -> bool {
+    index(text).is_some()
+}
+/// True when `right` starts with a zero-onset vowel (`a`/`e`/`o`) and concatenating
+/// `left` + `right` forms a single canonical pinyin syllable (e.g. `pi`+`ao`=`piao`,
+/// `zhu`+`a`=`zhua`, `gu`+`an`=`guan`, `hu`+`an`=`huan`, `di`+`an`=`dian`).
+/// Without an explicit apostrophe, splitting a single syllable across a word boundary
+/// is almost always a false segmentation.
+pub(crate) fn merges_with_zero_onset(left_id: u16, right_id: u16) -> bool {
+    if left_id == u16::MAX || right_id == u16::MAX {
+        return false;
+    }
+    let right = text(right_id);
+    if !matches!(right.as_bytes().first(), Some(b'a' | b'e' | b'o')) {
+        return false;
+    }
+    let left = text(left_id);
+    let total = left.len() + right.len();
+    if total > 6 {
+        return false;
+    }
+    let mut buf = [0u8; 6];
+    buf[..left.len()].copy_from_slice(left.as_bytes());
+    buf[left.len()..total].copy_from_slice(right.as_bytes());
+    // Both slices are valid ASCII from SOURCE.
+    let joined = std::str::from_utf8(&buf[..total]).expect("ASCII syllables");
+    contains(joined)
 }
 /// The spelling the lexicon is queried with for `input`: the typed bytes with
 /// the `ü` variant spellings every common IME also accepts rewritten to the
@@ -54,8 +88,9 @@ pub(crate) fn contains(text: &str) -> bool {
 ///    reading starts `jv`/`qv`/`xv`/`yv` and the rewrite is unambiguous.
 /// 2. a `v` directly after `l`/`n` immediately followed by `e` is `u` — `lve`,
 ///    `nve` (= lüe/nüe). Here `lv`/`nv` *is* a canonical syllable (lü/nü), so
-///    the byte after the `v` decides: `nver` is 女儿 (nü + er) and keeps its `v`,
-///    while `lve`/`nve` have no `lv`/`nv` reading to protect. An explicit
+///    the byte after the `e` decides: `nver` is 女儿 (nü + er, where `r` followed
+///    by end or a consonant cannot start a syllable) and keeps its `v`, while
+///    `lve`/`nve`/`lveduo`/`nvedai`/`nveren` rewrite to `lue`/`nue`. An explicit
 ///    separator is never rewritten either (`lv'e` keeps its `v`, since the byte
 ///    after it is `'`).
 ///
@@ -79,15 +114,15 @@ pub(crate) fn canonicalize(input: &str, out: &mut [u8; crate::MAX_INPUT_BYTES]) 
             continue;
         }
         let previous = at.checked_sub(1).and_then(|before| bytes.get(before));
-        // Rule 2 applies only where the `l`/`n` can begin a syllable, which needs
-        // everything before it to be a complete syllable sequence. That is the
-        // narrowing the variant has to carry, because `lv`/`nv` is itself the
-        // canonical spelling of lü/nü and 女儿's own dictionary reading is
-        // `nv'er`: rewriting `nve` inside `xialnver` reaches `nue` and loses the
-        // word the tolerant walker was aligning. Where the prefix does not parse
-        // there is no syllable for rule 2 to rewrite, so the byte stays.
+        // Rule 2 applies only where the `l`/`n` can begin a syllable (everything
+        // before it parses as complete syllables) AND the following `e` is not
+        // part of `er` (e.g. `nver` = 女儿, `nverjia` = 女儿家, where `r` followed
+        // by end or a non-vowel cannot begin a pinyin syllable after `nue`/`lue`).
+        let followed_by_er = bytes.get(at + 2) == Some(&b'r')
+            && !matches!(bytes.get(at + 3), Some(b'a' | b'e' | b'i' | b'o' | b'u'));
         let rule_two = matches!(previous, Some(b'l' | b'n'))
             && bytes.get(at + 1) == Some(&b'e')
+            && !followed_by_er
             && count_spelling(&input[..at - 1]).is_some();
         if matches!(previous, Some(b'j' | b'q' | b'x' | b'y')) || rule_two {
             out[at] = b'u';

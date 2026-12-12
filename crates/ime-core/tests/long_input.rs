@@ -85,7 +85,8 @@ fn sixty_byte_input_keeps_its_candidate_sequence_without_matching() {
             "我喜欢中文我喜欢中文我喜欢中文我西化你最红卫兵|woxihuanzhongwenwoxihuanzhongwenwoxihuanzhongwenwoxihuanzhongwe",
             "我喜欢中文我喜欢中文我喜欢中文我西华你最红卫兵|woxihuanzhongwenwoxihuanzhongwenwoxihuanzhongwenwoxihuanzhongwe",
         ],
-        57,
+        // Reading-verified boundary filtering prunes 2 cross-reading tail parses (11 sentences + 44 `wo` chars).
+        55,
     );
 }
 

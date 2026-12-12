@@ -1,5 +1,30 @@
 # 项目状态
 
+## 拼音匹配算法与人机功效优化（共享核心）
+
+在不修改 C ABI（`include/chengyin_ime.h`）、二进制词库 v1/v2 格式与 `MSWYUSR1`/`MSWYUSR2` 学习档案格式、且保持 `#![forbid(unsafe_code)]` 与零外部依赖的前提下，对共享 Rust 核心解码、词典边界索引、语法帧、容错/缩写热路径和常用搭配进行了系统性优化：
+
+- **读音验证与声母/零声母准确性**：
+  - 修复 `syllables::canonicalize` 规则二将 `nver` 误写为 `nuer` 的缺陷，并补充 `nver`→“女儿”回归。
+  - 新增 60 位 `(左字, 右字, 左音节, 右音节)` 读音级边界索引 `ReadingAdjacency`，阻止多音字（如 `大(dai)` 与 `大(da)`）跨读音借用见证；在单字语法帧中对词库内 3–6 字词已见证的内部字音对（如 `包装袋` 内的 `装+袋`）提供定向平局加分。
+  - 按 GB/T 16159 隔音规则，在缺少显式撇号时对零声母跨音节拆分施加罚分，并在双音节或句末语气词前禁止无撇号拆分（如 `biaojian` 不再拆成 `biao'ji|an`，`jianchajiaozhua` 不再造出“检查教主啊”）。
+- **常见与非常见词组句式解码**：
+  - 扩展 `EntryMeta` 读音核验语法标志与词库自推导构词前后缀频度（`suffix_score`/`prefix_score`），统一快/慢路径 `frame_from_meta`，支持 `A没A`、`V+不X` 可能补语（`找不到`）、`的/地/得` 补语/状语帧、`了/着/过` 体貌及句末变化 `了`、`V着+名词`、指量名、动补、`CORE_VERB`/`GLUE_FUNC` 延续约束（`SuffixCheck::NonTerminal`）及可控单字链；取消 `unsupported` 硬词典序压制与 `unsupported > 1` 截断，允许顺畅组合长多词句。
+  - 扩充 `data/associations.tsv`（120 → 207 行，覆盖 `的/地/得`、日常时间餐饮与通用高校/软件工程搭配，与冻结独立样本 `modern_holdout_v4.tsv` 零重叠，`Gate` 门控仅 207 对，远低于 512 上限）。
+  - 修正 `Session` 阶段 10→11 的 `sentence_index` 重置缺陷，恢复全规则下简拼整句（如 `wxhzw`→“我喜欢中文”）；新增阶段 20 高频当前音节补全提升（`zhongg`→“中国”且保持 `chish`→“吃素”首选）。
+  - 改进无全拼解析时的回退路径，对 ≥3 音节非整词覆盖输入启用词+单字混合回退（`FallbackMode::Mixed`）。
+- **核心热路径与逐键延迟**：
+  - 将 112 KiB `TolerantScratch` 与 `FastScratch` 提升为 `Decoder::compute` 单次复用，结合 `reachable_ends` 可达终点位图、`max_cost = 2`、排序快捷边提前终止、编译期 `NEIGHBOR_MASK` 位图、轻量 `validate_ambiguity` 及阶段 8 多音节单字容错跳过。
+  - 仅核对核心处理路径（不含宿主/界面绘制）：`latency_scenarios`（`CHENGYIN_BENCH_ROUNDS=30 CHENGYIN_SWEEP_PASSES=2`，Xeon 2.30 GHz 2 vCPU）下，`target-daily` P50 17.44→1.37 ms（12.7×）、P99 105.40→5.78 ms（18.2×）；`target-correction` P99 25.55→7.32 ms（3.5×）；`corpus-prefix` P50 4.62→0.73 ms（6.3×）、P99 59.44→20.91 ms（2.8×）。详见 [性能记录](PERFORMANCE.md)。
+- **输入质量与人机功效**：
+  - 真实场景 105 条人机功效评测（`examples/ergonomics_report.rs`，增量模式）：首选率 **38.1% → 89.5%（2.35×）**、首页率 **41.0% → 93.3%（2.28×）**、完成率 **98.1% → 100.0%**、单句选词次数 **2.18 → 1.12**、非打字额外操作 **2.43 → 0.35（下降 6.94×）**、平均逐键耗时 **1,467.3 µs → 619.7 µs（2.37×）**。
+  - 冻结未见独立样本 `modern_holdout_v4.tsv`（48 条，零词库/搭配改动）：整体首选 **43.8% → 52.1%**、首页 **45.8% → 60.4%**；≥3 字长目标（32 条）首选 **28.1% → 40.6%**、首页 **28.1% → 50.0%**，平均逐键耗时 **823.7 µs → 397.9 µs（2.07×）**。
+  - 官方 `quality.tsv`（580 条，暂存与增量两模式）：首选 **92.4% → 92.6%**、首页 **98.8% → 99.0%**、可达 **99.7% → 99.8%**、`long_sentence` **96.7% → 100.0%**，错误组合率 **0.0%**；`modern_holdout_v1`–`v3` 零退化。详见 [质量基线](QUALITY_BASELINE.md)。
+- **验证与仓库状态**：
+  - 已清理远端除 `main` 外的全部 62 个历史分支，仅保留 `main`。
+  - Linux 本机已通过：`python3 scripts/version.py --check`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、Rust Release 全工作区测试 **232 通过 / 6 显式忽略 / 0 失败**（含零键堆分配与 64 KiB 会话预算 `allocations`、快慢路径逐候选等价、5,160 行重新生成的 `first_page_baseline` 及新增 `tests/matching_ergonomics.rs`）、C11 `ffi_smoke`、C++17 `learning_selection`/`sync_merge_abi`、`test_dictionary_coverage.py`（7/7，冻结样本 SHA-256 校验通过）与 `test_dictionary_sources.py`（5/5）。
+  - **未在本机验证**：当前环境为无 `libcurl` 开发包的 Linux 虚拟机，未运行 WebDAV C++ 传输测试、Windows x64 MSVC/TSF 原生构建与 CTest、Fcitx 5 桌面宿主与 Windows 11/Wayland/Android 实机验收（由 GitHub Actions CI 与后续桌面验收覆盖）。
+
 ## Android 日常键盘（preview45）
 
 开发包支持候选翻页、页内选词、中英文与符号切换、数字键盘和编辑器动作。
